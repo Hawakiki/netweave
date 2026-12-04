@@ -653,6 +653,66 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- An exact length of zero has no positions (M6 audit, CODEC-4)
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		An exact array whose element carries flags is lowered once per position, and for a length of
+		zero that list was one node long — the element, kept before anything asked how many there
+		were, with no bit position because the array's own bits were the element's times zero.
+		Everything that walks `elements` then found a position the array does not have.
+
+		So the shape is pinned here, where it is made: no `elements`, and in every number a layout
+		carries the same as the array of a flagless element, which has always worked. The element
+		itself stays on `element` — two peers that disagree on what the empty list is a list *of*
+		still disagree in the protocol hash, so the two are not one signature.
+	]]
+	local flagged = Ir.lower(t.array(t.boolean, 0))
+	local plain = Ir.lower(t.array(t.u8, 0))
+
+	equals("an empty list of booleans has no positions", flagged.root.elements, nil)
+	equals("and no bits", flagged.root.bits, 0)
+	equals("and no bitfield", flagged.scope, nil)
+	equals("and is zero bytes at most", flagged.maxSize, 0)
+	equals("framed as the empty list of numbers is", flagged.framing, plain.framing)
+	equals("sized as it is", flagged.fixedSize, plain.fixedSize)
+	check(
+		"and still says what it is a list of",
+		flagged.root.element ~= nil and (flagged.root.element :: Ir.Node).kind == "boolean"
+	)
+
+	--[[ Beside other flags the empty list takes none of theirs: two booleans are two bits, and the
+	     one after the list is the second. ]]
+	local mixed = Ir.lower(t.struct({
+		a = t.boolean,
+		extra = t.array(t.optional(t.u16), 0),
+		z = t.boolean,
+	}))
+
+	equals("an empty list between two flags leaves two bits", (mixed.scope :: Ir.Scope).bits, 2)
+
+	--[[ The patch layout is a copy of the state layout with a bit per field, and it copied the
+	     position-less element with the rest. ]]
+	local patched, patch = pcall(Ir.patch, mixed)
+
+	check("the patch layout of a struct holding one is built", patched)
+
+	if patched then
+		local extra = ((patch.root.inner :: Ir.Node).fields :: { Ir.Field })[2].node
+
+		equals("and its empty list has no positions either", (extra.inner :: Ir.Node).elements, nil)
+	end
+
+	--[[ One position is one node, as before. ]]
+	equals(
+		"a list of one flag is one position",
+		#(Ir.lower(t.array(t.boolean, 1)).root.elements :: { Ir.Node }),
+		1
+	)
+end
+
+-- ---------------------------------------------------------------------------------------------
 
 if failures > 0 then
 	error(`{failures} layout assertions failed`)

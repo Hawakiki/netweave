@@ -969,10 +969,232 @@ for name, build in
 		union = function()
 			local _ = (t.union :: any)({ a = forged })
 		end,
+		--[[ The four callables that take a component were the constructors this section missed:
+		     they asked for a table whose `kind` is "number" and nothing more, under a comment
+		     saying a forged one was refused. `t.vector3(forged)` came back as a value `t.isType`
+		     calls a type (M6 audit, DOC-1). ]]
+		vector2 = function()
+			local _ = t.vector2(forged)
+		end,
+		vector3 = function()
+			local _ = t.vector3(forged)
+		end,
+		unitVector3 = function()
+			local _ = t.unitVector3({ kind = "number", encoding = "f32", min = -1, max = 1 } :: any)
+		end,
+		cframe = function()
+			local _ = t.cframe(forged)
+		end,
 	} :: { [string]: () -> () }
 do
 	rejects(`a forged descriptor inside t.{name}`, build)
 end
+
+--[[ Without bounds the same table was accepted and `Ir.lower` then died on it in the VM's words,
+     "attempt to perform arithmetic (sub) on nil". And what the constructor says has to be about
+     the table, not about its kind: the kind is the one thing that was right. ]]
+do
+	local ok, message = pcall(function()
+		return t.vector3({ kind = "number" } :: any)
+	end)
+
+	check("a component with a kind and nothing else is refused where it is written", not ok)
+	check(
+		"and the refusal says the table is not netweave's",
+		string.find(tostring(message), "a table netweave did not build", 1, true) ~= nil
+	)
+	check("a real component is still a component", t.isType(t.vector3(t.i16(-2048, 2048))))
+	check("and so is a bare callable", t.isType(t.vector3(t.f32)))
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A bad argument is refused in netweave's words (M6 audit, DOC-5)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	`t.array(t.u8, "x")` reached `lower >= 0` and raised the VM's "attempt to compare number <=
+	string", which names neither `t.array` nor what to write instead — where `t.map` and `t.set`
+	given the same argument had a sentence for it. Strict mode refuses all of these; a script that
+	is not strict reaches the runtime check, which is the half this file tests.
+]]
+local function refusedSaying(name: string, body: () -> (), needle: string)
+	local ok, message = pcall(body)
+
+	check(`{name}: refused`, not ok)
+	check(
+		`{name}: says "{needle}", not "{tostring(message)}"`,
+		string.find(tostring(message), needle, 1, true) ~= nil
+	)
+end
+
+refusedSaying("an array length that is a string", function()
+	invalid.array(t.u8, "x")
+end, "array length was given a string, and a length is a number")
+
+refusedSaying("an array maximum that is a string", function()
+	invalid.array(t.u8, 0, "x")
+end, "array length was given a string, and a length is a number")
+
+refusedSaying("an array length that is a table", function()
+	invalid.array(t.u8, {})
+end, "array length was given a table")
+
+refusedSaying("the same on an array of optionals, which asks about its length first", function()
+	invalid.array(t.optional(t.u8), "x")
+end, "array length was given a string")
+
+--[[ The two that already had a sentence, held to it so the three spellings of a count stay three
+     spellings of one refusal. ]]
+refusedSaying("a map count that is a string", function()
+	invalid.map(t.u8, t.u8, "x")
+end, "map entry count was given a string, and a count is a number")
+
+refusedSaying("a set count that is a string", function()
+	invalid.set(t.u8, "x")
+end, "set entry count was given a string, and a count is a number")
+
+check("a length that is a number is still a length", t.array(t.u8, 4).min == 4 and t.array(t.u8, 4).max == 4)
+
+-- ---------------------------------------------------------------------------------------------
+-- The matcher's own limits are the declaration's to refuse (M6 audit, CODEC-6)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	Lua's matcher holds 32 captures and raises "too many captures" on opening a 33rd — at match
+	time, so on the receive path, on a peer's string. `string.rep("(%d)", 33)` was accepted and
+	every string of 33 digits then raised inside the reader (measured: `Serdes:4353: too many
+	captures`), and the sender's own writer raised on the same value. The walk counted how deep
+	the parentheses nest and never how many there are.
+]]
+refusedSaying("a pattern with 33 captures", function()
+	t.string(0, 120, { pattern = string.rep("(%d)", 33) })
+end, "33 captures, and Lua's matcher holds 32")
+
+refusedSaying("33 position captures", function()
+	t.string(0, 120, { pattern = string.rep("()", 33) })
+end, "33 captures")
+
+refusedSaying("33 captures nested", function()
+	t.string(0, 120, { pattern = string.rep("(", 33) .. "a" .. string.rep(")", 33) })
+end, "33 captures")
+
+check(
+	"32 captures are a pattern",
+	t.string(0, 120, { pattern = string.rep("(%d)", 32) }).pattern == string.rep("(%d)", 32)
+)
+
+--[[
+	The matcher's other limit is depth: it recurses once per capture it opens, once per capture it
+	closes and once per quantified item it takes, and raises "pattern too complex" at 200. No rule
+	names it, because the two rules above bound it: 32 captures are 64 levels, and the cost rule
+	admits sixteen quantified items at most. This is that pattern — the deepest one `t.string`
+	accepts — run over a value that takes every item, so a cost budget raised far enough to let
+	the depth through fails here rather than on a peer's string. Anchored as `Serdes` anchors it.
+]]
+do
+	local deepest = string.rep("(a)", 16) .. string.rep("(a?)", 16)
+	local accepted, schema = pcall(function()
+		return t.string(0, 32, { pattern = deepest })
+	end)
+
+	check("the deepest pattern the rules admit is admitted", accepted)
+
+	if accepted then
+		local ran, from = pcall(function()
+			return string.find(string.rep("a", 32), `^{(schema :: any).pattern}$`)
+		end)
+
+		check("and the matcher runs it over a value that takes every item", ran and from == 1)
+	end
+
+	rejects("one more quantified item is past the cost rule, whatever the depth", function()
+		t.string(0, 33, { pattern = deepest .. "a?" })
+	end)
+
+	--[[ The measurement the bound rests on, so that a runtime whose matcher gives out sooner says
+	     so here: 199 optional items match, and 81 is what the pattern above needs. ]]
+	local shallow = pcall(function()
+		return string.find(string.rep("a", 199), `^{string.rep("a?", 199)}$`)
+	end)
+
+	check("the matcher itself goes 199 deep", shallow)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A declaration's error names the declaration's line (M6 audit, DOC-6)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	`check` raised at a fixed level, 3, and `src/types` is `--!optimize 2`: `check` is inlined into the
+	constructor that calls it, the level lands one frame too far out, and a bad range reported the
+	line that *called the function the declaration is in* — or, at a module's top level, no line at
+	all. Called through a helper (`sortedKeys`, `refineText`, `checkDefault`) the same number
+	happened to be right, which is how it went unnoticed.
+
+	Each body below makes its mistake on its own first line, so the line the error has to name is
+	one past the line the body starts on. `nested` is the case that reported a wrong line as the
+	right one: the mistake is two lines in, inside a function the body then calls.
+]]
+local HERE = debug.info(1, "s") :: string
+
+local function blames(name: string, body: () -> (), offset: number?)
+	local expected = (debug.info(body, "l") :: number) + (offset or 1)
+	local ok, message = pcall(body)
+	local text = tostring(message)
+	local at = string.match(text, ":(%d+): %[netweave%]")
+
+	check(`{name}: raises`, not ok)
+	check(`{name}: names this file, not "{string.sub(text, 1, 60)}"`, string.find(text, HERE, 1, true) == 1)
+	check(`{name}: names line {expected}, not {tostring(at)}`, tonumber(at) == expected)
+end
+
+blames("a range, raised straight from the callable", function()
+	invalid.u8(5, 1)
+end)
+
+blames("a struct field, raised straight from t.struct", function()
+	invalid.struct({ a = 5 })
+end)
+
+blames("a map key, raised straight from t.map", function()
+	invalid.map(t.vector3, t.u8)
+end)
+
+blames("an array length, raised straight from t.array", function()
+	invalid.array(t.u8, -1)
+end)
+
+blames("a vector component, raised straight from the callable", function()
+	invalid.vector3(5)
+end)
+
+blames("a struct key, raised one helper down", function()
+	invalid.struct({ t.u8 })
+end)
+
+blames("a string option, raised one helper down", function()
+	invalid.string(0, 5, { nope = true })
+end)
+
+blames("an optional's default, raised one helper down", function()
+	invalid.optional(t.u8, "x")
+end)
+
+blames("a default on a kind that takes none, which was an error() of its own", function()
+	invalid.optional(t.vector3, 1)
+end)
+
+blames("a set's count, raised from t.set and not from the t.map it calls", function()
+	invalid.set(t.u8, -1)
+end)
+
+blames("a mistake inside a function that is called from another line", function()
+	local function declare()
+		return invalid.u8(5, 1)
+	end
+
+	return declare()
+end, 2)
 
 -- ---------------------------------------------------------------------------------------------
 

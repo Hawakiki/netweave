@@ -158,6 +158,15 @@ local declared = Namespace.declare("f", {
 		}),
 		rate = 100000,
 	}),
+	--[[ An exact array of no elements, whose element carries a flag. The lowering kept one element
+	     for it with no bit position, and the reader built from that raised on every packet — the
+	     honest ones included, which is why this corpus would have found it and why it is here now
+	     (M6 audit, CODEC-4). An optional element rather than a boolean, because that is the shape
+	     whose writer worked: the packets left, and only the read raised. ]]
+	emptied = nw.signal({
+		data = t.struct({ on = t.boolean, none = t.array(t.optional(t.u16), 0), n = t.u8 }),
+		rate = 100000,
+	}),
 	asked = nw.query({
 		args = t.struct({ n = t.u8 }),
 		returns = t.struct({ v = t.u8 }),
@@ -198,6 +207,7 @@ local United = declared.channels.united
 local Quantised = declared.channels.quantised
 local Wide = declared.channels.wide
 local Constrained = declared.channels.constrained
+local Emptied = declared.channels.emptied
 local Keyed = declared.channels.keyed
 local Slotted = declared.channels.slotted
 local Tagged = declared.channels.tagged
@@ -341,6 +351,12 @@ local shapes: { Shape } = {
 		channel = Tagged,
 		make = function()
 			return { tags = drawn(3, member), notes = drawn(math.random(1, 4), byte) }
+		end,
+	},
+	{
+		channel = Emptied,
+		make = function()
+			return { on = math.random() < 0.5, none = {}, n = math.random(0, 255) }
 		end,
 	},
 }

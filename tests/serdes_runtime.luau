@@ -1076,9 +1076,12 @@ do
 
 	equals("a claim past the packet decodes to nothing", value, nil)
 	check("and is refused", failure ~= nil)
+	--[[ ~~Naming the count, 65535.~~ The count was the peer's to choose, so a reason with it in was
+	     a different string for every count a flood cared to write (M6 audit, DOC-4; counted further
+	     down). It names the bound that was broken, which is the same sentence for all of them. ]]
 	check(
 		"naming the claim rather than the byte it died on",
-		failure ~= nil and string.find(failure, "65535", 1, true) ~= nil
+		failure == "array claims more elements than the bytes left in its packet can hold"
 	)
 
 	--[[
@@ -2938,6 +2941,79 @@ do
 		}),
 		"cost no bytes"
 	)
+
+	--[[
+		**The same two bytes, through the shapes that check could not see** (M6 audit, CODEC-5).
+
+		It asked whether the element's size was *static* and zero. A map never has a static size, and
+		an exact array of zero variable-size elements has none either, so a container that can only
+		ever be empty passed — and `ff ff` on `t.array(t.array(t.string, 0))` built 65,535 tables and
+		handed a handler a 65,535-entry list, inside a derived ceiling of two bytes. The question is
+		what the element can cost at most.
+	]]
+	refusedBy(
+		"an array of lists that can only be empty",
+		lowering(t.array(t.array(t.string, 0))),
+		"costs no bytes"
+	)
+	refusedBy(
+		"an array of maps that can only be empty",
+		lowering(t.array(t.map(t.u8, t.u8, 0))),
+		"costs no bytes"
+	)
+	refusedBy(
+		"an array of sets that can only be empty",
+		lowering(t.array(t.set(t.u16, 0, 0))),
+		"costs no bytes"
+	)
+	refusedBy(
+		"an array of a struct of such things and literals",
+		lowering(t.array(t.struct({ tags = t.set(t.u16, 0, 0), k = t.literal(1) }))),
+		"costs no bytes"
+	)
+	refusedBy(
+		"an array of an always-empty list of instances, which takes no sidecar entry either",
+		lowering(t.array(t.array(t.instance, 0))),
+		"costs no bytes"
+	)
+	refusedBy(
+		"a map whose key and value can both only be empty",
+		lowering(t.map(t.string(0, 0), t.map(t.u8, t.u8, 0))),
+		"together cost no bytes"
+	)
+	refusedBy(
+		"the same map with an exact count: entries that carry nothing say nothing at any count",
+		lowering(t.map(t.string(0, 0), t.map(t.u8, t.u8, 0), 1)),
+		"together cost no bytes"
+	)
+
+	--[[ Both refusals name what to send instead, because the one thing such a declaration can mean
+	     is a number. ]]
+	refusedBy("the array's refusal names the count", lowering(t.array(t.set(t.u16, 0, 0))), "t.u16")
+	refusedBy(
+		"and so does the map's",
+		lowering(t.map(t.string(0, 0), t.map(t.u8, t.u8, 0))),
+		"send the count itself (t.u16)"
+	)
+
+	--[[ What must still lower: the widened test is "can never cost anything", and each of these can
+	     — a byte, a sidecar entry, or nothing a peer gets to count. ]]
+	local function lowers(name: string, descriptor: any)
+		local ok, message = pcall(Serdes.fromSchema, descriptor)
+
+		check(`{name}: still a declaration — {tostring(message)}`, ok)
+	end
+
+	lowers("an exact array of always-empty lists", t.array(t.array(t.string, 0), 3))
+	lowers("an array of lists that may hold one", t.array(t.array(t.string, 0, 1)))
+	lowers("an array of sets that may hold one", t.array(t.set(t.u16, 0, 1)))
+	lowers("an array of instances", t.array(t.instance))
+	lowers("an array of pairs of instances", t.array(t.array(t.instance, 2)))
+	lowers(
+		"an array of a struct with one real field",
+		t.array(t.struct({ tags = t.set(t.u16, 0, 0), id = t.u8 }))
+	)
+	lowers("a map keyed by something, to an always-empty list", t.map(t.u8, t.array(t.string, 0)))
 end
 
 do
@@ -2955,6 +3031,299 @@ do
 
 	local bounded = Serdes.fromSchema(t.array(t.u8, 0, 4))
 	equals("a bounded array of real bytes is untouched", bounded.maxSize, 5)
+end
+
+-- -------------------------------------------------------------------------------------------------
+-- An exact length of zero is no positions (M6 audit, CODEC-4)
+-- -------------------------------------------------------------------------------------------------
+
+do
+	--[[
+		`t.array(X, 0)` lowered one element for an array that holds none whenever `X` carries flag
+		bits, and gave it no bit position — the array's own bits were `X`'s times zero, so no pass
+		numbered it. The reader and the writer trust the element list, so both built one codec from
+		it: the reader raised on every packet, honest ones included (`invalid argument #1 to
+		'band'`, G4), and the writer refused `{}`, the only legal value, as "a boolean field was
+		given nil". `t.array(t.u8, 0)` has always worked, and this is the same declaration.
+
+		Both struct routes, because the per-field one and the unrolled ones build their readers
+		separately and the raise was in each.
+	]]
+	local FLAGGED: { [string]: any } = {
+		["a boolean"] = t.boolean,
+		["an enum"] = t.enum({ red = true, green = true, blue = true }),
+		["an optional"] = t.optional(t.u16),
+		["an optional boolean"] = t.optional(t.boolean),
+		["a union"] = t.union({ a = t.u8, b = t.boolean }),
+		["a struct holding a flag"] = t.struct({ flag = t.boolean, n = t.u8 }),
+	}
+
+	for name, element in FLAGGED do
+		--[[ Through `any`: the elements come out of a table, and the type functions behind
+		     `t.array` and `t.struct` want a type they can read rather than the table's `any`. ]]
+		local schema: any = (t.struct :: any)({ on = t.boolean, extra = (t.array :: any)(element, 0) })
+
+		for _, route in { "all", "none" } :: { Serdes.Fusing } do
+			local label = `an empty list of {name}, route "{route}"`
+			local built, codec = pcall(Serdes.build, Ir.lower(schema), route)
+
+			if not built then
+				fail(`{label}: the codec did not build: {tostring(codec)}`)
+				continue
+			end
+
+			local wrote, packed = pcall(encode, codec, { on = true, extra = {} })
+
+			if not wrote then
+				fail(`{label}: the writer refused the only value it has: {tostring(packed)}`)
+				Buffer.load(nil)
+				continue
+			end
+
+			local read, value, failure = pcall(decode, codec, packed :: buffer, {})
+
+			check(`{label}: the reader does not raise — {tostring(value)}`, read)
+
+			if read then
+				equals(`{label}: and does not refuse`, failure, nil)
+				check(
+					`{label}: and hands back the flag and an empty list`,
+					type(value) == "table"
+						and value.on == true
+						and type(value.extra) == "table"
+						and next(value.extra) == nil
+				)
+			end
+		end
+	end
+
+	--[[ Bare, where the array is the whole payload and the packet is no bytes at all. ]]
+	local bare = Serdes.fromSchema(t.array(t.boolean, 0))
+
+	equals("a bare empty list of booleans is no bytes", bare.maxSize, 0)
+
+	local wrote, packed = pcall(encode, bare, {})
+
+	check("its writer takes the empty list", wrote)
+
+	if wrote then
+		equals("and writes nothing", buffer.len(packed :: buffer), 0)
+
+		local read, value, failure = pcall(decode, bare, packed :: buffer, {})
+
+		check("its reader does not raise on nothing", read and failure == nil)
+		check("and hands back an empty list", type(value) == "table" and next(value) == nil)
+	else
+		Buffer.load(nil)
+	end
+
+	--[[ Empty means empty: the length is still asked, in the words every exact array uses. ]]
+	local overfull = bare.check({ true })
+
+	check(
+		"a list with something in it is refused, and by its length",
+		overfull ~= nil and string.find(overfull, "array must hold exactly 0, got 1", 1, true) ~= nil
+	)
+
+	--[[ An exact array of optionals is never measured (`#` on a list with holes is a border the VM
+	     picks), so with no position to index, nothing at all was asked of the value — and `check`
+	     is what `nw.validate` brands a value with. ]]
+	local holes = Serdes.fromSchema(t.array(t.optional(t.u8), 0))
+
+	equals("an empty list of optionals is written", holes.check({}), nil)
+	check("a number is not an empty list of optionals", holes.check(5 :: any) ~= nil)
+
+	--[[ The control, unchanged: an element with no flags never had positions to get wrong. ]]
+	trip(
+		"an empty list of numbers",
+		t.struct({ id = t.u8, extra = t.array(t.u8, 0) }),
+		{ id = 7, extra = {} },
+		1
+	)
+end
+
+-- -------------------------------------------------------------------------------------------------
+-- A refusal a peer can repeat says one thing (M6 audit, DOC-4)
+-- -------------------------------------------------------------------------------------------------
+
+do
+	--[[
+		Counted, not weighed (`CLAUDE.md` §9): a reason built per packet is a reason that differs per
+		packet, so the set of strings a flood produced is the measurement. Three reader refusals
+		interpolated something the peer chose — a count, twice, and the type of whatever it put in
+		the sidecar. Measured before the constants: 2,000 packets, 2,000 reasons for the array, 2,000
+		for the map, and one formatted per refusal for each of the nine types.
+	]]
+	local function reasons(
+		descriptor: any,
+		packets: number,
+		packet: (index: number) -> (buffer, { unknown })
+	): (number, number)
+		local codec = Serdes.fromSchema(descriptor)
+		local seen: { [string]: boolean } = {}
+		local distinct = 0
+		local refused = 0
+
+		for index = 1, packets do
+			local packed, instances = packet(index)
+			local _, failure = decode(codec, packed, instances)
+
+			if failure then
+				refused += 1
+
+				if not seen[failure] then
+					seen[failure] = true
+					distinct += 1
+				end
+			end
+		end
+
+		return refused, distinct
+	end
+
+	local function claiming(index: number): (buffer, { unknown })
+		local packed = buffer.create(2)
+		buffer.writeu16(packed, 0, index)
+
+		return packed, {}
+	end
+
+	local refused, distinct = reasons(t.array(t.u8), 2000, claiming)
+
+	equals("2,000 arrays each claiming a different count are 2,000 refusals", refused, 2000)
+	equals("and one reason", distinct, 1)
+
+	refused, distinct = reasons(t.map(t.u16, t.u8), 2000, claiming)
+
+	equals("2,000 maps each claiming a different count are 2,000 refusals", refused, 2000)
+	equals("and one reason", distinct, 1)
+
+	--[[ What a client can put in a sidecar slot instead of an Instance, as far as lune has the
+	     types for it. A table that answers `:IsA` would be the suite's stand-in, so none here does. ]]
+	local NOT_INSTANCES: { any } = {
+		"a string",
+		12345,
+		true,
+		{},
+		{ IsA = true },
+		function() end,
+		buffer.create(1),
+		coroutine.create(function() end),
+		vector.create(1, 2, 3),
+	}
+
+	refused, distinct = reasons(t.instance, 2000, function(index: number)
+		return buffer.create(0), { NOT_INSTANCES[index % #NOT_INSTANCES + 1] }
+	end)
+
+	equals(
+		"2,000 sidecars holding nine kinds of thing that is not an Instance are 2,000 refusals",
+		refused,
+		2000
+	)
+	equals("and one reason", distinct, 1)
+end
+
+-- -------------------------------------------------------------------------------------------------
+-- A number's refusal names its field (M6 audit, phase 1's note)
+-- -------------------------------------------------------------------------------------------------
+
+do
+	--[[
+		"300 is outside the declared range 0..255" in a schema of forty fields names none of them,
+		and the vector writers beside it have named theirs since the audit's first phase. The path
+		is the struct fields above the number; an array or a map adds nothing to it, and a number
+		that is the whole payload has no field to name and says what it always said.
+
+		Each case is asked of both struct routes, which have to say the same sentence: the unrolled
+		writers refuse through a row and the per-field one through the number's own closure.
+	]]
+	local function says(name: string, descriptor: any, value: any, expected: string)
+		for _, route in { "all", "none" } :: { Serdes.Fusing } do
+			local message = Serdes.build(Ir.lower(descriptor), route).check(value)
+
+			equals(`{name}, route "{route}"`, message, expected)
+		end
+	end
+
+	says(
+		"a field over its range",
+		t.struct({ hp = t.u8, id = t.u16 }),
+		{ hp = 300, id = 1 },
+		'[netweave] field "hp": 300 is outside the declared range 0..255'
+	)
+	says(
+		"a field with a fraction",
+		t.struct({ hp = t.u8, id = t.u16 }),
+		{ hp = 1, id = 1.5 },
+		'[netweave] field "id": 1.5 is not a whole number, and this field is stored as u16'
+	)
+	says(
+		"a field two structs down",
+		t.struct({ name = t.string, stats = t.struct({ hp = t.u8, mp = t.u8 }) }),
+		{ name = "a", stats = { hp = 1, mp = 256 } },
+		'[netweave] field "stats.mp": 256 is outside the declared range 0..255'
+	)
+	says(
+		"an optional field, on the flagged route",
+		t.struct({ alive = t.boolean, hp = t.optional(t.u8) }),
+		{ alive = true, hp = 300 },
+		'[netweave] field "hp": 300 is outside the declared range 0..255'
+	)
+	says(
+		"a struct inside a list, named by the list's field and its own",
+		t.struct({ items = t.array(t.struct({ count = t.u8, on = t.boolean }), 0, 4) }),
+		{ items = { { count = 300, on = true } } },
+		'[netweave] field "items.count": 300 is outside the declared range 0..255'
+	)
+	says(
+		"a number inside a list, named by the list's field",
+		t.struct({ scores = t.array(t.u8, 0, 4) }),
+		{ scores = { 1, 300 } },
+		'[netweave] field "scores": 300 is outside the declared range 0..255'
+	)
+	says(
+		"a vector's component, named by the vector's field",
+		t.struct({ at = t.vector3(t.i16(-2048, 2048)) }),
+		{ at = { X = 0, Y = 3000, Z = 0 } },
+		'[netweave] field "at": 3000 is outside the declared range -2048..2048'
+	)
+	says(
+		"a quantised field",
+		t.struct({ turn = t.quantized(-1, 1, 2 / 254), id = t.string }),
+		{ turn = 1.5, id = "" },
+		'[netweave] field "turn": 1.5 is outside the declared range -1..1'
+	)
+	says(
+		"a number that is the whole payload has no field to name",
+		t.u8,
+		300,
+		"[netweave] 300 is outside the declared range 0..255"
+	)
+
+	--[[ And through the door `Delta` builds its per-field writers by, which takes the path. ]]
+	local node = Ir.lower(t.u8).root
+	local withPath = Serdes.nodeCodec(node, "pose.at")
+	local without = Serdes.nodeCodec(node)
+
+	local _, named = pcall(withPath, 300, {})
+	Buffer.load(nil)
+	local _, bare = pcall(without, 300, {})
+	Buffer.load(nil)
+
+	check(
+		"nodeCodec with a path names it",
+		string.find(
+			tostring(named),
+			'[netweave] field "pose.at": 300 is outside the declared range 0..255',
+			1,
+			true
+		) ~= nil
+	)
+	check(
+		"and without one says the sentence alone",
+		string.find(tostring(bare), "[netweave] 300 is outside the declared range 0..255", 1, true) ~= nil
+	)
 end
 
 if failures > 0 then

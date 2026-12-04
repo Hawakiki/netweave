@@ -628,7 +628,7 @@ do
 	check("a string on a class-less instance field does not raise", survived)
 	equals("nothing was delivered", delivered, 0)
 	equals("and it was refused", #reports, 1)
-	check("naming the type", string.find(first().reason, "string", 1, true) ~= nil)
+	check("saying what it is not", string.find(first().reason, "not an Instance", 1, true) ~= nil)
 end
 
 -- ---------------------------------------------------------------------------------------------

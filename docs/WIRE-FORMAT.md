@@ -658,6 +658,26 @@ The kinds added in `PLAN-M5` phase 5, each measured the same way:
     which never carries a field at its default: the receiver puts the default there (`PLAN-M6`;
     until then it put nil, in a field the declaration types as never nil).
 
+Two rules about containers that hold nothing, both from the M6 audit:
+
+  * **an exact length of zero is no positions** (CODEC-4) — `array(E, 0)` writes no length, no
+    element and no flag bit, whatever `E` is, and reads as an empty list. That was already the
+    layout for an `E` without flags. With a `boolean`, an `enum`, an `optional` or a `union` as
+    `E` the lowering kept one element for an array of none and gave it no bit position, so the
+    reader raised on every packet and the writer refused the empty list. **No byte changed**: no
+    packet could be written or read on such a declaration. Its hash does move, because the
+    signature no longer lists a `[1]` position for it — and since no two endpoints could exchange
+    a packet on it, none could depend on the old one. `E` itself is still in the hash: an empty
+    list of booleans and an empty list of numbers are different declarations.
+  * **a repeated thing that can cost nothing is refused where it is declared** (CODEC-5, widening
+    M4 finding 2) — an array of varying length whose element can never put a byte, a flag bit or
+    an instance on the wire is only its own length, and a peer claiming 65,535 of them is two
+    bytes the honest packet cannot be told from; the same for a map whose key and value both can
+    never cost anything, at any count range. "Can never" is the element's ceiling, not whether its
+    size is static: `array(set(u16, 0, 0))`, `array(map(K, V, 0))` and `array(array(string, 0))`
+    are refused as `array(string(0, 0))` has been since M4, with a message that says to send the
+    count (`u16`). Nothing a peer can send changed; three shapes of declaration stopped lowering.
+
 ### Instances
 
 An instance is appended to the sidecar array and nothing is written to the buffer. Its position

@@ -114,7 +114,17 @@ length~~ and the cost is counted from the pattern: every `*`, `+` or `-` multipl
 maximum length, every `?` doubles it, and 65,536 is the limit. So `%a+%d?` is fine at twenty bytes,
 two `.*` need a maximum of 256 or less, and twenty-four `%w?` in a row are refused at any length —
 they are sixteen million attempts on a 24-byte string, where `t.string(0, 24, { charset = "%w" })`
-says the same thing in one pass. Say "up to n" with the length, not with the pattern.
+says the same thing in one pass. Say "up to n" with the length, not with the pattern. Parentheses
+buy nothing in one — netweave asks a pattern yes or no and reads no capture — and more than 32 of
+them are refused at declaration, because Lua's matcher raises on the 33rd while it is matching.
+
+One declaration is refused for carrying nothing. An array of varying length whose element can never
+cost anything on the wire — `t.string(0, 0)`, an enum of one variant, a list, map or set that can
+only be empty, a struct of those — is just its own length, and a peer claiming 65,535 of them does
+it in two bytes that an honest packet cannot be told from. The channel's declaration raises and
+says what to write: the count, as `t.u16`. A map whose key and value both cost nothing is refused
+the same way. An array of exactly zero, `t.array(T, 0)`, is not: it has no length for anyone to
+claim, costs nothing, and arrives as an empty list.
 
 ## Roblox datatypes
 

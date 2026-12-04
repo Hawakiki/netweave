@@ -536,24 +536,57 @@ end
 
 	Exact-length arrays are left alone: `t.array(E, 4, 4)` writes no length at all, so there is
 	nothing for a peer to claim.
+
+	~~`node.bits == 0 and node.fixedSize == 0 and (node.instances or 0) == 0`~~ **That asked whether
+	the node's size is *static* and zero, and the hazard is a size that is *at most* zero** (M6
+	audit, CODEC-5, reopening M4 finding 2). `fixedSize` is nil for anything whose size the schema
+	does not fix, and three shapes are nil there and can still only ever be empty: a map with a
+	maximum of zero, which never gets a `fixedSize`; an exact array of zero elements whose element
+	varies in size; and a struct of those and literals. Measured with the old test, two bytes each:
+
+	  | schema | claimed | result |
+	  |---|---|---|
+	  | `t.array(t.array(t.string, 0))` | 65,535 | **accepted**, 65,535 entries |
+	  | `t.array(t.set(t.u16, 0, 0))` | 65,535 | **accepted**, 65,535 entries |
+	  | `t.map(t.string(0, 0), t.map(t.u8, t.u8, 0))` | 65,535 | **accepted**, 65,535 tables built for one entry |
+
+	So the question is asked of the most the node can cost: no flag bits, a byte ceiling of zero,
+	and no instance it could take. `ceiling` and `mostInstances` are both derived, never nil, and
+	both valid on a subtree `lower` has just returned — the only bitfields they count are the nested
+	ones, which `lowerArray` and `lowerMap` set as they go, and the node's own is ruled out by the
+	`bits` test before either is asked.
+]]
+local ceiling: (node: Node) -> number
+local mostInstances: (node: Node) -> number
+
+--[[
+	Does: says whether a value of this node can never put anything on the wire: it needs no flag
+	      bit, its byte ceiling is zero and it can take no sidecar entry — whether or not the
+	      schema fixes its size
+	Effects: none
+	On error: none
+	Requires: `node` came from `lower`, so the nodes under it that open a bitfield of their own
+	          already have their `scope`. The node's own bit positions are not needed
 ]]
 local function carriesNothing(node: Node): boolean
-	return node.bits == 0 and node.fixedSize == 0 and (node.instances or 0) == 0
+	return node.bits == 0 and ceiling(node) == 0 and mostInstances(node) == 0
 end
 
 --[[
 	Does: builds the node for an array descriptor. An exact length (`min == max`) unrolls: the
 	      array's bits, bytes and instances are the element's times the count, and when the element
 	      has flag bits it is lowered once per position into `elements`, because each position
-	      needs bit slots of its own (for a count of zero `elements` still holds the one node
-	      already lowered, and no pass gives it a bit position). A variable length has no
+	      needs bit slots of its own. A count of zero has no position, so it gets no `elements`
+	      and no bits: `element` is kept, for what the array is an array *of*, and no pass
+	      gives it a bit position — `Serdes` builds no codec from it. A variable length has no
 	      `fixedSize`, and an element with flag bits is given a bitfield of its own
 	      (`element.scope`), one per element on the wire
 	Effects: none outside the tree it returns. Inside it, sets `scope` on the element node it has
 	         just lowered, for the variable-length case
 	On error: raises "t.array was given an element that costs no bytes, no flags and no
-	          instances…" for a variable-length array of such an element, and whatever `lower`
-	          raises for the element. Declaration time only; never wire data
+	          instances…" for a variable-length array whose element can never cost any
+	          (`carriesNothing`), and whatever `lower` raises for the element. Declaration time
+	          only; never wire data
 	Requires: `descriptor.kind == "array"`, with `element`, `min` and `max` as `t.array` leaves them
 ]]
 local function lowerArray(descriptor: Descriptor): Node
@@ -566,8 +599,8 @@ local function lowerArray(descriptor: Descriptor): Node
 				.. `array carries only its own length — and a peer claiming 65535 of them builds `
 				.. `65535 entries out of two bytes, which an honest packet cannot be told apart `
 				.. `from. Send the count itself (t.u16), or give the element something to carry: a `
-				.. `single-variant t.enum, t.string(0, 0) and t.buffer(0, 0) are all zero bytes on `
-				.. `the wire.`
+				.. `single-variant t.enum, t.string(0, 0), t.buffer(0, 0), and a list, map or set `
+				.. `that can only be empty are all zero bytes on the wire.`
 		)
 	end
 
@@ -591,11 +624,19 @@ local function lowerArray(descriptor: Descriptor): Node
 		node.fixedSize = if element.fixedSize then element.fixedSize * count else nil
 		node.instances = if element.instances then element.instances * count else nil
 
-		if element.bits > 0 then
+		if element.bits > 0 and count > 0 then
 			--[[
 				Each position needs its own bit slots, and a node holds exactly one slot, so the
 				element is lowered once per position. Only arrays whose element carries flags pay
 				this — `Entity[100]` of plain numbers keeps a single shared node.
+
+				`count > 0`, because a list of positions for an array that has none was one node
+				long: `elements[1] = element` ran before anything asked how many there were. The
+				array's `bits` were `element.bits * 0`, so no pass numbered that node, and the
+				writer and the reader, which trust `#elements`, built one codec from it — a reader
+				that raised on every packet, honest ones included, and a writer that refused the
+				only legal value, `{}` (M6 audit, CODEC-4). An exact length of zero is no positions,
+				which is what `t.array(t.u8, 0)` has always been.
 			]]
 			local elements: { Node } = sized(count)
 			elements[1] = element
@@ -676,24 +717,28 @@ end
 	Effects: none outside the tree it returns. Inside it, sets `scope` on the key node and the
 	         value node it has just lowered
 	On error: raises "t.map was given a key and a value that together cost no bytes…" when
-	          neither carries anything, "t.map (or t.set) was declared with at least N entries,
-	          and its key can only take M different values…" when the declared minimum is past
-	          the key's space, and whatever `lower` raises for the key or the value. Declaration
-	          time only; never wire data
+	          neither can ever carry anything (`carriesNothing`), whatever the count range;
+	          "t.map (or t.set) was declared with at least N entries, and its key can only take
+	          M different values…" when the declared minimum is past the key's space; and
+	          whatever `lower` raises for the key or the value. Declaration time only; never
+	          wire data
 	Requires: `descriptor.kind == "map"`, with `key`, `value`, `min` and `max` as `t.map` leaves them
 ]]
 local function lowerMap(descriptor: Descriptor): Node
 	local key = lower(descriptor.key :: Descriptor)
 	local value = lower(descriptor.value :: Descriptor)
 
-	--[[ The same hazard as a dynamic array, over key and value together. A map is always dynamic, so
-	     there is no exact-length case to exempt. ]]
+	--[[ The same hazard as a dynamic array, over key and value together. ~~A map is always dynamic,
+	     so there is no exact-length case to exempt.~~ Since issue #3 a map can declare an exact
+	     count, and it is still not exempt: entries that carry nothing say nothing whatever range
+	     their count has, and the one thing such a map could mean is a number (M6 audit, CODEC-5). ]]
 	if carriesNothing(key) and carriesNothing(value) then
 		error(
 			`t.map was given a key and a value that together cost no bytes, no flags and no `
 				.. `instances, so the map carries only its own length — and a peer claiming 65535 `
 				.. `entries builds them out of two bytes. A key that costs nothing can only ever `
-				.. `name one entry anyway; give the key something to distinguish entries by.`
+				.. `name one entry anyway; give the key something to distinguish entries by, or `
+				.. `send the count itself (t.u16) if "how many" is all the map says.`
 		)
 	end
 
@@ -1174,7 +1219,7 @@ end
 	all, and the reason is that they would have to ask the author for the number. Here the schema
 	already knows it.
 ]=]
-local function ceiling(node: Node): number
+function ceiling(node: Node): number
 	local kind = node.kind
 
 	--[[
@@ -1256,14 +1301,73 @@ local function ceiling(node: Node): number
 
 	return flags + body
 end
+
+--[[
+	Does: returns the most sidecar entries a value of this node can take, derived from the schema
+	      the way `ceiling` derives bytes: one for an instance, a struct's fields summed, the
+	      largest of a union's branches, an array's or a map's maximum count times its entry
+	Effects: none
+	On error: none
+	Requires: `node` came from `lower`. A container's `max` is set (`lowerLength`)
+
+	`node.instances` cannot answer this. It is the count a value *always* takes, and nil as soon as
+	that depends on the data — which is the case `carriesNothing` needs told apart from zero: a map
+	of `t.instance` values with a maximum of zero is nil there and can never take one.
+]]
+function mostInstances(node: Node): number
+	local kind = node.kind
+
+	if kind == "instance" then
+		return 1
+	elseif kind == "array" then
+		if node.elements then
+			local total = 0
+
+			for _, positioned in node.elements :: { Node } do
+				total += mostInstances(positioned)
+			end
+
+			return total
+		end
+
+		return (node.max :: number) * mostInstances(node.element :: Node)
+	elseif kind == "map" then
+		return (node.max :: number) * (mostInstances(node.key :: Node) + mostInstances(node.value :: Node))
+	elseif kind == "struct" then
+		local total = 0
+
+		for _, field in node.fields :: { Field } do
+			total += mostInstances(field.node)
+		end
+
+		return total
+	elseif kind == "union" then
+		local most = 0
+
+		for _, branch in node.branches :: { Field } do
+			local count = mostInstances(branch.node)
+
+			if count > most then
+				most = count
+			end
+		end
+
+		return most
+	elseif kind == "optional" then
+		return mostInstances(node.inner :: Node)
+	end
+
+	return 0
+end
+
 --[=[
 	@within Ir
 	@function lower
 	@param descriptor Descriptor -- a type from `netweave.types`
 	@return Layout
 
-	@error "t.array was given an element that costs no bytes, no flags and no instances" -- a variable-length array of such an element
-	@error "t.map was given a key and a value that together cost no bytes, no flags and no instances" -- a map whose entries carry nothing
+	@error "t.array was given an element that costs no bytes, no flags and no instances" -- a variable-length array whose element can never cost any: a single-variant enum, `t.string(0, 0)`, a list, map or set that can only be empty, a struct of those
+	@error "t.map was given a key and a value that together cost no bytes, no flags and no instances" -- a map whose entries can never carry anything, whatever its count range
 	@error "was declared with at least N entries, and its key can only take M different values" -- a map or a set whose minimum count its key type cannot reach
 	@error "cannot lower a \"kind\"" -- a descriptor whose kind is not one this pass knows
 

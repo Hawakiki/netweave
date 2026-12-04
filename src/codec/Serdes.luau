@@ -207,6 +207,21 @@ local MISSING_INSTANCE =
      be a string built per refusal (`CLAUDE.md` §9, "count it"). ]]
 local MAP_UNDER_MINIMUM =
 	"map holds fewer entries than its declared minimum: a key repeats, or an entry's value is absent"
+
+--[[
+	Three more of the same, which each named a number or a type the peer chose (M6 audit, DOC-4).
+
+	"array claims 1999 elements, needing 1999 bytes, and 0 remain" is a different string for every
+	count a peer cares to write, on the refusal a peer reaches by writing a count — 2,000 packets
+	gave 2,000 reasons, 2,000 for a map keyed by `u16`, and one formatted per refusal for each type
+	name in the sidecar. `Observer` promises a flood drives no allocation on the rejection path and
+	its repeat suppression keys on the reason, so a reason that never repeats is never suppressed.
+	The count is in the packet the report already carries the size of; the sentence says which
+	bound it broke.
+]]
+local ARRAY_PAST_PACKET = "array claims more elements than the bytes left in its packet can hold"
+local MAP_PAST_PACKET = "map claims more entries than the bytes left in its packet can hold"
+local NOT_AN_INSTANCE = "the sidecar holds a value that is not an Instance where an instance was declared"
 local putU8 = Buffer.putU8
 local putF32 = Buffer.putF32
 local putString = Buffer.putString
@@ -259,6 +274,11 @@ local fusing: Fusing = "all"
 	passed by game code that has a field name for it (`Delta.buildWhole` names its missing field
 	the same way, D-14). An array, a map and a union do not add to it: the path is the field, not
 	the element.
+
+	~~Rather than a number~~ — a number's refusal names its field too, since the M6 audit's second
+	phase: "300 is outside the declared range 0..255" has the same forty fields to choose from.
+	`numberWriter` reads it directly and the unrolled struct writers through `rowsOf`, which adds
+	the field's own name, so the two routes say the same sentence.
 ]]
 local fieldPath: string? = nil
 
@@ -598,11 +618,13 @@ table.freeze(FRACTIONAL)
 	Effects: building reads the module-level `blocked` flag, to pick the `put*` or the `write*`
 	         primitive. Calling the writer appends the storage's bytes to the outgoing buffer
 	On error: the writer raises `[netweave] <value> is outside the declared range A..B`, or
-	          `[netweave] <value> is not a whole number, and this field is stored as <storage>`.
-	          A value that is not a number at all raises the VM's own comparison error instead
-	          ("attempt to compare number <= string"). Always the game's value; never wire data
+	          `[netweave] <value> is not a whole number, and this field is stored as <storage>` —
+	          each as `[netweave] field "<path>": <value> is…` when the number sits under a
+	          struct field or `Serdes.nodeCodec` was given a path. A value that is not a number
+	          at all raises the VM's own comparison error instead ("attempt to compare number <=
+	          string"). Always the game's value; never wire data
 	Requires: `node` is a number node from `Ir.lowerNumber`. Called while a codec is being built,
-	          so that `blocked` describes this subtree
+	          so that `blocked` and `fieldPath` describe this subtree
 ]]
 local function numberWriter(node: Node): Writer
 	local family: { [Encoding]: (value: number) -> () } = if blocked then PUT_NUMBER else WRITE_NUMBER
@@ -616,6 +638,11 @@ local function numberWriter(node: Node): Writer
 	     difference is a property of the declaration that only `Ir.lowerNumber` can see. ]]
 	local integral = node.whole == true
 	local step = node.step
+
+	--[[ The front of both refusals, made once per writer. With no path it is the bare tag and the
+	     messages are what they were; with one, the sentence after it is unchanged, so whatever
+	     looks for "300 is outside the declared range" still finds it. ]]
+	local front = if fieldPath then `[netweave] field "{fieldPath}": ` else "[netweave] "
 
 	--[[
 		Quantised: the wire carries the number of steps from the declared minimum, so the value is
@@ -631,7 +658,7 @@ local function numberWriter(node: Node): Writer
 
 		return function(value: any, _flags: Flags)
 			if not (value >= min and value <= max) then
-				error(`[netweave] {value} is outside the declared range {min}..{max}`)
+				error(`{front}{value} is outside the declared range {min}..{max}`)
 			end
 
 			write((value - offset) * inverse + 0.5)
@@ -641,11 +668,11 @@ local function numberWriter(node: Node): Writer
 	if offset == 0 then
 		return function(value: any, _flags: Flags)
 			if not (value >= min and value <= max) then
-				error(`[netweave] {value} is outside the declared range {min}..{max}`)
+				error(`{front}{value} is outside the declared range {min}..{max}`)
 			end
 
 			if integral and value % 1 ~= 0 then
-				error(`[netweave] {value} is not a whole number, and this field is stored as {storage}`)
+				error(`{front}{value} is not a whole number, and this field is stored as {storage}`)
 			end
 
 			write(value)
@@ -654,11 +681,11 @@ local function numberWriter(node: Node): Writer
 
 	return function(value: any, _flags: Flags)
 		if not (value >= min and value <= max) then
-			error(`[netweave] {value} is outside the declared range {min}..{max}`)
+			error(`{front}{value} is outside the declared range {min}..{max}`)
 		end
 
 		if integral and value % 1 ~= 0 then
-			error(`[netweave] {value} is not a whole number, and this field is stored as {storage}`)
+			error(`{front}{value} is not a whole number, and this field is stored as {storage}`)
 		end
 
 		write(value - offset)
@@ -795,6 +822,9 @@ local FUSED_MAX = 8
 
 type Row = {
 	name: string,
+	--[[ The front of a number's refusal, `[netweave] field "<path>": `, where the path is the
+	     struct's own (`fieldPath` when the row was made) and then this field's name. ]]
+	front: string,
 	at: number,
 	min: number,
 	max: number,
@@ -842,6 +872,7 @@ local NO_ENCODED: { [string]: number } = table.freeze({}) :: any
 
 local BLANK: Row = {
 	name = "",
+	front = "[netweave] ",
 	at = 0,
 	min = 0,
 	max = 0,
@@ -880,7 +911,8 @@ local CODE_ENUM = 10
 	      `flagged` true booleans, enums and optionals around any of the three do too
 	Effects: none. It allocates a row per field on every call, and is called at build time only
 	         — up to three times for each writer or reader of a struct, by `routeOf` and by the
-	         builder the route names
+	         builder the route names. It reads the module-level build flag `fieldPath` into each
+	         row's `front`, which only a writer's refusal uses
 	On error: none; a struct it cannot take is a nil first result
 	Requires: with `flagged` true, the fields' bit positions are assigned (`Ir.assignBits`): it
 	          reads `chunkIndex`, `mask`, `tagChunks` and `tagMasks` off the nodes
@@ -938,6 +970,9 @@ local function rowsOf(fields: { Field }, flagged: boolean): ({ Row }?, number, n
 
 		local row = table.clone(BLANK)
 		row.name = field.name
+		row.front = if fieldPath
+			then `[netweave] field "{fieldPath}.{field.name}": `
+			else `[netweave] field "{field.name}": `
 		row.at = at
 
 		if optional then
@@ -1084,9 +1119,9 @@ end
 	Effects: none
 	On error: always raises, one of: `[netweave] field "<name>" is missing` (nil), `[netweave] a
 	          boolean field was given <type>`, `[netweave] "<value>" is not a variant of this
-	          enum`, `[netweave] <value> is outside the declared range A..B`, and otherwise
-	          `[netweave] <value> is not a whole number, and this field is stored as <storage>`.
-	          The value is the game's; never wire data
+	          enum`, `[netweave] field "<path>": <value> is outside the declared range A..B`,
+	          and otherwise `[netweave] field "<path>": <value> is not a whole number, and this
+	          field is stored as <storage>`. The value is the game's; never wire data
 	Requires: the caller's own test has already failed for `value`. This does not test wholeness
 	          itself: a number row's value that is in range gets the whole-number message
 	          whatever it is
@@ -1114,10 +1149,10 @@ local function refuseField(row: Row, value: any): ()
 	end
 
 	if not (value >= row.min and value <= row.max) then
-		error(`[netweave] {value} is outside the declared range {row.min}..{row.max}`)
+		error(`{row.front}{value} is outside the declared range {row.min}..{row.max}`)
 	end
 
-	error(`[netweave] {value} is not a whole number, and this field is stored as {row.storage}`)
+	error(`{row.front}{value} is not a whole number, and this field is stored as {row.storage}`)
 end
 
 --[[
@@ -2162,8 +2197,9 @@ local function structWriter(node: Node): Writer
 end
 
 --[[
-	Does: builds the writer for an array node, in one of three shapes. Exact length with flags in
-	      the element: one writer per position, each with bit slots of its own in the enclosing
+	Does: builds the writer for an array node, in one of four shapes. An exact length of zero: a
+	      writer that writes nothing and builds no writer for the element. Exact length with
+	      flags in the element: one writer per position, each with bit slots of its own in the enclosing
 	      bitfield. Exact length without: one element writer, called for positions 1 to the
 	      count. Variable length: checks `#value` against the declared range, writes it as the
 	      prefix, then writes `#value` elements — each with a bitfield of its own when the element
@@ -2174,8 +2210,9 @@ end
 	On error: the writer raises `[netweave] array must hold exactly N, got M` or `[netweave] array
 	          holds M, outside the declared A..B` through `lengthWriter`, and whatever an
 	          element's writer raises — for a hole in the list, that writer's message for nil. A
-	          value that is not a table raises the VM's "attempt to get length of…". The game's
-	          value; never wire data
+	          value that is not a table raises the VM's "attempt to get length of…", or, for a
+	          zero-length array of optionals, `[netweave] an array field was given <type>`. The
+	          game's value; never wire data
 	Requires: called while a codec is being built, on a node whose bit positions are assigned
 ]]
 local function arrayWriter(node: Node): Writer
@@ -2192,6 +2229,28 @@ local function arrayWriter(node: Node): Writer
 		names the length rather than a nil three fields in.
 	]]
 	local sparse = (node.element :: Node).kind == "optional"
+
+	--[[
+		An exact length of zero writes nothing, and **builds nothing from its element**. `Ir` gives
+		that element no bit position, because the array has no position to give one to, so a writer
+		built from it would be a closure over nil masks — which is what this was for an element
+		with flags until the M6 audit (CODEC-4): `{}`, the only legal value, was refused as "a
+		boolean field was given nil".
+
+		The length is still asked, for the message a list with something in it deserves. An array
+		of optionals is never measured (see above), so there the one thing left to refuse is a value
+		that is not a table at all — which the loop below would have found by indexing it, and with
+		no position to index would otherwise pass `check`, and so `nw.validate`, as an empty list.
+	]]
+	if exact == 0 then
+		return function(value: any, _flags: Flags)
+			if not sparse then
+				writeLength(#value, "array")
+			elseif type(value) ~= "table" then
+				error(`[netweave] an array field was given {typeof(value)}`)
+			end
+		end
+	end
 
 	if elements then
 		--[[ An exact length whose element carries flags was unrolled: one node per position, each
@@ -4028,20 +4087,21 @@ local function structReader(node: Node): Reader
 end
 
 --[[
-	Does: builds the reader for an array node. Exact length with flags in the element: one reader
-	      per position, and the reader returns a list of that many values without reading a
-	      length. Otherwise the reader asks `lengthReader` for the count — the exact count, or
-	      the prefix off the wire — holds it against the bytes left in the packet, allocates the
-	      list, and reads that many elements, each with a bitfield of its own when the element
-	      has flags and the length varies
+	Does: builds the reader for an array node. An exact length of zero: a reader that returns a
+	      new empty list and reads nothing, with no reader built for the element. Exact length
+	      with flags in the element: one reader per position, and the reader returns a list of
+	      that many values without reading a length. Otherwise the reader asks `lengthReader`
+	      for the count — the exact count, or the prefix off the wire — holds it against the
+	      bytes left in the packet, allocates the list, and reads that many elements, each with
+	      a bitfield of its own when the element has flags and the length varies
 	Effects: building builds the element's reader, or one per position. Calling the reader moves
 	         the read cursor, allocates the list it returns — sized by the count or by the bytes
 	         remaining, whichever is smaller — and can set the `Buffer.reject` slot
 	On error: never raises. A count outside the declared range returns `{}` with "length out of
 	          range" set by `lengthReader`. A count whose elements cannot fit in the bytes that
 	          remain (known only when the element has a fixed size above zero) sets the reject
-	          slot to "array claims N elements, needing B bytes, and R remain" — a string built
-	          per refusal — and returns `{}` before anything is allocated. Once any rejection is
+	          slot to `ARRAY_PAST_PACKET`, a constant, and returns `{}` before anything is
+	          allocated. Once any rejection is
 	          set the loop stops and returns the list as far as it got; the per-position shape
 	          has no such check and reads every position
 	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
@@ -4051,6 +4111,15 @@ end
 local function arrayReader(node: Node): Reader
 	local readLength = lengthReader(node)
 	local elements = node.elements
+
+	--[[ The writer's rule, mirrored: an exact length of zero reads nothing and builds no reader from
+	     an element that has no bit position. A new table each time, because the value is handed to
+	     game code, which may keep it or write to it. ]]
+	if node.count == 0 then
+		return function(_flags: Flags): any
+			return {}
+		end
+	end
 
 	if elements then
 		local count = #elements
@@ -4105,9 +4174,7 @@ local function arrayReader(node: Node): Reader
 		local available = remaining()
 
 		if perElement and perElement > 0 and count * perElement > available then
-			reject(
-				`array claims {count} elements, needing {count * perElement} bytes, and {available} remain`
-			)
+			reject(ARRAY_PAST_PACKET)
 			return {}
 		end
 
@@ -4147,10 +4214,9 @@ end
 	On error: never raises. A count outside the node's `min..max` returns `{}` with "length out
 	          of range" set by `lengthReader`. A count whose entries cannot fit in the bytes that
 	          remain (known only when key and value both have a fixed size) sets the reject slot
-	          to "map claims N entries, needing B bytes, and R remain" — a string built per
-	          refusal — and returns `{}`. A key that reads as nil sets "a map key is missing".
-	          Once any rejection is set the loop stops, and the entry that was being read is not
-	          stored. A table left holding fewer entries than the declared minimum sets
+	          to `MAP_PAST_PACKET`, a constant, and returns `{}`. A key that reads as nil sets "a
+	          map key is missing". Once any rejection is set the loop stops, and the entry that
+	          was being read is not stored. A table left holding fewer entries than the declared minimum sets
 	          `MAP_UNDER_MINIMUM`, a constant
 	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
 	          the packet. A table returned after a rejection is partial and must not reach game
@@ -4205,7 +4271,7 @@ local function mapReader(node: Node): Reader
 		local available = remaining()
 
 		if perEntry and perEntry > 0 and count * perEntry > available then
-			reject(`map claims {count} entries, needing {count * perEntry} bytes, and {available} remain`)
+			reject(MAP_PAST_PACKET)
 			return {}
 		end
 
@@ -4299,8 +4365,8 @@ end
 	          "string is not valid UTF-8", "string does not match the declared pattern",
 	          "non-finite vector2", "non-finite vector3", "vector3 is not a unit vector",
 	          "non-finite cframe", "cframe rotation is not a unit quaternion", the missing-instance
-	          sentence, "the sidecar holds a <type> where an instance was declared" (built per
-	          refusal), "instance is not a <class>" and "instance is not inside <name>"; the
+	          sentence, "the sidecar holds a value that is not an Instance where an instance was
+	          declared", "instance is not a <class>" and "instance is not inside <name>"; the
 	          rest come from `lengthReader`, `numberReader` and `Buffer` (`truncated`). The
 	          stand-ins: "", an empty buffer, `Vector2.zero`, `Vector3.zero`, `Vector3.zAxis`,
 	          `CFrame.identity`, nil for an instance. A reader that refuses may return before it
@@ -4604,7 +4670,7 @@ function buildReader(node: Node): Reader
 			end
 
 			if not isInstance(value) then
-				reject(`the sidecar holds a {typeof(value)} where an instance was declared`)
+				reject(NOT_AN_INSTANCE)
 				return nil
 			end
 
@@ -4759,7 +4825,7 @@ export type Codec = {
 	:::caution
 	Building sets three module-level flags for the duration of the call — which primitive family
 	the closures are built against, which struct routes they may take, and the field path the
-	datatype writers name in a refusal — and puts back what they held, so it is safe to call from
+	number and datatype writers name in a refusal — and puts back what they held, so it is safe to call from
 	inside another build. It never yields. A build that raises does not put them back.
 	:::
 ]=]
@@ -4915,7 +4981,9 @@ end
 	:::note
 	`path` is where the node sits in its payload — `"pose.at"` — and is only ever read into a
 	message: a vector, cframe or color3 writer that refuses a value says `field "pose.at" holds…`
-	with it and `this value holds…` without. A struct below the node adds its own field names.
+	with it and `this value holds…` without, and a number writer `field "pose.at": 300 is outside
+	the declared range…` with it and the sentence alone without. A struct below the node adds its
+	own field names.
 	:::
 
 	:::caution
