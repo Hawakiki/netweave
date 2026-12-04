@@ -140,6 +140,7 @@ local READ_CHUNK: { [number]: () -> number } = {
 }
 
 local claim = Buffer.claim
+local release = Buffer.release
 local span = Buffer.span
 local reserve = Buffer.reserve
 local reject = Buffer.reject
@@ -204,10 +205,35 @@ local readI16 = Buffer.readI16
 ]]
 local blocked = false
 
+--[[
+	Which of the unrolled struct pairs the subtree being built may use, and a build-time flag for the
+	reason `blocked` is one.
+
+	`"all"` is what every channel gets. The other two exist so that the claim the unrolls rest on —
+	*the same bytes, by a shorter route* — can be checked against the route they shorten, on the
+	same layout, rather than against a different schema that happens to miss them:
+
+	  * `"none"` builds the per-field closures for every struct, which is the codec as it was before
+	    either unroll existed. `tests/fused_runtime.luau` compares buffers against it and
+	    `bench/fused.luau` times against it.
+	  * `"flagged"` skips `fusedStructWriter` and its reader, so a struct of numbers goes through
+	    the flagged pair. Only the benchmark asks for it, to price what folding the two pairs into
+	    one would cost the structs that have no flags.
+]]
+export type Fusing = "all" | "flagged" | "none"
+
+local fusing: Fusing = "all"
+
 local Serdes = {}
 
 local buildWriter: (node: Node) -> Writer
 local buildReader: (node: Node) -> Reader
+local flaggedStructWriter: (fields: { Field }, scope: Scope?) -> Writer?
+local flaggedStructReader: (node: Node, scope: Scope?) -> Reader?
+
+export type Route = "numbers" | "flagged" | "loop"
+
+local routeOf: (node: Node, scope: Scope?) -> Route
 
 -- -------------------------------------------------------------------------------------------------
 -- Scopes
@@ -274,18 +300,43 @@ local function scopedReader(scope: Scope, inner: Reader): Reader
 	end
 end
 
---[[ Wraps a child that opens a bitfield of its own: a dynamic array's element, a map's key or
-     value. Everything else inherits the enclosing scope. ]]
+--[[
+	A node together with the bitfield it opens, when it opens one: the root of a payload, a dynamic
+	array's element, a map's key or value. Everything else inherits the enclosing scope and is built
+	bare.
+
+	A struct that can be unrolled writes and reads its own bitfield (`flaggedStructWriter`), so it
+	is asked first and gets no wrapper. Anything it turns down is the wrapper around whatever
+	`buildWriter` makes of it, exactly as before.
+]]
+local function writerIn(node: Node, scope: Scope?): Writer
+	if scope == nil then
+		return buildWriter(node)
+	end
+
+	local owned = if routeOf(node, scope) == "flagged"
+		then flaggedStructWriter(node.fields :: { Field }, scope)
+		else nil
+
+	return owned or scopedWriter(scope, buildWriter(node))
+end
+
+local function readerIn(node: Node, scope: Scope?): Reader
+	if scope == nil then
+		return buildReader(node)
+	end
+
+	local owned = if routeOf(node, scope) == "flagged" then flaggedStructReader(node, scope) else nil
+
+	return owned or scopedReader(scope, buildReader(node))
+end
+
 local function writerFor(node: Node): Writer
-	local writer = buildWriter(node)
-	local scope = node.scope
-	return if scope then scopedWriter(scope, writer) else writer
+	return writerIn(node, node.scope)
 end
 
 local function readerFor(node: Node): Reader
-	local reader = buildReader(node)
-	local scope = node.scope
-	return if scope then scopedReader(scope, reader) else reader
+	return readerIn(node, node.scope)
 end
 
 -- -------------------------------------------------------------------------------------------------
@@ -568,7 +619,30 @@ type Row = {
 	integral: boolean,
 	storage: Encoding,
 	code: number,
+
+	--[[ Everything below is read only by the flagged pair, `flaggedStructWriter` and
+	     `flaggedStructReader`, and is at rest in a row the numbers-only pair was given. ]]
+
+	--[[ Bytes this field occupies when it is there: its storage's size, and zero for a boolean or
+	     an enum, whose whole value is bits in a bitfield. ]]
+	width: number,
+	--[[ `t.optional` around the field. `presence` is the optional's own bit; `default` is what an
+	     absent one reads as and what the writer does not send, nil when none was declared. ]]
+	optional: boolean,
+	default: (string | boolean | number)?,
+	presence: number,
+	--[[ A boolean's bit, or an enum's tag mask *after* the tag has been shifted down, and how far
+	     that shift is. ]]
+	mask: number,
+	shift: number,
+	--[[ An enum's two directions, both built once: a variant's name to its tag already shifted into
+	     place, so the writer is one lookup and one addition; and the tag back to the name. ]]
+	encoded: { [string]: number },
+	variants: { string },
 }
+
+local NO_VARIANTS: { string } = table.freeze({}) :: any
+local NO_ENCODED: { [string]: number } = table.freeze({}) :: any
 
 local BLANK: Row = {
 	name = "",
@@ -583,74 +657,204 @@ local BLANK: Row = {
 	integral = false,
 	storage = "u8",
 	code = 1,
+	width = 0,
+	optional = false,
+	default = nil,
+	presence = 0,
+	mask = 0,
+	shift = 0,
+	encoded = NO_ENCODED,
+	variants = NO_VARIANTS,
 }
 
---[[ Every field, or nothing. A struct with one string in it is not half fusable — the offsets after
-     that field are not known until it is written — so the test is over the whole struct. ]]
-local function rowsOf(fields: { Field }): ({ Row }?, number)
+--[[ What a row is once any optional around it is set aside, continuing `STORAGE_CODE`: one to five
+     are a number at that storage, six to eight the same quantised, and these two are the fields
+     that are bits rather than bytes. The unrolled bodies below spell them as literals, like the
+     storages, so each comparison is against a constant. ]]
+local CODE_BOOLEAN = 9
+local CODE_ENUM = 10
+
+--[[
+	Every field, or nothing. A struct with one string in it is not half fusable — the offsets after
+	that field are not known until it is written — so the test is over the whole struct.
+
+	`flagged` is which of the two unrolled pairs is asking. Without it a row is a fixed-size number
+	and anything else is a refusal, which is the question `fusedStructWriter` has asked since
+	`PLAN-M4` phase 7. With it three more things are rows (issue #9):
+
+	  * `t.boolean`, which is one bit of a bitfield and no bytes;
+	  * `t.enum`, which is a tag in the same bitfield. A single-variant enum has no tag and nothing
+	    to say where one would go, and is left to the loop;
+	  * `t.optional` around any of those three. Its presence bit is a boolean by another name, and
+	    its bytes are there or not, so `at` is where the field starts *if every optional before it is
+	    present* and the writer moves its base back by `width` for each one that is not.
+
+	**And every one of those bits has to sit in the same chunk**, which is the third thing returned:
+	the chunk's index, or zero for a struct that has no bits at all. A bitfield of more than sixteen
+	bits can be several integers (`Ir.bitChunks`), and a struct whose flags are spread over two of
+	them would need a table store per flag — which is what the loop already does. Inside one chunk
+	the unroll gathers them in a register and stores once. `bench/fused.luau`'s exact-length shape
+	is sixteen rows in a 48-bit field, and exactly one of them lands across the boundary.
+]]
+local function rowsOf(fields: { Field }, flagged: boolean): ({ Row }?, number, number)
 	local count = #fields
 
 	if count == 0 or count > FUSED_MAX then
-		return nil, 0
+		return nil, 0, 0
 	end
 
 	local rows: { Row } = sized(count)
 	local at = 0
+	local shared = 0
 
-	for index, field in fields do
-		local node = field.node
-		local size = node.fixedSize
-		local storage = node.storage
-		local code = if storage then STORAGE_CODE[storage] else nil
-
-		--[[ `bits ~= 0` is the flag-carrying case — a boolean, an enum, an optional's presence bit —
-		     and those are written into a scope rather than into bytes, so their position here is not
-		     a byte offset at all.
-
-		     A storage with no code is one the branch chain below cannot name, and the fallback is
-		     the general writer rather than a guess: `Ir.lowerNumber` produces five of the eight, and
-		     a sixth arriving later must be added there deliberately or it keeps today's speed. ]]
-		if node.kind ~= "number" or size == nil or size == 0 or node.bits ~= 0 or code == nil then
-			return nil, 0
+	local function joins(chunk: number): boolean
+		if shared ~= 0 and shared ~= chunk then
+			return false
 		end
 
-		--[[ A `u53` or `i53` whose range did not narrow is carried in an `f64` and still has to be a
-		     whole number, which is a check the unroll below does not make. Folding it in would be a
-		     test per field on every struct in the library for a shape few have — the same trade the
-		     quantised arms are the answer to, and here the honest answer is the loop writer, which
-		     asks it already. ]]
-		if node.whole and FRACTIONAL[storage :: string] then
-			return nil, 0
-		end
-
-		local min = node.min :: number
-		local max = node.max :: number
-		local step = node.step
-
-		rows[index] = {
-			name = field.name,
-			at = at,
-			min = min,
-			max = max,
-			lo = if storage == "f32" then asF32(min) else min,
-			hi = if storage == "f32" then asF32(max) else max,
-			offset = node.offset :: number,
-			scale = if step then 1 / step else 1,
-			unit = step or 1,
-			integral = node.whole == true,
-			--[[ `code == nil` above rejects a node with no storage, so this is narrowed by that guard
-			     rather than by the annotation; the solver does not carry the narrowing across the
-			     table literal. ]]
-			storage = storage :: Encoding,
-			--[[ Quantised codes are the plain ones plus five, so the chain keeps `u8` first and a field
-			     that is not quantised never reaches the three arms that are. ]]
-			code = if step then code + 5 else code,
-		}
-
-		at += size
+		shared = chunk
+		return true
 	end
 
-	return rows, at
+	for index, field in fields do
+		local outer = field.node
+		local optional = outer.kind == "optional"
+		local node = if optional then outer.inner :: Node else outer
+		local kind = node.kind
+
+		if (optional or kind ~= "number") and not flagged then
+			return nil, 0, 0
+		end
+
+		local row = table.clone(BLANK)
+		row.name = field.name
+		row.at = at
+
+		if optional then
+			if not joins(outer.chunkIndex :: number) then
+				return nil, 0, 0
+			end
+
+			row.optional = true
+			row.default = outer.default
+			row.presence = outer.mask :: number
+		end
+
+		if kind == "number" then
+			local size = node.fixedSize
+			local storage = node.storage
+			local code = if storage then STORAGE_CODE[storage] else nil
+
+			--[[ A storage with no code is one the branch chain below cannot name, and the fallback is
+			     the general writer rather than a guess: `Ir.lowerNumber` produces five of the eight, and
+			     a sixth arriving later must be added there deliberately or it keeps today's speed. ]]
+			if size == nil or size == 0 or node.bits ~= 0 or code == nil then
+				return nil, 0, 0
+			end
+
+			--[[ A `u53` or `i53` whose range did not narrow is carried in an `f64` and still has to be a
+			     whole number, which is a check the unroll below does not make. Folding it in would be a
+			     test per field on every struct in the library for a shape few have — the same trade the
+			     quantised arms are the answer to, and here the honest answer is the loop writer, which
+			     asks it already. ]]
+			if node.whole and FRACTIONAL[storage :: string] then
+				return nil, 0, 0
+			end
+
+			local min = node.min :: number
+			local max = node.max :: number
+			local step = node.step
+
+			row.min = min
+			row.max = max
+			row.lo = if storage == "f32" then asF32(min) else min
+			row.hi = if storage == "f32" then asF32(max) else max
+			row.offset = node.offset :: number
+			row.scale = if step then 1 / step else 1
+			row.unit = step or 1
+			row.integral = node.whole == true
+			--[[ `code == nil` above rejects a node with no storage, so this is narrowed by that guard
+			     rather than by the annotation; the solver does not carry the narrowing across the
+			     assignment. ]]
+			row.storage = storage :: Encoding
+			--[[ Quantised codes are the plain ones plus five, so the chain keeps `u8` first and a field
+			     that is not quantised never reaches the three arms that are. ]]
+			row.code = if step then code + 5 else code
+			row.width = size
+
+			at += size
+		elseif kind == "boolean" then
+			if not joins(node.chunkIndex :: number) then
+				return nil, 0, 0
+			end
+
+			row.code = CODE_BOOLEAN
+			row.mask = node.mask :: number
+		elseif kind == "enum" then
+			local bits = node.bits
+			local chunks = node.tagChunks
+			local masks = node.tagMasks
+
+			if bits == 0 or chunks == nil or masks == nil then
+				return nil, 0, 0
+			end
+
+			for bit = 1, bits do
+				if not joins(chunks[bit]) then
+					return nil, 0, 0
+				end
+			end
+
+			--[[ Bits are handed out in order (`Ir.assignBits`), so inside one chunk the tag is a run
+			     and its lowest bit says where the run starts. ]]
+			local shift = bit32.countrz(masks[1])
+			local encoded: { [string]: number } = {}
+
+			for name, position in node.lookup :: { [string]: number } do
+				encoded[name] = bit32.lshift(position - 1, shift)
+			end
+
+			row.code = CODE_ENUM
+			row.shift = shift
+			row.mask = bit32.lshift(1, bits) - 1
+			row.encoded = encoded
+			row.variants = node.variants :: { string }
+		else
+			return nil, 0, 0
+		end
+
+		rows[index] = row
+	end
+
+	return rows, at, shared
+end
+
+--[[
+	Which of the three a struct gets, asked in one place so that the four that build one — a writer
+	and a reader, each with and without a bitfield of the struct's own — cannot come to different
+	answers, and so that `Serdes.pathOf` reports the answer rather than a second derivation of it.
+
+	`scope` is the bitfield the struct opens, when it opens one. A struct that does is never a
+	struct of numbers, since a bitfield means it has flags.
+]]
+function routeOf(node: Node, scope: Scope?): Route
+	local fields = node.fields
+
+	if node.kind ~= "struct" or fields == nil or fusing == "none" then
+		return "loop"
+	end
+
+	if fusing == "all" and scope == nil and rowsOf(fields, false) then
+		return "numbers"
+	end
+
+	--[[ An owned bitfield has to be one integer, which is `flaggedStructWriter`'s own test and is
+	     repeated here so the answer and the builder agree. ]]
+	if rowsOf(fields, true) and (scope == nil or #scope.chunks == 1) then
+		return "flagged"
+	end
+
+	return "loop"
 end
 
 --[[
@@ -666,6 +870,16 @@ local function refuseField(row: Row, value: any): ()
 		error(`[netweave] field "{row.name}" is missing`)
 	end
 
+	--[[ The two rows that are not numbers, in `buildWriter`'s and `enumWriter`'s words. Before the
+	     comparison below, because that comparison is not one a boolean or a string can be put to. ]]
+	if row.code == CODE_BOOLEAN then
+		error(`[netweave] a boolean field was given {typeof(value)}`)
+	end
+
+	if row.code == CODE_ENUM then
+		error(`[netweave] "{tostring(value)}" is not a variant of this enum`)
+	end
+
 	if not (value >= row.min and value <= row.max) then
 		error(`[netweave] {value} is outside the declared range {row.min}..{row.max}`)
 	end
@@ -674,7 +888,7 @@ local function refuseField(row: Row, value: any): ()
 end
 
 local function fusedStructWriter(fields: { Field }): Writer?
-	local rows, size = rowsOf(fields)
+	local rows, size = rowsOf(fields, false)
 
 	if rows == nil then
 		return nil
@@ -959,6 +1173,585 @@ local function fusedStructWriter(fields: { Field }): Writer?
 	end
 end
 
+-- -------------------------------------------------------------------------------------------------
+-- A struct of numbers and flags, written in one claim
+-- -------------------------------------------------------------------------------------------------
+
+--[[
+	Issue #9. `fusedStructWriter` above takes a struct only when every field is a fixed-size number,
+	so one `t.boolean`, one `t.enum` or one `t.optional` sent the whole struct to the loop — and a
+	row of game state is a few numbers, an alive flag and a state enum more often than it is anything
+	else. This is the same unroll for those structs: one claim, the primitive named at the call
+	site, and three more things a slot can be.
+
+	**The wire does not move.** A flag was never a byte of the struct: it is a bit in a bitfield
+	that is reserved ahead of the values and patched after them (`scopedWriter`), and this puts the
+	same bits in the same places. What changes is who gathers them and how often they are stored.
+	`tests/fused_runtime.luau` builds every shape both ways from one layout and compares the buffers.
+
+	**The bits are gathered in a register and stored once.** `rowsOf` only answers when every flag
+	the struct owns is in one chunk, so they are one integer, and there are two places it can go:
+
+	  * the struct opened the bitfield itself — it is the root of a payload, or an element of a
+	    counted array or a map — and `scope` says so. Then the bitfield is the first bytes of the
+	    claim and is written with everything else, which is the shape the issue asked for: *the flag
+	    byte written once, at a known offset*. There is no `scopedWriter` around such a struct at
+	    all, and that is three calls a row that are not made: the wrapper, its `reserve`, and the
+	    patch it fetched from a table.
+	  * the bitfield belongs to something further out — a struct inside a struct, or a position of
+	    an exact-length array — and the integer is `bor`ed into that scope's accumulator, one table
+	    store a struct where the per-field closures made one a flag.
+
+	Gathered with `+`, not `bor`: every mask here is a distinct bit handed out once by
+	`Ir.assignBits` and each slot adds its own at most once, so the sum *is* the union, and an
+	addition is an instruction where `bor` is a call the VM has to recognise.
+
+	**Why this is a second function rather than three more arms in the first.** A flag row cannot
+	reach the range check a number row starts with — `true >= 0` raises — so the kind has to be
+	asked before it, and an optional before that. That is three tests a slot, and
+	`bench/fused.luau` prices them by sending `move`, a struct of five numbers, through this writer
+	instead of the one above (`Serdes.build`'s second argument). The header of that file records
+	what it printed; the rule it is held to is the one the quantised arms were held to in `Row` —
+	a plain field pays nothing for a feature it does not use.
+
+	Two things here have no counterpart above.
+
+	An **optional number** makes the struct one of several sizes. The offsets are computed as if
+	every optional were present and the claim is for that size; an absent one moves the base back
+	by its width, so every offset after it lands where the loop would have put it, and what was not
+	used is handed back in one `Buffer.release` at the end. Measuring first instead is a second
+	walk over the fields of every packet to save a call on the ones with something absent. Such a
+	struct is never inside a block — an optional number's `fixedSize` is nil and that reaches the
+	root (`Ir.lower`) — so the claim is always the end of the buffer and releasing its tail is
+	safe.
+
+	The **early exits are `break`, not `return`**, out of a `repeat` that runs once, because the
+	release and the store have to happen whichever arity the struct stops at, and the alternative is
+	the same dozen lines written eight times.
+]]
+function flaggedStructWriter(fields: { Field }, scope: Scope?): Writer?
+	local rows, size, chunk = rowsOf(fields, true)
+
+	if rows == nil then
+		return nil
+	end
+
+	local count = #rows
+
+	--[[ Where the gathered bits go: nowhere (0), into the enclosing scope's accumulator (1), or
+	     into this struct's own bitfield as a `u8`, `u16` or `u32` (2, 3, 4). A number for the reason
+	     a storage is one — the store below has to be a branch to a named primitive. ]]
+	local own = 0
+	local mode = if chunk == 0 then 0 else 1
+
+	if scope then
+		--[[ A bitfield of three bytes, or of more than four, is more than one integer, and the
+		     register this unroll gathers into is one. `scopedWriter` and the loop take those.
+
+		     `rowsOf` has already said no to every such struct — all of an owned bitfield's bits
+		     belong to its rows, so two chunks are two chunks of rows — and removing this test
+		     changes no behaviour (measured, `tests/fused_runtime.luau`). It stays because the store
+		     at the end is only right for one, two and four bytes, and that should not rest on an
+		     argument made in another function. ]]
+		if #scope.chunks ~= 1 then
+			return nil
+		end
+
+		own = scope.bytes
+		mode = if own == 1 then 2 elseif own == 2 then 3 else 4
+	end
+
+	size += own
+
+	local r1, r2 = rows[1], rows[2] or BLANK
+	local r3, r4 = rows[3] or BLANK, rows[4] or BLANK
+	local r5, r6 = rows[5] or BLANK, rows[6] or BLANK
+	local r7, r8 = rows[7] or BLANK, rows[8] or BLANK
+
+	local n1, a1, i1, o1, s1, lo1, hi1 = r1.name, r1.at + own, r1.integral, r1.offset, r1.code, r1.min, r1.max
+	local k1, w1, q1, d1, p1 = r1.scale, r1.width, r1.optional, r1.default, r1.presence
+	local m1, e1 = r1.mask, r1.encoded
+	local n2, a2, i2, o2, s2, lo2, hi2 = r2.name, r2.at + own, r2.integral, r2.offset, r2.code, r2.min, r2.max
+	local k2, w2, q2, d2, p2 = r2.scale, r2.width, r2.optional, r2.default, r2.presence
+	local m2, e2 = r2.mask, r2.encoded
+	local n3, a3, i3, o3, s3, lo3, hi3 = r3.name, r3.at + own, r3.integral, r3.offset, r3.code, r3.min, r3.max
+	local k3, w3, q3, d3, p3 = r3.scale, r3.width, r3.optional, r3.default, r3.presence
+	local m3, e3 = r3.mask, r3.encoded
+	local n4, a4, i4, o4, s4, lo4, hi4 = r4.name, r4.at + own, r4.integral, r4.offset, r4.code, r4.min, r4.max
+	local k4, w4, q4, d4, p4 = r4.scale, r4.width, r4.optional, r4.default, r4.presence
+	local m4, e4 = r4.mask, r4.encoded
+	local n5, a5, i5, o5, s5, lo5, hi5 = r5.name, r5.at + own, r5.integral, r5.offset, r5.code, r5.min, r5.max
+	local k5, w5, q5, d5, p5 = r5.scale, r5.width, r5.optional, r5.default, r5.presence
+	local m5, e5 = r5.mask, r5.encoded
+	local n6, a6, i6, o6, s6, lo6, hi6 = r6.name, r6.at + own, r6.integral, r6.offset, r6.code, r6.min, r6.max
+	local k6, w6, q6, d6, p6 = r6.scale, r6.width, r6.optional, r6.default, r6.presence
+	local m6, e6 = r6.mask, r6.encoded
+	local n7, a7, i7, o7, s7, lo7, hi7 = r7.name, r7.at + own, r7.integral, r7.offset, r7.code, r7.min, r7.max
+	local k7, w7, q7, d7, p7 = r7.scale, r7.width, r7.optional, r7.default, r7.presence
+	local m7, e7 = r7.mask, r7.encoded
+	local n8, a8, i8, o8, s8, lo8, hi8 = r8.name, r8.at + own, r8.integral, r8.offset, r8.code, r8.min, r8.max
+	local k8, w8, q8, d8, p8 = r8.scale, r8.width, r8.optional, r8.default, r8.presence
+	local m8, e8 = r8.mask, r8.encoded
+
+	return function(value: any, flags: Flags)
+		local out, base = claim(size)
+		local at = base
+		local bits = 0
+
+		repeat
+			local v1 = value[n1]
+
+			if q1 and (v1 == nil or v1 == d1) then
+				at -= w1
+			else
+				if s1 <= 8 then
+					if v1 == nil or not (v1 >= lo1 and v1 <= hi1) or (i1 and v1 % 1 ~= 0) then
+						refuseField(r1, v1)
+					end
+
+					local to1 = at + a1
+					local raw1 = v1 - o1
+
+					if s1 == 1 then
+						buffer.writeu8(out, to1, raw1)
+					elseif s1 == 2 then
+						buffer.writeu16(out, to1, raw1)
+					elseif s1 == 3 then
+						buffer.writeu32(out, to1, raw1)
+					elseif s1 == 4 then
+						buffer.writef32(out, to1, raw1)
+					elseif s1 == 5 then
+						buffer.writef64(out, to1, raw1)
+					elseif s1 == 6 then
+						buffer.writeu8(out, to1, raw1 * k1 + 0.5)
+					elseif s1 == 7 then
+						buffer.writeu16(out, to1, raw1 * k1 + 0.5)
+					else
+						buffer.writeu32(out, to1, raw1 * k1 + 0.5)
+					end
+				elseif s1 == 9 then
+					if v1 == true then
+						bits += m1
+					elseif v1 ~= false then
+						refuseField(r1, v1)
+					end
+				else
+					local tag1 = e1[v1]
+
+					if tag1 == nil then
+						refuseField(r1, v1)
+					end
+
+					bits += tag1
+				end
+
+				if q1 then
+					bits += p1
+				end
+			end
+
+			if count < 2 then
+				break
+			end
+
+			local v2 = value[n2]
+
+			if q2 and (v2 == nil or v2 == d2) then
+				at -= w2
+			else
+				if s2 <= 8 then
+					if v2 == nil or not (v2 >= lo2 and v2 <= hi2) or (i2 and v2 % 1 ~= 0) then
+						refuseField(r2, v2)
+					end
+
+					local to2 = at + a2
+					local raw2 = v2 - o2
+
+					if s2 == 1 then
+						buffer.writeu8(out, to2, raw2)
+					elseif s2 == 2 then
+						buffer.writeu16(out, to2, raw2)
+					elseif s2 == 3 then
+						buffer.writeu32(out, to2, raw2)
+					elseif s2 == 4 then
+						buffer.writef32(out, to2, raw2)
+					elseif s2 == 5 then
+						buffer.writef64(out, to2, raw2)
+					elseif s2 == 6 then
+						buffer.writeu8(out, to2, raw2 * k2 + 0.5)
+					elseif s2 == 7 then
+						buffer.writeu16(out, to2, raw2 * k2 + 0.5)
+					else
+						buffer.writeu32(out, to2, raw2 * k2 + 0.5)
+					end
+				elseif s2 == 9 then
+					if v2 == true then
+						bits += m2
+					elseif v2 ~= false then
+						refuseField(r2, v2)
+					end
+				else
+					local tag2 = e2[v2]
+
+					if tag2 == nil then
+						refuseField(r2, v2)
+					end
+
+					bits += tag2
+				end
+
+				if q2 then
+					bits += p2
+				end
+			end
+
+			if count < 3 then
+				break
+			end
+
+			local v3 = value[n3]
+
+			if q3 and (v3 == nil or v3 == d3) then
+				at -= w3
+			else
+				if s3 <= 8 then
+					if v3 == nil or not (v3 >= lo3 and v3 <= hi3) or (i3 and v3 % 1 ~= 0) then
+						refuseField(r3, v3)
+					end
+
+					local to3 = at + a3
+					local raw3 = v3 - o3
+
+					if s3 == 1 then
+						buffer.writeu8(out, to3, raw3)
+					elseif s3 == 2 then
+						buffer.writeu16(out, to3, raw3)
+					elseif s3 == 3 then
+						buffer.writeu32(out, to3, raw3)
+					elseif s3 == 4 then
+						buffer.writef32(out, to3, raw3)
+					elseif s3 == 5 then
+						buffer.writef64(out, to3, raw3)
+					elseif s3 == 6 then
+						buffer.writeu8(out, to3, raw3 * k3 + 0.5)
+					elseif s3 == 7 then
+						buffer.writeu16(out, to3, raw3 * k3 + 0.5)
+					else
+						buffer.writeu32(out, to3, raw3 * k3 + 0.5)
+					end
+				elseif s3 == 9 then
+					if v3 == true then
+						bits += m3
+					elseif v3 ~= false then
+						refuseField(r3, v3)
+					end
+				else
+					local tag3 = e3[v3]
+
+					if tag3 == nil then
+						refuseField(r3, v3)
+					end
+
+					bits += tag3
+				end
+
+				if q3 then
+					bits += p3
+				end
+			end
+
+			if count < 4 then
+				break
+			end
+
+			local v4 = value[n4]
+
+			if q4 and (v4 == nil or v4 == d4) then
+				at -= w4
+			else
+				if s4 <= 8 then
+					if v4 == nil or not (v4 >= lo4 and v4 <= hi4) or (i4 and v4 % 1 ~= 0) then
+						refuseField(r4, v4)
+					end
+
+					local to4 = at + a4
+					local raw4 = v4 - o4
+
+					if s4 == 1 then
+						buffer.writeu8(out, to4, raw4)
+					elseif s4 == 2 then
+						buffer.writeu16(out, to4, raw4)
+					elseif s4 == 3 then
+						buffer.writeu32(out, to4, raw4)
+					elseif s4 == 4 then
+						buffer.writef32(out, to4, raw4)
+					elseif s4 == 5 then
+						buffer.writef64(out, to4, raw4)
+					elseif s4 == 6 then
+						buffer.writeu8(out, to4, raw4 * k4 + 0.5)
+					elseif s4 == 7 then
+						buffer.writeu16(out, to4, raw4 * k4 + 0.5)
+					else
+						buffer.writeu32(out, to4, raw4 * k4 + 0.5)
+					end
+				elseif s4 == 9 then
+					if v4 == true then
+						bits += m4
+					elseif v4 ~= false then
+						refuseField(r4, v4)
+					end
+				else
+					local tag4 = e4[v4]
+
+					if tag4 == nil then
+						refuseField(r4, v4)
+					end
+
+					bits += tag4
+				end
+
+				if q4 then
+					bits += p4
+				end
+			end
+
+			if count < 5 then
+				break
+			end
+
+			local v5 = value[n5]
+
+			if q5 and (v5 == nil or v5 == d5) then
+				at -= w5
+			else
+				if s5 <= 8 then
+					if v5 == nil or not (v5 >= lo5 and v5 <= hi5) or (i5 and v5 % 1 ~= 0) then
+						refuseField(r5, v5)
+					end
+
+					local to5 = at + a5
+					local raw5 = v5 - o5
+
+					if s5 == 1 then
+						buffer.writeu8(out, to5, raw5)
+					elseif s5 == 2 then
+						buffer.writeu16(out, to5, raw5)
+					elseif s5 == 3 then
+						buffer.writeu32(out, to5, raw5)
+					elseif s5 == 4 then
+						buffer.writef32(out, to5, raw5)
+					elseif s5 == 5 then
+						buffer.writef64(out, to5, raw5)
+					elseif s5 == 6 then
+						buffer.writeu8(out, to5, raw5 * k5 + 0.5)
+					elseif s5 == 7 then
+						buffer.writeu16(out, to5, raw5 * k5 + 0.5)
+					else
+						buffer.writeu32(out, to5, raw5 * k5 + 0.5)
+					end
+				elseif s5 == 9 then
+					if v5 == true then
+						bits += m5
+					elseif v5 ~= false then
+						refuseField(r5, v5)
+					end
+				else
+					local tag5 = e5[v5]
+
+					if tag5 == nil then
+						refuseField(r5, v5)
+					end
+
+					bits += tag5
+				end
+
+				if q5 then
+					bits += p5
+				end
+			end
+
+			if count < 6 then
+				break
+			end
+
+			local v6 = value[n6]
+
+			if q6 and (v6 == nil or v6 == d6) then
+				at -= w6
+			else
+				if s6 <= 8 then
+					if v6 == nil or not (v6 >= lo6 and v6 <= hi6) or (i6 and v6 % 1 ~= 0) then
+						refuseField(r6, v6)
+					end
+
+					local to6 = at + a6
+					local raw6 = v6 - o6
+
+					if s6 == 1 then
+						buffer.writeu8(out, to6, raw6)
+					elseif s6 == 2 then
+						buffer.writeu16(out, to6, raw6)
+					elseif s6 == 3 then
+						buffer.writeu32(out, to6, raw6)
+					elseif s6 == 4 then
+						buffer.writef32(out, to6, raw6)
+					elseif s6 == 5 then
+						buffer.writef64(out, to6, raw6)
+					elseif s6 == 6 then
+						buffer.writeu8(out, to6, raw6 * k6 + 0.5)
+					elseif s6 == 7 then
+						buffer.writeu16(out, to6, raw6 * k6 + 0.5)
+					else
+						buffer.writeu32(out, to6, raw6 * k6 + 0.5)
+					end
+				elseif s6 == 9 then
+					if v6 == true then
+						bits += m6
+					elseif v6 ~= false then
+						refuseField(r6, v6)
+					end
+				else
+					local tag6 = e6[v6]
+
+					if tag6 == nil then
+						refuseField(r6, v6)
+					end
+
+					bits += tag6
+				end
+
+				if q6 then
+					bits += p6
+				end
+			end
+
+			if count < 7 then
+				break
+			end
+
+			local v7 = value[n7]
+
+			if q7 and (v7 == nil or v7 == d7) then
+				at -= w7
+			else
+				if s7 <= 8 then
+					if v7 == nil or not (v7 >= lo7 and v7 <= hi7) or (i7 and v7 % 1 ~= 0) then
+						refuseField(r7, v7)
+					end
+
+					local to7 = at + a7
+					local raw7 = v7 - o7
+
+					if s7 == 1 then
+						buffer.writeu8(out, to7, raw7)
+					elseif s7 == 2 then
+						buffer.writeu16(out, to7, raw7)
+					elseif s7 == 3 then
+						buffer.writeu32(out, to7, raw7)
+					elseif s7 == 4 then
+						buffer.writef32(out, to7, raw7)
+					elseif s7 == 5 then
+						buffer.writef64(out, to7, raw7)
+					elseif s7 == 6 then
+						buffer.writeu8(out, to7, raw7 * k7 + 0.5)
+					elseif s7 == 7 then
+						buffer.writeu16(out, to7, raw7 * k7 + 0.5)
+					else
+						buffer.writeu32(out, to7, raw7 * k7 + 0.5)
+					end
+				elseif s7 == 9 then
+					if v7 == true then
+						bits += m7
+					elseif v7 ~= false then
+						refuseField(r7, v7)
+					end
+				else
+					local tag7 = e7[v7]
+
+					if tag7 == nil then
+						refuseField(r7, v7)
+					end
+
+					bits += tag7
+				end
+
+				if q7 then
+					bits += p7
+				end
+			end
+
+			if count < 8 then
+				break
+			end
+
+			local v8 = value[n8]
+
+			if q8 and (v8 == nil or v8 == d8) then
+				at -= w8
+			else
+				if s8 <= 8 then
+					if v8 == nil or not (v8 >= lo8 and v8 <= hi8) or (i8 and v8 % 1 ~= 0) then
+						refuseField(r8, v8)
+					end
+
+					local to8 = at + a8
+					local raw8 = v8 - o8
+
+					if s8 == 1 then
+						buffer.writeu8(out, to8, raw8)
+					elseif s8 == 2 then
+						buffer.writeu16(out, to8, raw8)
+					elseif s8 == 3 then
+						buffer.writeu32(out, to8, raw8)
+					elseif s8 == 4 then
+						buffer.writef32(out, to8, raw8)
+					elseif s8 == 5 then
+						buffer.writef64(out, to8, raw8)
+					elseif s8 == 6 then
+						buffer.writeu8(out, to8, raw8 * k8 + 0.5)
+					elseif s8 == 7 then
+						buffer.writeu16(out, to8, raw8 * k8 + 0.5)
+					else
+						buffer.writeu32(out, to8, raw8 * k8 + 0.5)
+					end
+				elseif s8 == 9 then
+					if v8 == true then
+						bits += m8
+					elseif v8 ~= false then
+						refuseField(r8, v8)
+					end
+				else
+					local tag8 = e8[v8]
+
+					if tag8 == nil then
+						refuseField(r8, v8)
+					end
+
+					bits += tag8
+				end
+
+				if q8 then
+					bits += p8
+				end
+			end
+		until true
+
+		if at ~= base then
+			release(base - at)
+		end
+
+		if mode == 1 then
+			flags[chunk] = bor(flags[chunk], bits)
+		elseif mode == 2 then
+			buffer.writeu8(out, base, bits)
+		elseif mode == 3 then
+			buffer.writeu16(out, base, bits)
+		elseif mode == 4 then
+			buffer.writeu32(out, base, bits)
+		end
+	end
+end
+
 --[[
 	A tag, then whichever branch it names.
 
@@ -1019,7 +1812,11 @@ local function structWriter(node: Node): Writer
 	local fields = node.fields :: { Field }
 	local count = #fields
 
-	local fused = fusedStructWriter(fields)
+	local route = routeOf(node, nil)
+	local fused = if route == "numbers"
+		then fusedStructWriter(fields)
+		elseif route == "flagged" then flaggedStructWriter(fields, nil)
+		else nil
 
 	if fused then
 		return fused
@@ -1600,7 +2397,7 @@ end
 	    bounds the *encoding* can hold. `numberReader` carries the measurement that forced that.
 ]]
 local function fusedStructReader(node: Node): Reader?
-	local rows, size = rowsOf(node.fields :: { Field })
+	local rows, size = rowsOf(node.fields :: { Field }, false)
 
 	if rows == nil then
 		return nil
@@ -1898,6 +2695,576 @@ local function fusedStructReader(node: Node): Reader?
 end
 
 --[[
+	`flaggedStructWriter`'s mirror (issue #9), and `fusedStructReader`'s with the same three kinds of
+	slot added: a boolean, an enum, and an optional around either or around a number.
+
+	This is the receive path, so every question the per-field readers ask is asked here too, and
+	answered the way they answer it — a refusal through `Buffer.reject`, never a raise (G4):
+
+	  * a number outside its range, or NaN, is refused with `numberReader`'s reason and reads as the
+	    declared minimum;
+	  * an enum tag naming no variant — three variants are two bits and a peer can put 3 in them — is
+	    refused with `enumReader`'s reason and reads as the first variant;
+	  * an optional's presence bit decides whether its bytes are there, and a clear one reads as the
+	    declared default, exactly as the optional reader hands it back.
+
+	**Two spans at most, and every read is inside one of them.** The first covers what is there
+	whatever the flags say: the struct's own bitfield when it has one, and every field that is not
+	an optional number. The flags are read out of it — or were read already, by the scope further
+	out — and only then is it known which optional numbers follow, so a second span covers exactly
+	those. A span sized as if everything were present would refuse an honest packet that ends with
+	an absent field; one sized for nothing optional would read past the limit on a hostile packet
+	that set every bit. A struct with no optional number never makes the second call.
+
+	Bits of an owned bitfield that no field was assigned are not looked at, which is what
+	`scopedReader` does with them too.
+
+	One thing differs from the loop, and it already differed for a struct of numbers: a span is
+	refused before any field is looked at, so a packet that is both cut short *and* carries a bad
+	value is reported as `truncated`, where the loop would have named whichever came first. Both
+	refuse it, and a refused payload is dropped whole either way.
+]]
+function flaggedStructReader(node: Node, scope: Scope?): Reader?
+	local rows, size, chunk = rowsOf(node.fields :: { Field }, true)
+
+	if rows == nil then
+		return nil
+	end
+
+	local template = node.template :: { [string]: boolean }
+	local count = #rows
+
+	--[[ Where the gathered bits go: nowhere (0), into the enclosing scope's accumulator (1), or
+	     into this struct's own bitfield as a `u8`, `u16` or `u32` (2, 3, 4). A number for the reason
+	     a storage is one — the store below has to be a branch to a named primitive. ]]
+	local own = 0
+	local mode = if chunk == 0 then 0 else 1
+
+	if scope then
+		--[[ A bitfield of three bytes, or of more than four, is more than one integer, and the
+		     register this unroll gathers into is one. `scopedWriter` and the loop take those.
+
+		     `rowsOf` has already said no to every such struct — all of an owned bitfield's bits
+		     belong to its rows, so two chunks are two chunks of rows — and removing this test
+		     changes no behaviour (measured, `tests/fused_runtime.luau`). It stays because the store
+		     at the end is only right for one, two and four bytes, and that should not rest on an
+		     argument made in another function. ]]
+		if #scope.chunks ~= 1 then
+			return nil
+		end
+
+		own = scope.bytes
+		mode = if own == 1 then 2 elseif own == 2 then 3 else 4
+	end
+
+	--[[ The bytes that are there whatever the flags say, and whether there can be any others. ]]
+	local least = own + size
+	local variable = false
+
+	--[[ What a truncated run comes back as, for the reason `fusedStructReader` gives: a number at
+	     its declared minimum, a boolean false, an enum at its first variant, an optional at its
+	     default — each of them what the per-field reader hands back for a value it refused. ]]
+	local blank: { [string]: any } = table.clone(template) :: any
+
+	for _, row in rows do
+		if row.optional then
+			blank[row.name] = row.default
+			least -= row.width
+			variable = variable or row.width > 0
+		elseif row.code == CODE_BOOLEAN then
+			blank[row.name] = false
+		elseif row.code == CODE_ENUM then
+			blank[row.name] = row.variants[1]
+		else
+			blank[row.name] = row.lo
+		end
+	end
+
+	local r1, r2 = rows[1], rows[2] or BLANK
+	local r3, r4 = rows[3] or BLANK, rows[4] or BLANK
+	local r5, r6 = rows[5] or BLANK, rows[6] or BLANK
+	local r7, r8 = rows[7] or BLANK, rows[8] or BLANK
+
+	local n1, a1, o1, s1, lo1, hi1, u1 = r1.name, r1.at + own, r1.offset, r1.code, r1.lo, r1.hi, r1.unit
+	local w1, q1, d1, p1 = r1.width, r1.optional, r1.default, r1.presence
+	local m1, sh1, names1 = r1.mask, r1.shift, r1.variants
+	local first1 = names1[1]
+	local n2, a2, o2, s2, lo2, hi2, u2 = r2.name, r2.at + own, r2.offset, r2.code, r2.lo, r2.hi, r2.unit
+	local w2, q2, d2, p2 = r2.width, r2.optional, r2.default, r2.presence
+	local m2, sh2, names2 = r2.mask, r2.shift, r2.variants
+	local first2 = names2[1]
+	local n3, a3, o3, s3, lo3, hi3, u3 = r3.name, r3.at + own, r3.offset, r3.code, r3.lo, r3.hi, r3.unit
+	local w3, q3, d3, p3 = r3.width, r3.optional, r3.default, r3.presence
+	local m3, sh3, names3 = r3.mask, r3.shift, r3.variants
+	local first3 = names3[1]
+	local n4, a4, o4, s4, lo4, hi4, u4 = r4.name, r4.at + own, r4.offset, r4.code, r4.lo, r4.hi, r4.unit
+	local w4, q4, d4, p4 = r4.width, r4.optional, r4.default, r4.presence
+	local m4, sh4, names4 = r4.mask, r4.shift, r4.variants
+	local first4 = names4[1]
+	local n5, a5, o5, s5, lo5, hi5, u5 = r5.name, r5.at + own, r5.offset, r5.code, r5.lo, r5.hi, r5.unit
+	local w5, q5, d5, p5 = r5.width, r5.optional, r5.default, r5.presence
+	local m5, sh5, names5 = r5.mask, r5.shift, r5.variants
+	local first5 = names5[1]
+	local n6, a6, o6, s6, lo6, hi6, u6 = r6.name, r6.at + own, r6.offset, r6.code, r6.lo, r6.hi, r6.unit
+	local w6, q6, d6, p6 = r6.width, r6.optional, r6.default, r6.presence
+	local m6, sh6, names6 = r6.mask, r6.shift, r6.variants
+	local first6 = names6[1]
+	local n7, a7, o7, s7, lo7, hi7, u7 = r7.name, r7.at + own, r7.offset, r7.code, r7.lo, r7.hi, r7.unit
+	local w7, q7, d7, p7 = r7.width, r7.optional, r7.default, r7.presence
+	local m7, sh7, names7 = r7.mask, r7.shift, r7.variants
+	local first7 = names7[1]
+	local n8, a8, o8, s8, lo8, hi8, u8 = r8.name, r8.at + own, r8.offset, r8.code, r8.lo, r8.hi, r8.unit
+	local w8, q8, d8, p8 = r8.width, r8.optional, r8.default, r8.presence
+	local m8, sh8, names8 = r8.mask, r8.shift, r8.variants
+	local first8 = names8[1]
+
+	return function(flags: Flags): any
+		local src, at = span(least)
+
+		if src == nil then
+			return table.clone(blank)
+		end
+
+		local bits = 0
+
+		if mode == 1 then
+			bits = flags[chunk]
+		elseif mode == 2 then
+			bits = buffer.readu8(src, at)
+		elseif mode == 3 then
+			bits = buffer.readu16(src, at)
+		elseif mode == 4 then
+			bits = buffer.readu32(src, at)
+		end
+
+		if variable then
+			local more = 0
+
+			if q1 and band(bits, p1) ~= 0 then
+				more += w1
+			end
+
+			if q2 and band(bits, p2) ~= 0 then
+				more += w2
+			end
+
+			if q3 and band(bits, p3) ~= 0 then
+				more += w3
+			end
+
+			if q4 and band(bits, p4) ~= 0 then
+				more += w4
+			end
+
+			if q5 and band(bits, p5) ~= 0 then
+				more += w5
+			end
+
+			if q6 and band(bits, p6) ~= 0 then
+				more += w6
+			end
+
+			if q7 and band(bits, p7) ~= 0 then
+				more += w7
+			end
+
+			if q8 and band(bits, p8) ~= 0 then
+				more += w8
+			end
+
+			--[[ Directly behind the first span, so `src` and `at` still describe the whole run. ]]
+			if more > 0 and span(more) == nil then
+				return table.clone(blank)
+			end
+		end
+
+		local result: any = table.clone(template)
+
+		if q1 and band(bits, p1) == 0 then
+			at -= w1
+			result[n1] = d1
+		elseif s1 <= 8 then
+			local at1 = at + a1
+			local v1: number
+
+			if s1 == 1 then
+				v1 = buffer.readu8(src, at1) + o1
+			elseif s1 == 2 then
+				v1 = buffer.readu16(src, at1) + o1
+			elseif s1 == 3 then
+				v1 = buffer.readu32(src, at1) + o1
+			elseif s1 == 4 then
+				v1 = buffer.readf32(src, at1) + o1
+			elseif s1 == 5 then
+				v1 = buffer.readf64(src, at1) + o1
+			elseif s1 == 6 then
+				v1 = buffer.readu8(src, at1) * u1 + o1
+			elseif s1 == 7 then
+				v1 = buffer.readu16(src, at1) * u1 + o1
+			else
+				v1 = buffer.readu32(src, at1) * u1 + o1
+			end
+
+			if not (v1 >= lo1 and v1 <= hi1) then
+				reject("number out of range")
+				v1 = lo1
+			end
+
+			result[n1] = v1
+		elseif s1 == 9 then
+			result[n1] = band(bits, m1) ~= 0
+		else
+			local name1 = names1[band(rshift(bits, sh1), m1) + 1]
+
+			if name1 == nil then
+				reject("unknown enum variant")
+				name1 = first1
+			end
+
+			result[n1] = name1
+		end
+
+		if count < 2 then
+			return result
+		end
+
+		if q2 and band(bits, p2) == 0 then
+			at -= w2
+			result[n2] = d2
+		elseif s2 <= 8 then
+			local at2 = at + a2
+			local v2: number
+
+			if s2 == 1 then
+				v2 = buffer.readu8(src, at2) + o2
+			elseif s2 == 2 then
+				v2 = buffer.readu16(src, at2) + o2
+			elseif s2 == 3 then
+				v2 = buffer.readu32(src, at2) + o2
+			elseif s2 == 4 then
+				v2 = buffer.readf32(src, at2) + o2
+			elseif s2 == 5 then
+				v2 = buffer.readf64(src, at2) + o2
+			elseif s2 == 6 then
+				v2 = buffer.readu8(src, at2) * u2 + o2
+			elseif s2 == 7 then
+				v2 = buffer.readu16(src, at2) * u2 + o2
+			else
+				v2 = buffer.readu32(src, at2) * u2 + o2
+			end
+
+			if not (v2 >= lo2 and v2 <= hi2) then
+				reject("number out of range")
+				v2 = lo2
+			end
+
+			result[n2] = v2
+		elseif s2 == 9 then
+			result[n2] = band(bits, m2) ~= 0
+		else
+			local name2 = names2[band(rshift(bits, sh2), m2) + 1]
+
+			if name2 == nil then
+				reject("unknown enum variant")
+				name2 = first2
+			end
+
+			result[n2] = name2
+		end
+
+		if count < 3 then
+			return result
+		end
+
+		if q3 and band(bits, p3) == 0 then
+			at -= w3
+			result[n3] = d3
+		elseif s3 <= 8 then
+			local at3 = at + a3
+			local v3: number
+
+			if s3 == 1 then
+				v3 = buffer.readu8(src, at3) + o3
+			elseif s3 == 2 then
+				v3 = buffer.readu16(src, at3) + o3
+			elseif s3 == 3 then
+				v3 = buffer.readu32(src, at3) + o3
+			elseif s3 == 4 then
+				v3 = buffer.readf32(src, at3) + o3
+			elseif s3 == 5 then
+				v3 = buffer.readf64(src, at3) + o3
+			elseif s3 == 6 then
+				v3 = buffer.readu8(src, at3) * u3 + o3
+			elseif s3 == 7 then
+				v3 = buffer.readu16(src, at3) * u3 + o3
+			else
+				v3 = buffer.readu32(src, at3) * u3 + o3
+			end
+
+			if not (v3 >= lo3 and v3 <= hi3) then
+				reject("number out of range")
+				v3 = lo3
+			end
+
+			result[n3] = v3
+		elseif s3 == 9 then
+			result[n3] = band(bits, m3) ~= 0
+		else
+			local name3 = names3[band(rshift(bits, sh3), m3) + 1]
+
+			if name3 == nil then
+				reject("unknown enum variant")
+				name3 = first3
+			end
+
+			result[n3] = name3
+		end
+
+		if count < 4 then
+			return result
+		end
+
+		if q4 and band(bits, p4) == 0 then
+			at -= w4
+			result[n4] = d4
+		elseif s4 <= 8 then
+			local at4 = at + a4
+			local v4: number
+
+			if s4 == 1 then
+				v4 = buffer.readu8(src, at4) + o4
+			elseif s4 == 2 then
+				v4 = buffer.readu16(src, at4) + o4
+			elseif s4 == 3 then
+				v4 = buffer.readu32(src, at4) + o4
+			elseif s4 == 4 then
+				v4 = buffer.readf32(src, at4) + o4
+			elseif s4 == 5 then
+				v4 = buffer.readf64(src, at4) + o4
+			elseif s4 == 6 then
+				v4 = buffer.readu8(src, at4) * u4 + o4
+			elseif s4 == 7 then
+				v4 = buffer.readu16(src, at4) * u4 + o4
+			else
+				v4 = buffer.readu32(src, at4) * u4 + o4
+			end
+
+			if not (v4 >= lo4 and v4 <= hi4) then
+				reject("number out of range")
+				v4 = lo4
+			end
+
+			result[n4] = v4
+		elseif s4 == 9 then
+			result[n4] = band(bits, m4) ~= 0
+		else
+			local name4 = names4[band(rshift(bits, sh4), m4) + 1]
+
+			if name4 == nil then
+				reject("unknown enum variant")
+				name4 = first4
+			end
+
+			result[n4] = name4
+		end
+
+		if count < 5 then
+			return result
+		end
+
+		if q5 and band(bits, p5) == 0 then
+			at -= w5
+			result[n5] = d5
+		elseif s5 <= 8 then
+			local at5 = at + a5
+			local v5: number
+
+			if s5 == 1 then
+				v5 = buffer.readu8(src, at5) + o5
+			elseif s5 == 2 then
+				v5 = buffer.readu16(src, at5) + o5
+			elseif s5 == 3 then
+				v5 = buffer.readu32(src, at5) + o5
+			elseif s5 == 4 then
+				v5 = buffer.readf32(src, at5) + o5
+			elseif s5 == 5 then
+				v5 = buffer.readf64(src, at5) + o5
+			elseif s5 == 6 then
+				v5 = buffer.readu8(src, at5) * u5 + o5
+			elseif s5 == 7 then
+				v5 = buffer.readu16(src, at5) * u5 + o5
+			else
+				v5 = buffer.readu32(src, at5) * u5 + o5
+			end
+
+			if not (v5 >= lo5 and v5 <= hi5) then
+				reject("number out of range")
+				v5 = lo5
+			end
+
+			result[n5] = v5
+		elseif s5 == 9 then
+			result[n5] = band(bits, m5) ~= 0
+		else
+			local name5 = names5[band(rshift(bits, sh5), m5) + 1]
+
+			if name5 == nil then
+				reject("unknown enum variant")
+				name5 = first5
+			end
+
+			result[n5] = name5
+		end
+
+		if count < 6 then
+			return result
+		end
+
+		if q6 and band(bits, p6) == 0 then
+			at -= w6
+			result[n6] = d6
+		elseif s6 <= 8 then
+			local at6 = at + a6
+			local v6: number
+
+			if s6 == 1 then
+				v6 = buffer.readu8(src, at6) + o6
+			elseif s6 == 2 then
+				v6 = buffer.readu16(src, at6) + o6
+			elseif s6 == 3 then
+				v6 = buffer.readu32(src, at6) + o6
+			elseif s6 == 4 then
+				v6 = buffer.readf32(src, at6) + o6
+			elseif s6 == 5 then
+				v6 = buffer.readf64(src, at6) + o6
+			elseif s6 == 6 then
+				v6 = buffer.readu8(src, at6) * u6 + o6
+			elseif s6 == 7 then
+				v6 = buffer.readu16(src, at6) * u6 + o6
+			else
+				v6 = buffer.readu32(src, at6) * u6 + o6
+			end
+
+			if not (v6 >= lo6 and v6 <= hi6) then
+				reject("number out of range")
+				v6 = lo6
+			end
+
+			result[n6] = v6
+		elseif s6 == 9 then
+			result[n6] = band(bits, m6) ~= 0
+		else
+			local name6 = names6[band(rshift(bits, sh6), m6) + 1]
+
+			if name6 == nil then
+				reject("unknown enum variant")
+				name6 = first6
+			end
+
+			result[n6] = name6
+		end
+
+		if count < 7 then
+			return result
+		end
+
+		if q7 and band(bits, p7) == 0 then
+			at -= w7
+			result[n7] = d7
+		elseif s7 <= 8 then
+			local at7 = at + a7
+			local v7: number
+
+			if s7 == 1 then
+				v7 = buffer.readu8(src, at7) + o7
+			elseif s7 == 2 then
+				v7 = buffer.readu16(src, at7) + o7
+			elseif s7 == 3 then
+				v7 = buffer.readu32(src, at7) + o7
+			elseif s7 == 4 then
+				v7 = buffer.readf32(src, at7) + o7
+			elseif s7 == 5 then
+				v7 = buffer.readf64(src, at7) + o7
+			elseif s7 == 6 then
+				v7 = buffer.readu8(src, at7) * u7 + o7
+			elseif s7 == 7 then
+				v7 = buffer.readu16(src, at7) * u7 + o7
+			else
+				v7 = buffer.readu32(src, at7) * u7 + o7
+			end
+
+			if not (v7 >= lo7 and v7 <= hi7) then
+				reject("number out of range")
+				v7 = lo7
+			end
+
+			result[n7] = v7
+		elseif s7 == 9 then
+			result[n7] = band(bits, m7) ~= 0
+		else
+			local name7 = names7[band(rshift(bits, sh7), m7) + 1]
+
+			if name7 == nil then
+				reject("unknown enum variant")
+				name7 = first7
+			end
+
+			result[n7] = name7
+		end
+
+		if count < 8 then
+			return result
+		end
+
+		if q8 and band(bits, p8) == 0 then
+			at -= w8
+			result[n8] = d8
+		elseif s8 <= 8 then
+			local at8 = at + a8
+			local v8: number
+
+			if s8 == 1 then
+				v8 = buffer.readu8(src, at8) + o8
+			elseif s8 == 2 then
+				v8 = buffer.readu16(src, at8) + o8
+			elseif s8 == 3 then
+				v8 = buffer.readu32(src, at8) + o8
+			elseif s8 == 4 then
+				v8 = buffer.readf32(src, at8) + o8
+			elseif s8 == 5 then
+				v8 = buffer.readf64(src, at8) + o8
+			elseif s8 == 6 then
+				v8 = buffer.readu8(src, at8) * u8 + o8
+			elseif s8 == 7 then
+				v8 = buffer.readu16(src, at8) * u8 + o8
+			else
+				v8 = buffer.readu32(src, at8) * u8 + o8
+			end
+
+			if not (v8 >= lo8 and v8 <= hi8) then
+				reject("number out of range")
+				v8 = lo8
+			end
+
+			result[n8] = v8
+		elseif s8 == 9 then
+			result[n8] = band(bits, m8) ~= 0
+		else
+			local name8 = names8[band(rshift(bits, sh8), m8) + 1]
+
+			if name8 == nil then
+				reject("unknown enum variant")
+				name8 = first8
+			end
+
+			result[n8] = name8
+		end
+
+		return result
+	end
+end
+
+--[[
 	`unionWriter`'s mirror, with the one asymmetry every reader in this file has: the tag is a number
 	a peer chose, and a tag naming no branch has to be refused rather than raised (G4).
 
@@ -1965,7 +3332,11 @@ local function structReader(node: Node): Reader
 	local count = #fields
 	local template = node.template :: { [string]: boolean }
 
-	local fused = fusedStructReader(node)
+	local route = routeOf(node, nil)
+	local fused = if route == "numbers"
+		then fusedStructReader(node)
+		elseif route == "flagged" then flaggedStructReader(node, nil)
+		else nil
 
 	if fused then
 		return fused
@@ -2523,6 +3894,7 @@ export type Codec = {
 	@within Serdes
 	@function build
 	@param layout Layout -- from `Ir.lower`
+	@param route Fusing? -- which struct writers may be used; leave it out
 	@return Codec
 
 	Binds a layout into a write/read pair. Call this once per channel, at definition time.
@@ -2551,8 +3923,15 @@ export type Codec = {
 	does the former, and a transport must do one of them — a partial payload left in the batch is a
 	packet nobody can decode.
 	:::
+
+	:::note
+	`route` is for the suite and the benchmark, which build one layout twice to hold the unrolled
+	struct writers against the per-field ones they replace: `"none"` is the latter. It changes how
+	fast a payload is written and read and never what is on the wire, so nothing that sends has a
+	reason to pass it.
+	:::
 ]=]
-function Serdes.build(layout: Ir.Layout): Codec
+function Serdes.build(layout: Ir.Layout, route: Fusing?): Codec
 	local root = layout.root
 	local scope = layout.scope
 	local fixedSize = layout.fixedSize
@@ -2567,17 +3946,15 @@ function Serdes.build(layout: Ir.Layout): Codec
 		schema can be lowered while another is being built.
 	]]
 	local outer = blocked
+	local outerFusing = fusing
 	blocked = fixedSize ~= nil
+	fusing = route or "all"
 
-	local write = buildWriter(root)
-	local read = buildReader(root)
-
-	if scope then
-		write = scopedWriter(scope, write)
-		read = scopedReader(scope, read)
-	end
+	local write = writerIn(root, scope)
+	local read = readerIn(root, scope)
 
 	blocked = outer
+	fusing = outerFusing
 
 	if fixedSize then
 		local inner = write
@@ -2701,5 +4078,37 @@ function Serdes.nodeCodec(node: Ir.Node): (Writer, Reader)
 	blocked = outer
 	return write, read
 end
+
+--[=[
+	@within Serdes
+	@function pathOf
+	@param node Node -- a struct node from a lowered layout, with its bits already assigned
+	@return Route -- "numbers", "flagged" or "loop"
+	@private
+
+	Which writer and reader a struct gets from [Serdes.build]: the unroll for a struct of numbers,
+	the one that also takes booleans, enums and optionals, or one closure per field.
+
+	Nothing on the send or receive path asks. It exists so that a schema *quietly* falling off the
+	fast route is something a check can see: the bytes are the same either way, so no round trip
+	notices, and the only other evidence is a benchmark. `bench/fused.luau` asserts it for the shapes
+	it times, and `tests/fused_runtime.luau` for the shapes it compares.
+]=]
+function Serdes.pathOf(node: Ir.Node): Route
+	--[[ Only an array element or a map entry carries its bitfield on the node; a payload root's is on
+	     the layout. For a root this therefore answers as for a struct that owns none, which is the
+	     same answer: every bit of an owned bitfield belongs to the struct's rows, so the rows share
+	     a chunk exactly when the bitfield is one. ]]
+	return routeOf(node, node.scope)
+end
+
+--[=[
+	@within Serdes
+	@prop FUSED_MAX number
+	@private
+
+	The most fields a struct can have and still be unrolled. One more goes to the loop.
+]=]
+Serdes.FUSED_MAX = FUSED_MAX
 
 return Serdes

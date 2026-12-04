@@ -153,6 +153,7 @@ src/client/       run order, load, sampling, result document
 check.luau        parses everything under bench/
 envelope.luau     the netweave batch envelope, byte for byte, without Studio
 profile.luau      where an ArrayHeavy encode's time goes, without Studio
+fused.luau        a struct on each route Serdes has for one: per field, unrolled, unrolled with flags
 ```
 
 `profile.luau` is the instrument M4 phase 7 added, and it answers a question the matrix cannot: a
@@ -168,6 +169,17 @@ lune run bench/profile
 Read it the way `RESULTS.md` asks you to read the allocation column: the **ratios between rungs**
 transfer, the absolute nanoseconds are lune's rather than Studio's, and every rung prints its
 median and its slowest pass beside the number so you can see how much of it is the machine.
+
+`fused.luau` builds one layout twice — as a channel gets it, and with the unrolled struct writers
+switched off — and times the two against each other in the same pass, for the two shapes of issue
+#9 (`move`, `snapshot`), two more the extension answers for, and a control neither route changed.
+What it *asserts* is not a timing: which route each shape takes, that both routes write the same
+bytes and read the same values, and that an encode allocates nothing. That part is why
+`scripts/check.ps1` runs it.
+
+```sh
+lune run bench/fused
+```
 
 Nothing under `vendor/` is hand-written. Regenerate rather than edit.
 

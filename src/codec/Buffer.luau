@@ -528,7 +528,9 @@ end
 	This is the one primitive that pays a call **per struct** rather than per value, and that is the
 	whole of its reason to exist: `PLAN-M4` phase 7 measured a 100-entity payload spending half its
 	encode time in closure calls, and a struct of six numbers costs seven of them before a byte is
-	written. `Serdes` uses it for a struct whose fields are all fixed-size numbers.
+	written. `Serdes` uses it for a struct whose fields are all fixed-size numbers, and since issue
+	#9 for one that also has booleans, enums or optionals — whose bitfield, when the struct opens
+	its own, is the first bytes of the same claim.
 	:::
 ]=]
 function Codec.claim(length: number): (buffer, number)
@@ -543,6 +545,44 @@ function Codec.claim(length: number): (buffer, number)
 	     nothing is going to send. ]]
 	local offset = allocate(length)
 	return outgoing, offset
+end
+
+--[=[
+	@within CodecBuffer
+	@function release
+	@param length number -- bytes at the end of the last claim that were not written
+
+	Hands back the tail of the [CodecBuffer.claim] just made.
+
+	```lua
+	local out, at = Buffer.claim(3)
+	buffer.writeu8(out, at, entity.hp)
+
+	if entity.target == nil then
+		Buffer.release(2)
+	end
+	```
+
+	For a struct with an optional number in it, whose size is one of a few known ones and is not
+	known until the fields have been looked at. Claiming the largest and returning what an absent
+	field did not use is one call on the packets that have one, where measuring first is a second
+	pass over every packet (issue #9).
+
+	:::caution
+	Only the claim that was made last, and only before anything else is written: this moves the end
+	of the buffer back, so bytes written after the claim would be the ones given away.
+	:::
+]=]
+function Codec.release(length: number)
+	--[[ Inside a block this leaves the block short, and `closeBlock` says so. That is the right
+	     answer rather than a case to handle: a block is a payload whose size never varies, so a
+	     writer releasing inside one disagrees with the layout about what it writes. ]]
+	if blockDepth > 0 then
+		blockCursor -= length
+		return
+	end
+
+	outgoingUsed -= length
 end
 
 --[=[

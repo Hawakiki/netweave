@@ -1199,8 +1199,11 @@ do
 		**The check the whole optimisation rests on**: the two writers agree, byte for byte, on a
 		struct the fused one takes and one it refuses.
 
-		`t.struct` with a boolean in it is not fusable — a flag lives in the payload's bitfield, not
-		at a byte offset — so this pair runs both implementations over the same values and compares
+		~~`t.struct` with a boolean in it is not fusable — a flag lives in the payload's bitfield, not
+		at a byte offset~~ **It is, since issue #9**, and `tests/fused_runtime.luau` is where every
+		unrolled struct is compared with the per-field writer on one layout. This pair never used a
+		boolean to get its second writer — it uses nine fields, which is past `FUSED_MAX` and still
+		the loop's — so it runs both implementations over the same values and compares
 		what came out. A divergence here is a wire that decodes to the wrong thing on a client that
 		is a version behind, which is the failure mode no round trip in this file would catch,
 		because both ends would be wrong together.
