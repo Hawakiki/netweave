@@ -163,6 +163,18 @@ reading and in the zero-is-false reading: 53 mutants, 51 surviving on `d9f6185`,
 argued equivalent in the worker's report. One case was written against the old sidecar measurement
 and moved onto D-8's reader when the two met.
 
+### D-11 — a second unrolled pair, not a wider first one (#9)
+
+A struct mixing fixed-size numbers with booleans, enums and optionals gets its own unrolled writer and
+reader: flag bits gathered in a register and stored once, an absent optional's bytes handed back with
+`Buffer.release`. Not by widening the numbers-only pair, because sending a numbers-only struct through
+the flagged one costs 1.15–1.18x to encode. The wire is byte-identical, asserted over 400 random
+schemas, and `RESEARCH §3.8-P`'s bitfield is what both routes write. Under lune, fastest of 200 passes,
+the issue's `snapshot` shape encodes 2.0x and decodes 1.6x faster (1.4x by median), against the
+issue's 3x estimate from a hand-written writer a closure cannot reach; the control moved 1.3%. Lune
+only — `CLAUDE.md` §5 says a number for `bench/RESULTS.md` comes from Studio, and none was taken.
+`Serdes.luau` grew by some 1,500 lines to do it.
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -178,7 +190,8 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
 - [x] #5 — the lost Instance — `e4e758c`
 - [x] #3, #4 — map/set bounds; the 16,383 field — `1ac8147`
 - [x] #14 — the surviving mutations — `13b3a45`, moved onto #5's reader in `29034c2`
-- [ ] #9 — the fused writer
+- [x] #9 — the fused writer — `dfc8cf3`
+- [ ] the standing resync loop below — a worker on it since 2026-12-04, at the owner's request
 - [x] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed; `PLAN-M3` phase 9's
       cap struck
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
@@ -197,7 +210,8 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
   - a sender-side report for an Instance outside what the receiver can see: not written, because the
     server cannot know streaming, and whether it raises or warns is a behaviour games observe (#5)
 - [ ] The Studio half, with the console read: the suite (new probes: #5's sidecar shapes, #3/#4's
-      20,000-byte publish, #2's "908 byte limit" message), Edit mode's `RunService`/`LocalPlayer`
+      20,000-byte publish, #2's "908 byte limit" message, #9's `fused_runtime` and a Studio timing of
+      `snapshot` for `bench/RESULTS.md`), Edit mode's `RunService`/`LocalPlayer`
       answers for D-5, and in "Clients and Servers" with two players: `live/`'s `carried`/`beside`
       check for #5, and for #10 a client that calls `nw.protocol()` first with one schema changed
       on the client only

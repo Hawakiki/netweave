@@ -282,6 +282,7 @@ lune run tests/baseline_runtime
 lune run tests/store_runtime
 lune run tests/replication_runtime
 lune run tests/editmode_runtime  # a lune DataModel answering as Studio's Edit mode does; one process per scenario
+lune run tests/fused_runtime    # every unrolled struct against the per-field route: bytes, values, refusals
 lune run tools/messages       # every error( in src/api names the fix, not the rule
 lune run tools/exports        # every public type is written in an _ok file, or listed as a gap
 lune run bench/envelope        # the netweave batch envelope, without Studio
@@ -289,6 +290,7 @@ lune run bench/check          # everything under bench/ parses
 lune run bench/pace           # the client pacer, against the server's bucket: 0 refusals
 lune run bench/residue        # the optimisation residue M4 found, one rung per finding, each gone
 lune run bench/crossover      # where a diff loses to a resend, in bytes, on the real writer
+lune run bench/fused          # which route each struct shape takes, and that both write the same bytes
 stylua --check src tests analyze.luau bench spike
 selene src tests
 ```
