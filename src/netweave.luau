@@ -42,9 +42,9 @@
 	type errors or they are nothing, and on the stock solver ~~you would see analysis errors inside
 	code you did not write~~ the errors you see are all inside netweave's own source: a declaration
 	that breaks G1, G2, G3 or G6 gets **no diagnostic in your file**, and the editor shows about a
-	hundred in files you did not write instead (measured, M6 audit `M6-49`). So the row "type
-	error" above means under the new solver; without it the same mistakes are refused at load
-	where load can see them, and not at all where only a type can. See `docs/DESIGN-API.md` §7.
+	hundred and thirty in files you did not write instead (measured, M6 audit `M6-49`). So the row
+	"type error" above means under the new solver; without it the same mistakes are refused at
+	load where load can see them, and not at all where only a type can. See `docs/DESIGN-API.md` §7.
 	:::
 ]=]
 
