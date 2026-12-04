@@ -58,6 +58,22 @@ Each issue is worked in its own worktree (`Hawakiki/nw-<key>`) by a separate age
   that quote solver text). It waits on a luau-lsp release, and moving the checker is its own commit by
   the rule that survey sets.
 - **A real-network measurement.** Every number here is lune or Studio loopback (`CLAUDE.md` §5).
+- **Two optimisations the per-client baseline points at — written down at the owner's request
+  (2026-12-04), not started.** They came from asking whether a client's baseline slot could hold a
+  version number instead of a value. It would save nothing: a slot already holds a reference to one
+  snapshot shared by every client sent that value in the same tick, and the tick asks whether a client
+  is up to date by comparing references (`Tick.luau`, `send` and `baselines.of(...) == held`). A version
+  would add a store of old values per subject and a rule for when to free them, where today the
+  collector does it. What the idea points at instead:
+  1. **Encode a patch once per old value, not once per recipient.** `Outbound.change` diffs and encodes
+     for each recipient, and recipients holding the same old value get the same bytes. A cache for one
+     tick, keyed by the old value's reference, would write those bytes once and copy them. No wire
+     change. Inferred, not measured: `bench/tick` decides whether it is worth it.
+  2. **A client that says which version it holds.** A RESYNC carrying "I hold v", answered with a
+     patch from v while the server still keeps it, and further on, acknowledged deltas for unreliable
+     replication. It changes the wire and the hash, so it is a D-2 decision. Before `1.0.0` the format
+     can still move at the cost of a prerelease (D-20); after it, at the cost of a major version. When
+     it lands is the owner's call.
 
 ## 5. Design decisions
 
@@ -390,25 +406,81 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
         `f985638` (M6-3, M6-27, M6-4, M6-5)
   - [x] the codec: a map or set under its minimum; the `?` pattern cost; the bare vector writers —
         `7c981e5` (M6-8, M6-9, M6-4's writer half). A `color3` channel outside 0..1 is still clamped,
-        because a Roblox colour above 1 is legal; only NaN is refused- [ ] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands. Found by the phase-1 workers, to triage
-      with them, first one first:
-  - `scripts/check.ps1` judges a runtime file by its exit code alone, and under lune a main thread that
-    parks ends the run with exit 0 and no summary: twelve FAIL lines, then a green step (measured)
-  - a removal whose subject Instance arrives as nil never reaches the listener — every removal behind a
-    `Destroy`, inferred; the same before phase 1
-  - a batch abandoned part-way loses the changes for other replicated channels behind the stop, and does
-    not give those channels up (read, not measured)
-  - a subject that decodes to NaN raises in `Baseline.keep` on the client's success path
-  - a pattern with more than 32 captures is accepted at declaration and raises at match time, on wire data
-  - `Tick.moved` walks the declared count, so an element past an exact array's length goes unnoticed
-    until another field moves
-  - tests that keep the shared `Rejection` record compare the last refusal with itself
-    (`replication_runtime`, `roblox_runtime`)
-  - `Batch.writePacket` called directly leaves partial bytes after a writer raise
-  - `Delta` passes no path to `Serdes.nodeCodec`, and the number writers name none, so those refusals
-    say "this value"; `Inbound` matches `Serdes`' missing-instance reason by its opening words
-  - `Config`'s `handler` rule, `Batch.read`'s caution and several `Inbound` headers still describe the
-    read phase before D-16- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
+        because a Roblox colour above 1 is legal; only NaN is refused
+- [x] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands. Seven workers, Fable 5.2 on the checks,
+      the send side, the codec and the type layer and Opus 5.5 on the receive side, the API and
+      replication; every fix run against the pre-fix source first. The owner's choices say so:
+  - [x] the checks — `851148b`: a runtime, `tools/` or `bench/` step is green only if its OK line is
+        the last thing it printed, and `check/parked` is green only while that rule refuses a file that
+        parks
+  - [x] the receive side — `46d552d` (M6-15, M6-21 with M6-42, M6-24, M6-39, M6-43): a peer's
+        namespace name escaped and cut at 64 bytes, and its refused RESYNC reported on the channel it
+        names — two of three `?` lines per connected peer remain, written down in `Observer`; a change
+        held to its frame and an overstated instance count refused; a call that carried no batch, and
+        an empty batch, reported with one reason; a RESYNC at a client refused at `direction`; a player
+        who leaves while a handler holds their batch has none of the rest run for them
+  - [x] the codec — `632a1e2` (M6-12, M6-13, M6-14, M6-51, M6-52, M6-53's first half, M6-54's `check`
+        half): `t.array(X, 0)` lowers to nothing (owner's choice; the hash moves only for such
+        declarations, every packet of which raised); a container that can only be empty is refused at
+        declaration, exact-count maps included (owner's choice; reopens M4 finding 2, see `PLAN-M4`
+        §9); a 33rd capture refused; `check` names the game's line, its cause isolated — inlined at
+        `--!optimize 2`, so a fixed level landed one frame out
+  - [x] the API — `daf9acb` (M6-30, M6-31, M6-41, M6-45, M6-46, M6-47, M6-48, M6-53's second half,
+        M6-54's API half; M6-40 written down): a stage that raises or yields closes the channels whose
+        policy carries it instead of raising out of the seal; an observer's first raise reported;
+        `Blame` finds the game's frame. **Public surface, owner's choice:** `nw.config` is
+        `{ snapshot, describe }` and no longer the `Config` module; `nw.internal` is typed `unknown`
+        and the modules behind it are frozen; a namespace name over 255 bytes, and a 1,025th namespace,
+        are refused
+  - [x] replication — `397f200` (M6-18, M6-23, M6-26, M6-28, M6-44; M6-25 and M6-29 written down): a
+        destroyed subject's listener is told nil when the sweep drops it (owner's choice, A: a part
+        streamed out and changed while out is told nil too, and arrives whole at the next ask); one ask
+        per channel per batch; the periodic ask no longer gives the channel up. M6-25 stays a limit by
+        the owner's choice (A)
+  - [x] the send side — `6bf1453` (M6-16, M6-17, M6-19, M6-22, M6-32): the hello and digest leave at
+        once, as a reliable batch of their own (option 1); the server's answer to a mismatch leaves
+        during the read; a full listener-less queue drops from whoever holds the most (`bench/queue`,
+        now a check step); send order kept across destinations; a paced intent encoded at the send,
+        and every frame step under `xpcall` with the flush after
+  - [x] the type layer — `3d20d15` (M6-34, M6-35, M6-36, M6-37, M6-38; M6-33, M6-49 and M6-50 are
+        documentation; M6-49's counts re-measured on the merged tree in `4ee4dac`): a single policy's
+        request type is compared with the channel's payload
+        (`bindPolicy`; reopens M4 finding 43, which `PLAN-M5` recorded closed); a `t.optional` default
+        its own field refuses is refused at load; analysis and load disagree on 61 of 130 declarations,
+        down from 78, and the matrix is a test (`matrix_reject`, `matrix_runtime`), so the number cannot
+        move unnoticed. **Public surface, owner's choice:** `nw.all` is typed over eight members and
+        folds their request types into one (`Policy.Composed`), so a check written with no annotation
+        composes beside a typed one; a ninth member runs and is not folded. `nw.state`, `nw.event` and
+        `nw.replicate` refuse at load an audience `nw.audience` did not build, by identity — a
+        hand-written table that agrees with itself and a `table.clone` of `nw.audience.everyone`
+        included
+  - Found by the phase-1 workers, each settled where it says:
+    - ~~`scripts/check.ps1` judges a runtime file by its exit code alone, and under lune a main thread
+      that parks ends the run with exit 0 and no summary: twelve FAIL lines, then a green step
+      (measured)~~ `851148b`
+    - ~~a removal whose subject Instance arrives as nil never reaches the listener — every removal
+      behind a `Destroy`, inferred; the same before phase 1~~ `397f200`; measured there: 400 frames on,
+      the game's mirror still held the destroyed subject
+    - ~~a batch abandoned part-way loses the changes for other replicated channels behind the stop, and
+      does not give those channels up (read, not measured)~~ `46d552d`; measured there: the listener
+      left at `{ n = 3, m = 1 }` against the server's `{ n = 3, m = 2 }`, nothing asked or reported
+    - ~~a subject that decodes to NaN raises in `Baseline.keep` on the client's success path~~ **did
+      not reproduce** (`397f200`): the `f32` and `f64` subject readers refuse NaN at parse, first
+    - ~~a pattern with more than 32 captures is accepted at declaration and raises at match time, on
+      wire data~~ `632a1e2`
+    - ~~`Tick.moved` walks the declared count, so an element past an exact array's length goes
+      unnoticed until another field moves~~ `397f200`
+    - ~~tests that keep the shared `Rejection` record compare the last refusal with itself
+      (`replication_runtime`, `roblox_runtime`)~~ `851148b`; the two in `roblox_runtime` wait for the
+      Studio pass
+    - ~~`Batch.writePacket` called directly leaves partial bytes after a writer raise~~ **no defect**
+      (`46d552d`): every caller in `src/` rolls back to a mark or discards; a caution says so
+    - ~~`Delta` passes no path to `Serdes.nodeCodec`, and the number writers name none, so those
+      refusals say "this value"; `Inbound` matches `Serdes`' missing-instance reason by its opening
+      words~~ `397f200`, `632a1e2`
+    - ~~`Config`'s `handler` rule, `Batch.read`'s caution and several `Inbound` headers still describe
+      the read phase before D-16~~ `46d552d`, `daf9acb`
+- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
@@ -435,26 +507,51 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
     client was just cleared, so the removal pass sends nothing and the game's mirror keeps the subject
     (found with the resync fix)~~ Fixed in `3e2fd35`: the server marks a resyncing client's baselines
     stale (`Baseline.stale`) instead of clearing them, so both removal passes still know who was told
-  - a subject removed while its client is past `baselinesPerClient` is never taken off that client:
-    there is no record, so neither removal pass fires (found with D-14)
-  - after a client gives a channel up, a patch in flight that moves every required field is accepted
+  - ~~a subject removed while its client is past `baselinesPerClient` is never taken off that client:
+    there is no record, so neither removal pass fires (found with D-14)~~ The M6 audit found it wider
+    (M6-25: an audience exit too), and it stays, written down as a limit by the owner's choice, in
+    `Baseline`'s refusal text and step 6 (`397f200`)
+  - ~~after a client gives a channel up, a patch in flight that moves every required field is accepted
     as a whole value, and the listener is told it without the optionals that did not move, until the
     answer lands — a frame or two, up to `resyncTicks` if deferred. Since D-14 there is a fix with no
     new bit: with no baseline, refuse a change whose bits are not all set, for one more ask and one
     more resend per such patch. It changes the reader rule in `WIRE-FORMAT.md`, so it is a D-2
-    question (found with D-14)
-  - a required field set to nil in a *patch* still reaches the leaf writer, which raises in the VM's
-    words; D-14 gave the snapshot path `Serdes`' "field is missing" and the patch path did not change
-  - a peer-supplied namespace name reaches the console raw, up to 255 bytes with newlines — bounded,
-    once per refused peer, but a way to forge a log line (#11)
-  - a change packet's *overstated* instance count is not detected, only its understated one; closing
-    it needs `Sink.change` to say whether it read to the end (#5)
+    question (found with D-14)~~ Fixed in `f985638` (D-18, the owner's choice)
+  - ~~a required field set to nil in a *patch* still reaches the leaf writer, which raises in the VM's
+    words; D-14 gave the snapshot path `Serdes`' "field is missing" and the patch path did not
+    change~~ Fixed in `397f200` (M6-44)
+  - ~~a peer-supplied namespace name reaches the console raw, up to 255 bytes with newlines — bounded,
+    once per refused peer, but a way to forge a log line (#11)~~ Fixed in `46d552d` (M6-15)
+  - ~~a change packet's *overstated* instance count is not detected, only its understated one; closing
+    it needs `Sink.change` to say whether it read to the end (#5)~~ Fixed in `46d552d` (M6-42)
   - `Namespace.sealed()` has no caller left in `src/` (#10)
   - `Query.invoke`'s caller-side reason is built per call; the rate is the game's own (#6)
   - `DESIGN-API` §11 item 7 ("six stages", "silence is the default") and §10's rules example comment
     for `query` (#6, #13)
   - a sender-side report for an Instance outside what the receiver can see: not written, because the
     server cannot know streaming, and whether it raises or warns is a behaviour games observe (#5)
+  - found in phase 2, not fixed:
+    - a batch abandoned on a client can ask twice for the channel whose packet stopped it, once from
+      the refusal and once from giving every channel up; the server coalesces the second inside its
+      window (`46d552d`)
+    - a policy that yields while its player leaves still runs that one entry's handler: telling a
+      forgotten context record from one never released needs a `Context` API (`46d552d`)
+    - a peer's namespace name is escaped for ASCII control bytes, `"` and `\`, not for bidirectional or
+      format Unicode (`46d552d`)
+    - a handler that yields inside the intent tick still delays that frame's flush (`6bf1453`)
+    - `Blame` takes any module placed inside the netweave folder for netweave's own, and names the frame
+      above it (`daf9acb`)
+    - the hello sent alone and the broadcast flushed first add remote calls, not measured in Studio
+      (`6bf1453`)
+    - `Inbound.Unseen.from` has no caller left (`397f200`)
+    - a hand-written `{ __nwCheck = fn }` is a policy to both layers (the matrix's #80 and #81), the
+      shape of hole the audience was (`3d20d15`)
+    - `t.array(t.optional(T))` without an exact length could be refused at analysis only by giving
+      `t.array`'s public signature generics (#54, #55)
+    - a refused channel's diagnostic still repeats at every use of its namespace (`PLAN-M5` D-8)
+    - `bindPolicy`'s leniency is reasoned, not exhaustive: a correct annotation that neither
+      `issubtypeof` nor its field walk accepts would be a new type error, and a request typed as a map
+      where the channel carries a struct is let through (`3d20d15`)
 - [ ] The Studio half, with the console read: the suite (new probes: #5's sidecar shapes, #3/#4's
       20,000-byte publish, #2's "908 byte limit" message, #9's `fused_runtime` and a Studio timing of
       `snapshot` for `bench/RESULTS.md`), Edit mode's `RunService`/`LocalPlayer`
@@ -463,7 +560,19 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
       on the client only; for D-12 a `replicate` channel of three subjects, one naming a Part in
       `ServerStorage` — the other two track, the asks come 30, 60, 120 … ticks apart, and the subject
       arrives within the gap once the Part is parented into `Workspace` — then the same with
-      `StreamingEnabled` and a Part past the radius, the measurement `WIRE-FORMAT.md` §5 still lacks
+      `StreamingEnabled` and a Part past the radius, the measurement `WIRE-FORMAT.md` §5 still lacks.
+      Added by the audit's phase 2: `live/`'s `skew` probe, written and never run — three players, the
+      third with one field `t.i8`; its 32 first-frame unreliable sends must all be refused, and how
+      many `tell` packets a stale client is handed before the answer is M6-32's window; the hello as its
+      own `FireServer` call, `Driver.frame` under the real `PostSimulation` and its traceback, and every
+      section that publishes and broadcasts in one frame (order and call count moved, `6bf1453`); the
+      queue with real `Players` and `PlayerRemoving`; what the engine hands `OnServerEvent` for an
+      argument it cannot marshal (`46d552d`); a real server `Destroy`, and a part streaming out and in,
+      for the sweep's nil (`397f200`); `debug.info`'s source names in a package layout, which the line
+      naming in `types_runtime` and `api_runtime` rests on (`632a1e2`, `daf9acb`); the `emptied` fuzz
+      channel and `NOT_AN_INSTANCE` against a real non-Instance; the two shared-`Rejection` tests in
+      `roblox_runtime` (`851148b`); `matrix_runtime`, which reaches `matrix_reject` through an untyped
+      `require` measured only under lune, and the audience's weak set in a real place (`3d20d15`)
 - [ ] Each issue closed on GitHub with its commit — the owner's call, at the push
 
 ## 7. Acceptance criteria

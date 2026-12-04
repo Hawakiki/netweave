@@ -297,7 +297,10 @@ payload type function at once:
         per-record freeze is not done, and the ordering hazard that decided it is written down
   - [x] 7 — a weak set of what `src/types` built, asked by `isType`, `Channel.requireType` and
         `nw.validate`; a clone of a real descriptor is refused, which a sentinel field would admit
-  - [x] 43 — `Policy<T>` as an intersection (above)
+  - [x] 43 — `Policy<T>` as an intersection (above). ~~Closed.~~ **Reopened by the M6 audit** (M6-35,
+        `TYPES-6`): the intersection is what `nw.all` produces, and a single policy's request type was
+        still never compared with the channel it was attached to, so a policy written for another
+        payload attached cleanly. Closed in `PLAN-M6` phase 2, `3d20d15` (`bindPolicy`)
   - [x] 45 — each class passes the keys it takes and `permit` walks the declaration: a key of another
         class keeps that class's reason, anything else is a spelling with the list beside it, and
         `burst`/`maxBytes`/`timeout`/`unreliable` are checked by type. The M4 probe's twenty-two

@@ -1032,6 +1032,16 @@ snapshot bound, still inferred), 34–36, 40, 41 (nineteen analysis/runtime disa
 the numeric-bound ones cannot be closed at analysis), 51, 52, 53, 56, 58, 60, 61, 62, 64, 67, 69
 (docs), 71 (the root static payload is not spanned), 75 (client `desync` per refusal).
 
+**The M6 audit** (`docs/SECURITY-REPORT-M6.md`, its "reopened" table) read these again. It reopened two
+recorded closed: 2, the zero-byte elements (M6-13: a container that can only be empty still passed
+`carriesNothing`, and two bytes built 65,535 tables), closed again in `632a1e2`; and 43, closed in
+`PLAN-M5` phase 3 (M6-35: a single policy's request type was never compared with its channel), closed
+again in `3d20d15`. `PLAN-M6` phase 2 then closed, from the open list above: 9 (`nw.internal`, M6-47,
+`daf9acb`), 16 (a failed declaration, M6-48, `daf9acb`), 40 (the hand-written audience, M6-36 and
+M6-38, `3d20d15`), 41 (the disagreements: counted by a test since `3d20d15`, 61 of 130, and the rest
+written down as what load checks and types cannot, M6-37) and 75 (one ask per channel per batch, M6-23,
+`397f200`).
+
 **The M4-1 report's 84**, by severity:
 
 | # | Finding | Where it went |
