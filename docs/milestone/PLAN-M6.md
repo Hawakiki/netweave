@@ -175,6 +175,26 @@ issue's 3x estimate from a hand-written writer a closure cannot reach; the contr
 only — `CLAUDE.md` §5 says a number for `bench/RESULTS.md` comes from Studio, and none was taken.
 `Serdes.luau` grew by some 1,500 lines to do it.
 
+### D-12 — keep the subject back, not the channel (the resync loop)
+
+A refused replicated change costs the channel because the server advances its baseline the moment it
+writes, so after a refusal it believes the client holds a value the client does not, and `RESYNC`
+names a channel and nothing smaller. A missing Instance is the one refusal where the client can know
+what the server believes: the Instance travels beside the buffer, so the change decodes whole and only
+the reference is absent. So the reader takes a stand-in there (`Buffer.allowUnseen`, a mode only the
+replicated reader turns on and `beginRead` turns off), `Inbound` keeps the value back under its
+subject, folds later changes into it, and delivers it the moment it names only Instances that arrived.
+The listener is not called in between — what it saw before — and is told nothing new. The other
+subjects are no longer cleared and re-delivered every window.
+
+Nothing on the wire says the Instance has since arrived, so the channel is asked for again at a gap
+doubling from one `resyncTicks` window to 64 (32 s at the defaults; a constant, not a `Config` limit).
+Measured with the real tick at rest: 40 windows cost 5 asks and 115 bytes where they cost 45 and 920.
+Weighed and lost: refusing the subject without a stand-in (cannot recover — the next patch carries one
+field against a value never read), backoff alone (the untroubled subjects go stale between asks),
+handing the listener `nil` (D-8), a subject in `RESYNC` (D-2). The server has no new path: the ask is
+the packet a client could always send, under the same window.
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -191,14 +211,30 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
 - [x] #3, #4 — map/set bounds; the 16,383 field — `1ac8147`
 - [x] #14 — the surviving mutations — `13b3a45`, moved onto #5's reader in `29034c2`
 - [x] #9 — the fused writer — `dfc8cf3`
-- [ ] the standing resync loop below — a worker on it since 2026-12-04, at the owner's request
+- [x] the standing resync loop below, for a *value* naming an unseen Instance — `b8fc21c` (D-12)
 - [x] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed; `PLAN-M3` phase 9's
       cap struck
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
-  - a replicated value naming an Instance part of its audience cannot see is a **standing resync
+  - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
     `resyncTicks`. Reachable by an honest game with streaming on. Before D-8 the client kept stale state
-    silently instead (#5)
+    silently instead (#5)~~ Fixed for a value in `b8fc21c` (D-12). **Not for a subject that is itself an
+    unseen Instance**: there is no key to keep its change under, and tolerating it is unsound without
+    the wire, because a change for a subject with no baseline cannot be told from a snapshot. Two
+    options, both D-2 questions: a "this change is whole" bit (no byte if it fits the flag byte,
+    hash-visible), or a subject in `RESYNC`'s body (one subject down instead of the channel, and
+    per-peer pacing state on the server bounded by `baselinesPerClient`)
+  - **a second standing loop, on honest data**: a subject whose nested struct holds only absent
+    optionals can never arrive. `t.struct({ n = t.u8, extra = t.struct({ a = t.optional(t.u8) }) })`
+    with `{ n = 1, extra = {} }` — `Delta.write(nil, v)` leaves the nested bit clear and `apply(nil)`
+    answers "a change patched a subject this endpoint has no baseline for" (found with the resync fix)
+  - **a snapshot folded into a baseline the client still holds keeps an optional the server cleared**:
+    `write(nil, { n = 2, tag = nil })` over `{ n = 1, tag = 9 }` gives `{ n = 2, tag = 9 }`. Reachable
+    when the server honours a deferred resync, the client was refilled meanwhile, and an optional went
+    absent that tick. **Silent** — wrong state with nothing said (found with the resync fix)
+  - a removal in the same tick as a resync never reaches the listener: the server's baseline for the
+    client was just cleared, so the removal pass sends nothing and the game's mirror keeps the subject
+    (found with the resync fix)
   - a peer-supplied namespace name reaches the console raw, up to 255 bytes with newlines — bounded,
     once per refused peer, but a way to forge a log line (#11)
   - a change packet's *overstated* instance count is not detected, only its understated one; closing
@@ -214,7 +250,10 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
       `snapshot` for `bench/RESULTS.md`), Edit mode's `RunService`/`LocalPlayer`
       answers for D-5, and in "Clients and Servers" with two players: `live/`'s `carried`/`beside`
       check for #5, and for #10 a client that calls `nw.protocol()` first with one schema changed
-      on the client only
+      on the client only; for D-12 a `replicate` channel of three subjects, one naming a Part in
+      `ServerStorage` — the other two track, the asks come 30, 60, 120 … ticks apart, and the subject
+      arrives within the gap once the Part is parented into `Workspace` — then the same with
+      `StreamingEnabled` and a Part past the radius, the measurement `WIRE-FORMAT.md` §5 still lacks
 - [ ] Each issue closed on GitHub with its commit — the owner's call, at the push
 
 ## 7. Acceptance criteria
