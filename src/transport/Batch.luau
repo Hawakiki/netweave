@@ -93,6 +93,16 @@ local INSTANCES_SHORT_OF_COUNT =
 ]]
 local overCeiling: { [number]: string } = {}
 
+--[[
+	Does: returns the sentence that refuses a packet for claiming a payload longer than `ceiling`
+	      bytes, built the first time that ceiling is exceeded and kept.
+	Effects: writes the module-level `overCeiling[ceiling]` on the first call for a ceiling. One
+	         entry per distinct ceiling the declarations have, never one per packet.
+	On error: none
+	Requires: `ceiling` comes from the channel (`maxBytes` or `replyMaxBytes`), never from the
+	          packet. Reached by a hostile peer's bytes — any packet whose length prefix lies — so
+	          the claimed length is deliberately not in the string.
+]]
 local function overCeilingReason(ceiling: number): string
 	local reason = overCeiling[ceiling]
 
@@ -292,6 +302,17 @@ local function varintSize(value: number): number
 end
 
 --[[
+	Does: writes `value` as a varint at offset `at` of the outgoing buffer, where one byte was
+	      reserved for it. A value up to 127 overwrites that byte. A larger one first opens the
+	      extra bytes it needs right after the reserved one, moving everything behind them along.
+	Effects: overwrites bytes of the loaded outgoing buffer. In the wide case `Buffer.shift` grows
+	         the buffer's used length by one to four bytes, and may replace the buffer with a larger
+	         one; every offset past `at` taken before the call is stale after it.
+	On error: none
+	Requires: `at` came from `Buffer.reserve(1)` on the outgoing buffer that is still loaded, and no
+	          block is open. `value` is a whole number from 0 up to 2^32 - 1. With two reservations
+	          in one frame, the later one is patched first.
+
 	A varint whose value is not known until the bytes it measures have been written.
 
 	Reserve one byte, write, then patch — and widen if the value turned out not to fit. The widen
@@ -337,6 +358,7 @@ end
 	@function writeBody
 	@param channel Channel
 	@param value any
+	@error "[netweave] ..." -- `value` does not satisfy the channel's schema; the half-written packet stays in the outgoing buffer for the caller to rewind (`Buffer.mark`, `Buffer.rollback`)
 
 	The packet without the version byte, for a caller that is building one packet on its own rather
 	than appending to a batch.
@@ -344,8 +366,27 @@ end
 	The fan-out path needs this: it serialises once into a buffer of its own and copies the bytes
 	into each recipient, and a version byte in the scratch would have to be stripped on the way in —
 	an offset to get wrong on every broadcast for no gain.
+
+	:::caution
+	Writes into whichever outgoing buffer is loaded, and writes no version byte. The caller must have
+	loaded the destination's buffer, and called [Batch.begin] on any buffer these bytes end up in.
+	:::
 ]=]
 --[[
+	Does: appends a packet's frame and payload to the outgoing buffer: one reserved byte for the
+	      length when the codec is `counted`, one for the instance count when the codec cannot know
+	      it ahead (`codec.instances == nil`), then the payload `codec.write(value)` produces, then
+	      both reservations patched with what was written.
+	Effects: grows the loaded outgoing buffer, and its instance sidecar by whatever the payload
+	         carries. Nothing else.
+	On error: raises whatever `codec.write` raises for a value the schema forbids — a "[netweave]"
+	          message. That value is the game's, never wire data. The bytes written so far stay in
+	          the buffer, with the reservations unpatched: the caller rewinds.
+	Requires: the packet's channel id, and for a query its call id and status, are already written;
+	          `Buffer.discardBlock` was called at the start of this packet, because `Buffer.reserve`
+	          takes its byte from a block left open by an earlier raise; the caller holds a
+	          `Buffer.mark` to roll back to.
+
 	The frame and the payload, for whichever codec the direction calls for.
 
 	A query writes its `args` codec one way and its `returns` codec the other, and everything from
@@ -385,6 +426,7 @@ end
 	@param old any -- what the recipient already has, or nil
 	@param new any -- what it should have, or nil to say the subject is gone
 	@return boolean -- false when there was nothing to say, and nothing was written
+	@error "[netweave] ..." -- `subject` or `new` does not satisfy its schema; unlike the false return this rolls nothing back, so the caller rewinds (`Buffer.mark`, `Buffer.rollback`)
 
 	One replicated subject's change, for one recipient.
 
@@ -462,6 +504,7 @@ end
 	@param channel Channel
 	@param call number -- the caller's id for this call, echoed back in the reply
 	@param value any
+	@error "[netweave] ..." -- `value` does not satisfy the `args` schema; the half-written packet stays in the outgoing buffer for the caller to rewind (`Buffer.mark`, `Buffer.rollback`)
 
 	A query going out from the side that called. The same packet as any other but for the call id,
 	which sits between the channel id and the frame.
@@ -485,6 +528,7 @@ end
 	@param call number -- the id the caller sent
 	@param status number -- `Batch.OK`, and the answer follows; anything else ends the packet
 	@param value any? -- the answer, when the status is `Batch.OK`
+	@error "[netweave] ..." -- the status is `Batch.OK` and `value` does not satisfy the `returns` schema; the half-written packet stays in the outgoing buffer for the caller to rewind (`Buffer.mark`, `Buffer.rollback`)
 
 	The answer going back. A non-`OK` status ends the packet at the status byte: no frame, no
 	payload.
@@ -511,6 +555,7 @@ end
 	@function writePacket
 	@param channel Channel
 	@param value any
+	@error "[netweave] ..." -- `value` does not satisfy the channel's schema; the half-written packet stays in the outgoing buffer for the caller to rewind (`Buffer.mark`, `Buffer.rollback`)
 
 	Appends one packet to the current outgoing buffer, version byte included if it is the first.
 
@@ -584,6 +629,13 @@ end
 	Decodes the digest the reader is positioned at. Called by a sink's `digest` handler, and only
 	when it wants the answer; the reader itself never decodes one, because a peer can send them
 	without limit and decoding allocates a table per namespace.
+
+	:::caution
+	Only inside a sink's `digest` handler, where [Batch.read] has put the cursor at the body and the
+	limit at its end. It moves the read cursor, and a malformed body leaves the `Buffer` rejection
+	set: [Batch.read] clears it and seeks past the body afterwards, and any other caller would have
+	to. Nothing here raises — the body is a peer's bytes.
+	:::
 ]=]
 function Batch.readDigest(): { NamespaceDigest }?
 	local count = Buffer.readVarint()
@@ -661,6 +713,14 @@ end
 
 	Nothing here raises. Every failure is a value handed to `sink.refuse`, because the bytes came
 	off the wire and a malicious client must not be able to abort the loop (`DESIGN-API.md` G4).
+
+	:::caution
+	It takes the one global read cursor (`Buffer.beginRead`) and holds it until it returns, so a
+	sink member must not yield and must not start another read: a second batch read in the gap
+	would leave this loop walking that batch's bytes. A raise from a sink member is not caught
+	here: it leaves this function with the rest of the batch unread. `Inbound.receive` is the
+	caller that wraps it in a `pcall`.
+	:::
 ]=]
 function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 	local size = buffer.len(packed)

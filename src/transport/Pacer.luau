@@ -54,6 +54,13 @@ local SELF = table.freeze({})
 	@param push (channel: any, value: any) -> () -- what a send that is admitted does
 	@param clock (() -> number)? -- injectable for tests; `os.clock` otherwise
 	@return Pacer
+	@error "(whatever `push` raises)" -- from `send`, at the caller's line, when the value is pushed at once; from `tick`, a frame or more later and on the caller of `tick`, when it was held first
+
+	:::caution
+	A held value is not checked against the schema when it is held. If `push` refuses it, the raise
+	comes out of `tick` — under `Driver` that is the `PostSimulation` step, before the flush — and
+	the value is gone: it was taken off the waiting list before the push.
+	:::
 ]=]
 function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)?): Pacer
 	local budget = Budget.new(clock)
@@ -63,6 +70,14 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 	local held: { [any]: any } = {}
 	local waiting: { any } = {}
 
+	--[[
+		Does: stops holding a value for `channel`.
+		Effects: clears `held[channel]` and removes the channel from the `waiting` array by moving
+		         the last entry into its place, so the order of `waiting` changes.
+		On error: none
+		Requires: none; a channel that is not waiting only has its `held` entry cleared. A caller
+		          walking `waiting` has to walk it backwards, as `tick` does.
+	]]
 	local function release(channel: any)
 		held[channel] = nil
 
@@ -78,6 +93,21 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 	end
 
 	return {
+		--[[
+			Does: sends `value` on an intent channel at no more than its declared rate. With a token
+			      in the channel's bucket it is pushed now and true is returned; without one it
+			      becomes the channel's held value, replacing any held before, and false is
+			      returned.
+			Effects: takes a token from this pacer's own `Budget`, keyed by channel. Pushing drops
+			         whatever was held for the channel, as older. Holding writes `held[channel]`,
+			         adds the channel to `waiting` if it was not there, and counts one in
+			         `Observer.pace` under the channel's name. A replaced value is not reported.
+			On error: raises whatever `push` raises when the value is pushed now — the encoder's
+			          error, for a value the schema forbids. Holding never raises, valid value or
+			          not.
+			Requires: `channel` declares a `rate`; without one every send is pushed at once. `value`
+			          is not nil: a held nil is not seen as held.
+		]]
 		send = function(channel: any, value: any): boolean
 			if budget.admit(channel, SELF, 0) == nil then
 				--[[ Admitted, so this is the newest and anything held is older than it. ]]
@@ -98,6 +128,17 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 			return false
 		end,
 
+		--[[
+			Does: pushes the held value of every waiting channel whose bucket has a token again, and
+			      stops holding it. Channels still without a token keep waiting.
+			Effects: for each channel that goes out: a token is taken, `held` and `waiting` lose the
+			         channel, and `push` is called with the held value — under `Driver`, a packet
+			         appended to the batch for the server.
+			On error: raises whatever `push` raises, for a held value the schema forbids. The value
+			          has been released by then and is not retried, and the channels not yet walked
+			          wait for the next tick.
+			Requires: called once a frame, before the flush that should carry these packets.
+		]]
 		tick = function()
 			--[[ Backwards, because a channel that goes out is swap-removed from the end. ]]
 			for index = #waiting, 1, -1 do

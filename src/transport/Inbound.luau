@@ -120,6 +120,15 @@ local allowUnseen = Buffer.allowUnseen
 local unseenRead = Buffer.unseen
 
 --[[
+	Does: answers whether `value` is the `Buffer.UNSEEN` stand-in, or an unfrozen table that holds
+	      one at any depth, as a key or as a value. A frozen table is answered false without being
+	      walked.
+	Effects: none
+	On error: none
+	Requires: `value` is a decoded value — a tree, with no cycle through unfrozen tables — and every
+	          frozen table inside it was frozen by `harden`, so it cannot hold a stand-in. Reached
+	          from `sink.change`, over a value read off the wire, so it must stay unable to raise.
+
 	Whether a value still names an Instance that did not arrive.
 
 	Walked only for a subject already kept back, and only as deep as the change made it: everything
@@ -236,6 +245,17 @@ local YIELDED_ACROSS_PACKET = "the handler yielded, and another packet of this p
 	.. "ctx.player — or declare the channel a query, whose handler may yield on a thread of its own"
 
 --[[
+	Does: freezes `value` and every unfrozen table reachable through its values, deepest first. A
+	      value that is not a table, or is already frozen, is left alone and not walked.
+	Effects: the tables are frozen in place, for good: a later write to any of them raises on the
+	         line that wrote. Nothing is copied. A buffer inside the value is not frozen, and a
+	         table used as a key is not visited.
+	On error: none. `table.freeze` raises only on a table with a protected metatable, and a decoded
+	          value has no metatable.
+	Requires: `value` is one the replicated reader built (`channel.delta.apply`), not a table game
+	          code owns or still writes to. Called before the value is kept as a baseline and
+	          before a handler sees it. On the receive path, so it must stay unable to raise.
+
 	What a `replicate` handler is given **is** this endpoint's baseline, and until M4 phase 8 it
 	could be written to.
 
@@ -397,6 +417,19 @@ function Inbound.new(config: Config): Inbound
 	local coalescedValue: { [any]: { [any]: any } } = {}
 	local coalescedBytes: { [any]: { [any]: number } } = {}
 
+	--[[
+		Does: reports one refusal to `Observer.emit`, under the channel's qualified name, or "?" when
+		      `channel` is nil.
+		Effects: the observer's counters for that channel and stage go up, every `nw.observe`
+		         callback runs (game code, each under `xpcall`), and the console sink prints until
+		         its repeat limit. No state of this endpoint changes. An observer that yields
+		         suspends the caller with it — the read phase too, when the report is made there —
+		         and nothing here prevents that.
+		On error: none. An observer that raises is caught inside `Observer.emit`.
+		Requires: none. Reached for every packet a hostile peer has refused, so `reason` should be a
+		          constant or a string built once: one built per packet is an allocation at a rate
+		          the peer chooses.
+	]]
 	local function report(channel: any, who: any?, stage: Observer.Stage, reason: string, bytes: number)
 		Observer.emit(if channel then channel.qualified else "?", who, stage, reason, bytes)
 	end
@@ -407,6 +440,21 @@ function Inbound.new(config: Config): Inbound
 	local unseen: { [any]: Unseen } = {}
 
 	--[[
+		Does: on a client, gives up replicated `channel`: forgets every baseline held for it and
+		      asks the other end to send all of it again. On a server it returns at once and does
+		      nothing.
+		Effects: on a client only — `baselines.desync(who, channel)` drops every subject kept for
+		         that channel; the kept-back record `unseen[channel]`, if there is one, has its
+		         subjects cleared and its count set to 0, and keeps its `wait` and `due`; then the
+		         `desynced` callback runs, which under `Driver` writes a RESYNC packet into the
+		         outgoing batch for the server. The listener is told nothing and keeps the values it
+		         was last given.
+		On error: raises only what the `desynced` callback raises; nothing here raises on its own. On
+		          a server it is reachable from a hostile peer's bytes (`sink.refuse`, a packet on a
+		          replicated id) and is the early return.
+		Requires: `who` is the peer the baselines are keyed by — the sender of the batch being read,
+		          which on a client is nil, the server.
+
 		Everything this endpoint believed about a replicated channel, given up.
 
 		A change is only meaningful against the value it was computed from, so a change that did not
@@ -462,6 +510,18 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: runs the channel's policy, `channel.authorize(ctx, value)`, and returns whether it
+		      allowed the packet and the value it narrowed to: `true, nil` when the channel has no
+		      policy, `true, verdict.value` when the verdict is a table whose `ok` is exactly true,
+		      `false, nil` for anything else.
+		Effects: game code runs (the policy), under `xpcall`. Reports at stage `authorize` when the
+		         policy raised, denied, returned something that is not a verdict, or yielded across
+		         another packet of the same player. Reads `Context.generation(who)` before and after.
+		On error: none raised. A policy that raises is a report and a `false`.
+		Requires: the dispatch phase, never the read phase, because it runs game code; `ctx` is the
+		          context for `who`. `value` is a decoded payload a client chose, already valid
+		          against the schema.
+
 		The policy, and whether it said yes.
 
 		Factored out of `call` because `serveQuery` needs the identical decision on a different
@@ -537,6 +597,23 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: serves one query request on the server: builds a context of its own, runs the policy,
+		      then the handler, and answers the caller. Every exit ends in exactly one
+		      `serving.answer`: REFUSED when the policy said no, UNHANDLED when the handler has gone,
+		      FAILED when it raised, OK with what it returned.
+		Effects: game code runs (the policy, then the handler), and the handler may yield, so this
+		         may return long after it was started. Allocates one detached context, which reads
+		         the player's `Character`. `serving.answer` gives back the call slot `serving.enter`
+		         took and writes the reply into that player's outgoing batch. Reports at `authorize`,
+		         `queue` or `handler`.
+		On error: none raised by the policy or the handler; each runs under `xpcall` and a raise
+		          becomes a reply and a report. Nothing else here is guarded, and this runs on a
+		          thread of its own: a raise outside those two would end the thread with the call
+		          slot still held, until `Query.forget`.
+		Requires: on the server; `serving.enter(channel, who, id)` returned true for this call, so
+		          the slot is held; started through `serving.spawn`, not from the dispatch loop.
+		          `value` is a decoded request a client chose.
+
 		One request, from the policy to the answer, on a thread of its own.
 
 		`nw.query` is the only class whose handler is allowed to yield, and that permission forces
@@ -590,6 +667,26 @@ function Inbound.new(config: Config): Inbound
 		serving.answer(channel, who, id, Batch.OK, result)
 	end
 
+	--[[
+		Does: hands one decoded packet to the game. On a client: the handler alone, as
+		      `handler(value)`, or `handler(subject, value)` for a replicated channel — no context,
+		      no policy. On a server, for a query: takes a call slot (`serving.enter`) and starts
+		      `serveQuery` through `serving.spawn`; with no `queries` configured it reports at
+		      `handler` and stops. On a server, for anything else: acquires the player's shared
+		      context, runs the policy (`decide`), and if it allowed, `handler(ctx, value)`.
+		Effects: game code runs (the policy and the handler) and may yield. `Context.acquire`
+		         refreshes the one record shared by every packet of this player, and
+		         `Context.release` moves its generation, so a `ctx` kept past this call is stale.
+		         Reports at `handler` when the handler raised, or yielded across another packet of
+		         the same player. `serving.enter` may itself write a BUSY or REFUSED reply.
+		On error: a raise from the policy or the handler is caught and reported. A handler that has
+		          become nil since the packet was read is reported the same way, by `xpcall`. The
+		          code between those — the context, the call slot — is not guarded here: `walk`
+		          calls this under `pcall`, per entry.
+		Requires: the dispatch phase, never the read phase. `who` is the packet's sender (nil on a
+		          client). `value` is a decoded payload the peer chose, already valid against the
+		          schema.
+	]]
 	local function call(channel: any, who: any?, value: any, bytes: number, id: number, subject: any?)
 		--[[ Annotated so `xpcall` resolves: a handler read off an `any` channel is narrowed to "not
 		     false or nil" by the caller's check, which is not a callable type. ]]
@@ -670,6 +767,15 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: returns a pending list for the caller to fill, with its `count` set to 0: the last one
+		      parked in the `free` pool, or a new one when the pool is empty.
+		Effects: removes the list from `free`. From here it is the caller's alone, until `dispatch`
+		         gives it back. A new list is seven arrays allocated.
+		On error: none
+		Requires: the caller passes the list to `dispatch` exactly once and does not touch it after.
+		          A list never passed on is simply lost to the collector; one touched after it went
+		          back may by then be another walk's.
+
 		Hand a pending list to the caller, run it dry, and give it back.
 
 		The entries are cleared as they are dispatched rather than afterwards, so a handler that
@@ -684,6 +790,22 @@ function Inbound.new(config: Config): Inbound
 		return list
 	end
 
+	--[[
+		Does: dispatches every entry of `list`, in order. An entry whose status is 0 or more is a
+		      query reply and goes to `queries.answered`, which resumes the thread parked in
+		      `:invoke`; every other entry goes to `call`, under a `pcall` of its own.
+		Effects: sets `list.count` to 0 before the first entry, and clears each entry's channel,
+		         sender, value and subject before dispatching it. Game code runs and may yield, so
+		         this may yield: other batches can be read and dispatched before it returns, each on
+		         a list of its own. A raise out of `call` is reported at `handler` as "dispatch
+		         raised" and the loop carries on. The list is not given back here; `dispatch` does
+		         that.
+		On error: a raise from `call` is caught per entry. `queries.answered` is not guarded: a raise
+		          from it leaves this function, and the entries behind it in the list are not
+		          dispatched. `dispatch` catches that raise and reports it.
+		Requires: `list` came from `claim` and has not been given back; the read phase that filled
+		          it is over. Called only through `dispatch`.
+	]]
 	local function walk(list: Pending)
 		local channels = list.channels
 		local senders = list.senders
@@ -767,6 +889,20 @@ function Inbound.new(config: Config): Inbound
 	]]
 	local attempt: (...any) -> ...any = walk
 
+	--[[
+		Does: runs `walk(list)` under one `pcall`, then gives the list back to the `free` pool, or
+		      drops it for the collector when the pool already holds `POOLED` lists.
+		Effects: everything `walk` does — game code runs and may yield, so this may yield, and the
+		         read-phase upvalues (`sender`, `filling`, `full`) may have been used by other
+		         batches by the time it returns. Afterwards the list is the pool's: the caller must
+		         not read or write it again.
+		On error: none raised. A raise that leaves `walk` is reported at `handler` with no channel
+		          and no player, and the entries `walk` had not reached are not delivered.
+		Requires: `list` came from `claim` and has not been given back. Called outside the read
+		          phase: `receive` restores its three upvalues first.
+
+		The reason it is shaped this way is the block above `attempt`.
+	]]
 	local function dispatch(list: Pending)
 		local ok, failure = pcall(attempt, list)
 
@@ -780,6 +916,18 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: keeps one decoded packet for a channel that has no handler yet, in that channel's ring
+		      queue, in arrival order. A full queue drops its oldest packet to make room.
+		Effects: creates `queues[channel]` on the channel's first packet, sized by the
+		         `queueCapacity` limit as it is at that moment and never resized after. Holds `value`
+		         and `who` until `drain` delivers them or `forget` removes that sender's. A drop is
+		         counted on the queue and reported at `queue`.
+		On error: none. A full queue is a report, and the new packet is still kept.
+		Requires: the read phase; the caller has checked that `channel.handler` is nil. A replicated
+		          channel never comes here: `Batch.read` hands it to `sink.change`, and its queue is
+		          the baseline. Reached by any client that sends on a channel nobody listens to yet,
+		          at the rate the channel's budget allows.
+
 		A channel nobody is listening to yet. The packets are kept rather than dropped, because a
 		handler attached one frame late is an ordering accident and losing the traffic to it is a
 		bug the game cannot see.
@@ -826,6 +974,15 @@ function Inbound.new(config: Config): Inbound
 	     `isServer` is fixed for the life of this `Inbound`, so the table cannot grow. ]]
 	local directionReasons: { [string]: string } = {}
 
+	--[[
+		Does: returns the sentence that refuses a packet on a channel of `class` for arriving from
+		      the wrong side, built the first time that class is refused here and kept.
+		Effects: writes `directionReasons[class]` on the first call for a class. One entry per
+		         channel class at most, so the table cannot grow with traffic.
+		On error: none
+		Requires: none. Reached by a hostile peer's bytes — any packet on a `state` or `event` id —
+		          which is why the string is not built per packet.
+	]]
 	local function directionReason(class: string): string
 		local reason = directionReasons[class]
 
@@ -878,9 +1035,22 @@ function Inbound.new(config: Config): Inbound
 	local resyncs: { [any]: { [any]: number } } = {}
 	local owed: { [any]: { [any]: boolean } } = {}
 
-	--[[ Keeps a change back, under the subject it is about. The first one on a channel opens the
-	     record and sets the first ask one window out, which is the soonest a server that has just
-	     answered this peer would act on another. ]]
+	--[[
+		Does: keeps `value` back under `subject` in `unseen[channel]`, replacing whatever was kept
+		      for that subject before.
+		Effects: on the channel's first kept-back subject, creates `unseen[channel]` with `from` set
+		         to the read-phase `sender`, `wait` set to one resync window as `Config` has it now,
+		         and `due` one window from the current tick. Counts the subject if it was not kept
+		         before. Holds `value` — unfrozen, with `Buffer.UNSEEN` inside it — until `release`
+		         or `desync`. An existing record's `wait` and `due` are left as they are.
+		On error: none
+		Requires: the read phase, because it reads `sender`; `value` is not nil. Called only from
+		          `sink.change`, over a change read off the wire.
+
+		Keeps a change back, under the subject it is about. The first one on a channel opens the
+		record and sets the first ask one window out, which is the soonest a server that has just
+		answered this peer would act on another.
+	]]
 	local function holdBack(channel: any, subject: any, value: any)
 		local held = unseen[channel]
 
@@ -898,9 +1068,19 @@ function Inbound.new(config: Config): Inbound
 		held.subjects[subject] = value
 	end
 
-	--[[ A subject that is no longer kept back: its value stopped naming the Instance, or it is gone.
-	     The last one out takes the record with it, so the next Instance to go missing starts from a
-	     gap of one window rather than from wherever this one had grown to. ]]
+	--[[
+		Does: stops keeping `subject` back on `channel`.
+		Effects: removes the subject from `held.subjects` and takes one off `held.count`. When that
+		         reaches 0, removes `unseen[channel]` itself, and with it the gap the asks had grown
+		         to.
+		On error: none
+		Requires: `held` is `unseen[channel]`, and `held.subjects[subject]` is not nil. Called for a
+		          subject that is not kept, the count goes one below the truth.
+
+		A subject that is no longer kept back: its value stopped naming the Instance, or it is gone.
+		The last one out takes the record with it, so the next Instance to go missing starts from a
+		gap of one window rather than from wherever this one had grown to.
+	]]
 	local function release(channel: any, held: Unseen, subject: any)
 		held.subjects[subject] = nil
 		held.count -= 1
@@ -934,6 +1114,16 @@ function Inbound.new(config: Config): Inbound
 	local ceilingReplyReason = ""
 
 	--[[
+		Does: brings the pending ceiling and its two reason strings in step with the
+		      `pendingPerBatch` limit in `Config`. Returns at once when the limit has not moved
+		      since the last call.
+		Effects: when the limit moved, or on the first call: writes `configuredCeiling`;
+		         `pendingCeiling`, which is the limit on a server and `math.huge` on a client;
+		         `ceilingReason` and `ceilingReplyReason`, one string each.
+		On error: none
+		Requires: none. Run once when the endpoint is built and again at the start of every
+		          `receive`, so a `nw.configure` takes effect on the next batch.
+
 		**The ceiling is the server's, and applying it on a client is what broke replication at scale.**
 
 		The bound exists because the batch's size is chosen by an *untrusted* peer (`PLAN-M3` D-6). On
@@ -976,13 +1166,27 @@ function Inbound.new(config: Config): Inbound
 
 	refreshCeiling()
 
-	--[[ A query request that was refused before it ever reached a handler. The caller is already
-	     parked on a deadline, so the refusal goes back as a code rather than being left for the
-	     timeout to discover — the difference between a call that fails in a frame and one that
-	     fails in five seconds.
+	--[[
+		Does: answers a refused query request with `status` and no payload. Does nothing unless this
+		      endpoint is a server with `queries` configured, `id` is not nil, and `channel` is a
+		      query channel.
+		Effects: `queries.refuse` writes a status-only reply into `who`'s outgoing batch, which
+		         under `Driver` makes that batch the loaded outgoing buffer. No call slot is taken
+		         or given back, and no game code runs.
+		On error: none. `Query` writes the reply under `pcall`, and a write that fails is a report at
+		          `send`.
+		Requires: `who` is still connected — it is the sender of the batch being read. Reached by a
+		          hostile peer's bytes: one status reply for each request refused, which the block
+		          above `Outbound`'s `reply` measures as no more bytes out than came in.
 
-	     Writing during the read phase is safe: `src/codec/Buffer.luau` keeps the incoming cursor and
-	     the outgoing buffer in separate state, and nothing here calls game code. ]]
+		A query request that was refused before it ever reached a handler. The caller is already
+		parked on a deadline, so the refusal goes back as a code rather than being left for the
+		timeout to discover — the difference between a call that fails in a frame and one that
+		fails in five seconds.
+
+		Writing during the read phase is safe: `src/codec/Buffer.luau` keeps the incoming cursor and
+		the outgoing buffer in separate state, and nothing here calls game code.
+	]]
 	local function decline(channel: any, who: any?, id: number?, status: number)
 		local serving = queries
 
@@ -992,6 +1196,17 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: appends a query reply — its channel, call id, status and value — to the pending list
+		      being filled, to be handed to `queries.answered` at dispatch. Past the pending ceiling
+		      it instead sets `full`, reports at `budget`, and has `queries.abandon` end the waiting
+		      call on the next `Query.tick` with the reason. It is also `sink.reply`.
+		Effects: writes `filling`, and `full` in the ceiling case; reads the read-phase `sender`. No
+		         thread is resumed here.
+		On error: none
+		Requires: the read phase, with `filling` and `sender` set by `receive`. Replies are read only
+		          where `sink.answers` is false, which is a client, and there the ceiling is
+		          `math.huge` — so as `Inbound` is wired the ceiling branch does not run.
+
 		An answer, on the side that asked, held until dispatch.
 
 		Resuming the parked thread here would run game code inside the read phase, and the thread it
@@ -1040,6 +1255,22 @@ function Inbound.new(config: Config): Inbound
 		     reads replies, and neither ever reads the other (`src/transport/Batch.luau`). ]]
 		answers = isServer,
 
+		--[[
+			Does: decides, before a byte of the payload is decoded, whether a data packet is read.
+			      Returns nil and `budget` to read it, or a reason and the stage to refuse it at.
+			      Asked in this order: the batch's pending set is already full (`budget`); the
+			      sender's declarations disagree with this endpoint's (`protocol`); the channel is
+			      one this side sends on, not receives (`direction`); then the injected `admit`,
+			      which is the rate budget (`budget`).
+			Effects: the injected `admit` charges the sender's token bucket and byte tally for this
+			         channel, but only when the three checks before it passed. The first refusal for
+			         a class at `direction` builds its reason (`directionReason`).
+			On error: none. Every refusal is the returned reason; `Batch.read` hands it to
+			          `sink.refuse`.
+			Requires: the read phase, with `sender` and `full` set by `receive`; `channel` is the
+			          resolved channel, never nil. Reached by every data packet a hostile peer
+			          sends, so each branch is a table read or a compare.
+		]]
 		admit = function(channel: any, bytes: number): (string?, Observer.Stage?)
 			--[[ Once the pending set is full the rest of the batch is refused here, before decode,
 			     rather than decoded and then dropped. Refusing has to stay cheaper than accepting or
@@ -1090,8 +1321,23 @@ function Inbound.new(config: Config): Inbound
 			return admit(channel, sender, bytes), "budget"
 		end,
 
-		--[[ A peer announcing its own declarations. Handled here rather than routed onward, because
-		     what it decides is whether the rest of this batch is admitted at all. ]]
+		--[[
+			Does: takes a peer's protocol hash off a HELLO control packet and gives it to
+			      `agreement.greet`. Does nothing when the endpoint was built without an agreement.
+			Effects: the agreement records the sender as refused when the hash differs from this
+			         endpoint's, and clears a refusal when it agrees; from the next packet of this
+			         same batch `sink.admit` answers by it. On a server the first mismatch of a peer
+			         is answered: this endpoint's own hello and digest are written into that peer's
+			         outgoing batch. That first mismatch is reported at `protocol`; a later hello
+			         that still disagrees, from a peer already refused, changes nothing and says
+			         nothing.
+			On error: none
+			Requires: the read phase, with `sender` set. Reached by a hostile peer's bytes, and not
+			          charged to any budget: control packets are read before `sink.admit`.
+
+			A peer announcing its own declarations. Handled here rather than routed onward, because
+			what it decides is whether the rest of this batch is admitted at all.
+		]]
 		hello = function(hash: number, bytes: number)
 			if not agreement then
 				return
@@ -1117,9 +1363,26 @@ function Inbound.new(config: Config): Inbound
 			reason and is reported once more at `protocol`, so the console that printed two hashes
 			now prints the namespace.
 		]]
-		--[[ Absent, not silent, on an endpoint with no agreement: `Batch` then reports the kind as one
-		     this build does not read, which is what it is here, rather than stepping over it without
-		     a word — the fuzzer's client rig has no agreement and found the silence. ]]
+		--[[
+			Does: when the sender is refused at `protocol` and its reason does not yet name a
+			      namespace (`agreement.wants`), decodes the digest body with `Batch.readDigest` and
+			      has `agreement.digest` rewrite the reason to name the namespace the two builds
+			      differ in. For any other sender it returns without reading a byte. The field is
+			      nil on an endpoint built without an agreement.
+			Effects: in the decoded case only — the read cursor moves through the body, one table
+			         per namespace is allocated, the agreement marks the peer as named so no later
+			         digest of theirs is decoded, and the new reason is reported once at `protocol`.
+			         A body that does not parse may leave the `Buffer` reject slot set; `Batch.read`
+			         clears it and seeks past the body either way.
+			On error: none. A malformed body is a report at `parse`.
+			Requires: called by `Batch.read`, with the cursor at the digest body and the limit at
+			          its end; the read phase, with `sender` set. Reached by a hostile peer's bytes,
+			          unbudgeted, which is why all but one digest per refused peer costs one lookup.
+
+			Absent, not silent, on an endpoint with no agreement: `Batch` then reports the kind as one
+			this build does not read, which is what it is here, rather than stepping over it without
+			a word — the fuzzer's client rig has no agreement and found the silence.
+		]]
 		digest = if agreement == nil
 			then nil
 			else function(bytes: number)
@@ -1142,6 +1405,24 @@ function Inbound.new(config: Config): Inbound
 			end,
 
 		--[[
+			Does: acts on a peer's RESYNC for wire id `id`, or defers it. A sender whose
+			      declarations disagree is refused at `protocol`. An id that names no channel, or
+			      one that is not replicated, is refused at `replicate`, and so is any ask on an
+			      endpoint built without `baselines`. Otherwise, if this sender's last ask for the
+			      channel was acted on less than `resyncTicks` ticks ago, the ask is remembered in
+			      `owed` for `tick` to honour and reported at `replicate`; if not, it is acted on
+			      now.
+			Effects: acting on it marks every baseline held for (sender, channel) stale
+			         (`baselines.stale`), so the next replication tick writes each subject whole,
+			         and records the tick in `resyncs[sender][channel]`. `resyncs[sender]` is
+			         created on a sender's first valid ask and removed by `forget`. Deferring it
+			         sets `owed[channel][sender]`.
+			On error: none on a server. Every refusal is a report with a constant reason.
+			Requires: the read phase, with `sender` set and not nil — a server endpoint. With a nil
+			          sender, which is a client, an ask that passes the checks writes
+			          `resyncs[nil]`, and Luau raises on a nil table key. Reached by a hostile
+			          peer's bytes, five bytes an ask, charged to no budget: the window is the bound.
+
 			A peer asking for a replicated channel in full.
 
 			~~Clearing what this endpoint believes that peer has is the whole answer: the next tick
@@ -1239,6 +1520,24 @@ function Inbound.new(config: Config): Inbound
 			store.stale(sender, channel)
 		end,
 
+		--[[
+			Does: routes one decoded, admitted packet. With no handler attached: a query request on
+			      a server is reported at `queue` and answered UNHANDLED; anything else is kept by
+			      `enqueue`. With a handler: an `intent` replaces this sender's waiting value for
+			      the channel, to be delivered by `tick`; everything else is appended to the pending
+			      list being filled, for dispatch after the read. Past the pending ceiling the
+			      packet is dropped instead: `full` is set, it is reported at `budget`, and a query
+			      request is answered REFUSED.
+			Effects: one of — `queues[channel]`; `coalescedValue` and `coalescedBytes`, whose
+			         per-channel tables are created on the first intent and whose per-sender entry
+			         lasts until `tick` or `forget`; `filling` and `full`. A superseded intent is
+			         dropped without a report. No game code runs.
+			On error: none
+			Requires: the read phase, with `sender` and `filling` set by `receive`; `sink.admit`
+			          allowed the packet and `value` decoded against the channel's schema. `id` is
+			          the call id for a query request and nil otherwise. Reached by a hostile peer's
+			          bytes, for packets that pass every check.
+		]]
 		deliver = function(channel: any, value: any, bytes: number, id: number?)
 			--[[
 				A packet with no handler is queued and does **not** count against `pendingPerBatch`,
@@ -1331,6 +1630,29 @@ function Inbound.new(config: Config): Inbound
 		end,
 
 		--[[
+			Does: reads one replicated change at the cursor and folds it into what this endpoint
+			      holds for `subject`: the kept-back value if the subject is being kept back,
+			      otherwise the baseline. Then one of four things. A change that does not read:
+			      reported at `parse`, and the channel is given up (`desync`). A removal: the
+			      baseline is dropped. A value that names an Instance this endpoint cannot see:
+			      kept back (`holdBack`), reported at `parse`, and no listener is told. Any other
+			      value: frozen (`harden`) and kept as the baseline. For a removal or a kept
+			      baseline, if a handler is attached, the subject and value are appended to the
+			      pending list for dispatch; past the pending ceiling that is a report at `budget`
+			      and a `desync` instead.
+			Effects: the read cursor and the sidecar cursor move through the change. Where the
+			         channel can carry Instances, `Buffer.allowUnseen` is turned on for the read and
+			         off again after it. Writes the baseline store for (sender, channel, subject),
+			         the `unseen` record for the channel, `filling` and `full`. With no handler
+			         attached the baseline is still updated and nothing is queued: `drain` delivers
+			         from the baseline later. No game code runs.
+			On error: none. `channel.delta.apply` returns a failure as a value. On an endpoint built
+			          without `baselines` the packet is reported at `replicate` and not read.
+			Requires: called by `Batch.read`, after the subject was read, with the cursor at the
+			          change and the limit at the packet's end; the read phase, with `sender` set.
+			          Runs on a client, over the server's bytes: on a server `sink.admit` refuses
+			          every packet on a replicated id at `direction` before this can be reached.
+
 			A replicated subject's change, folded into what this endpoint has.
 
 			The fold happens **here, during the read**, because the bytes are here and nowhere else;
@@ -1485,6 +1807,20 @@ function Inbound.new(config: Config): Inbound
 
 		reply = holdReply,
 
+		--[[
+			Does: records that a packet, or the rest of a batch, was refused: reports it at `stage`
+			      with `reason`, then does what the channel's class needs. A replicated channel is
+			      given up (`desync`). A query with a call id is answered: on a server the caller
+			      is sent REFUSED (`decline`); on a client the reply that could not be read is held
+			      as a FAILED answer (`holdReply`), so the thread parked in `:invoke` resumes at
+			      dispatch rather than at its timeout.
+			Effects: the report; then whatever `desync`, `decline` or `holdReply` do. `channel` is
+			         nil when the refusal has no channel to name — a bad version byte, an unknown
+			         id, a control packet — and then the report is all that happens.
+			On error: none
+			Requires: the read phase, with `sender` set by `receive`. `bytes` is the span being
+			          refused. This is where nearly every hostile packet ends.
+		]]
 		refuse = function(channel: any?, stage: Observer.Stage, reason: string, bytes: number, id: number?)
 			report(channel, sender, stage, reason, bytes)
 
@@ -1516,6 +1852,25 @@ function Inbound.new(config: Config): Inbound
 	}
 
 	return {
+		--[[
+			Does: takes one arriving batch from start to finish. Reads all of it first
+			      (`Batch.read`, with the `sink` above) into a pending list, then dispatches that
+			      list to the game's handlers.
+			Effects: the read phase points the one global decoder at `packed` (`Buffer.beginRead`),
+			         so whatever was being read before is lost. `sender`, `filling` and `full` are
+			         set for the read and put back to what they were before the dispatch, on both
+			         the success and the failure path. `refreshCeiling` runs. The dispatch runs game
+			         code, which may yield, so this may yield and another `receive` may run to
+			         completion inside it.
+			On error: none raised. A raise in the read phase is caught and reported at `parse` as
+			          "the read phase raised", charged the whole buffer; what was already pending is
+			          still dispatched and the rest of the batch is lost. A raise in the dispatch is
+			          caught by `dispatch`.
+			Requires: `packed` is a buffer and `instances` a table or nil — `Link` checks both,
+			          because a client chooses them. `from` is the sending player on a server and
+			          nil on a client. Not called from inside a read phase; from a handler, which
+			          is the dispatch phase, it is safe. Every byte here is a peer's.
+		]]
 		receive = function(packed: buffer, instances: { unknown }?, from: any?)
 			local list = claim()
 
@@ -1547,8 +1902,24 @@ function Inbound.new(config: Config): Inbound
 			dispatch(list)
 		end,
 
-		--[[ A handler has just been attached. Whatever arrived before it did is delivered now, in
-		     arrival order. ]]
+		--[[
+			Does: delivers to a newly attached handler what arrived before it. For a replicated
+			      channel on a client: every subject the baseline store holds for the server, as
+			      `handler(subject, value)`, in no particular order. For any other class: every
+			      packet in the channel's queue, in arrival order. Returns at once when the channel
+			      has no handler; for a replicated channel on a server or without `baselines`; and
+			      when there is no queue.
+			Effects: empties `queues[channel]`; the queue record itself stays. A replicated channel's
+			         baselines are read, not changed. Takes a pending list and dispatches it, so
+			         game code runs and may yield. The kept-back subjects in `unseen` are not
+			         delivered.
+			On error: none raised; `dispatch` catches and reports.
+			Requires: `channel.handler` is set before the call — `View` attaches it, then asks.
+			          Outside the read phase.
+
+			A handler has just been attached. Whatever arrived before it did is delivered now, in
+			arrival order.
+		]]
 		drain = function(channel: any)
 			if not channel.handler then
 				return
@@ -1618,8 +1989,26 @@ function Inbound.new(config: Config): Inbound
 			dispatch(list)
 		end,
 
-		--[[ Once a frame. Every intent that arrived since the last one is delivered, at most one
-		     per player per channel. ]]
+		--[[
+			Does: the once-a-frame step, three things in order. Acts on every resync in `owed` whose
+			      window has closed, marking that peer's baselines for the channel stale. For every
+			      kept-back record in `unseen` that is due: drops it if it keeps nothing, otherwise
+			      doubles its gap, up to `UNSEEN_WINDOWS` resync windows, and gives the channel up
+			      (`desync`), which asks the server for it again. Then delivers every intent that
+			      arrived since the last tick, one per player per channel.
+			Effects: adds one to `ticks`, the clock every resync window is measured on. Writes
+			         `owed`, `resyncs`, `unseen` and the baseline store as above; empties
+			         `coalescedValue` and `coalescedBytes`. Takes a pending list and dispatches it,
+			         so game code runs and may yield.
+			On error: none raised by the dispatch. The two loops before it are not guarded: a raise
+			          from the `desynced` callback leaves this function before any intent is
+			          delivered.
+			Requires: called once a frame and from one place — `Driver` calls it first in
+			          `PostSimulation`, before `Query.tick` and the flush. Outside the read phase.
+
+			Once a frame. Every intent that arrived since the last one is delivered, at most one
+			per player per channel.
+		]]
 		tick = function()
 			ticks += 1
 
@@ -1697,8 +2086,20 @@ function Inbound.new(config: Config): Inbound
 			dispatch(list)
 		end,
 
-		--[[ A player who left. Their pending intent is input nobody is waiting for, and their
-		     context record would otherwise outlive them. ]]
+		--[[
+			Does: drops what this endpoint holds for a player who left.
+			Effects: removes `resyncs[who]`, their entries in `owed`, their waiting intents in
+			         `coalescedValue` and `coalescedBytes`, and every packet of theirs still in a
+			         queue — each queue is compacted in place, keeping the order of the rest, and a
+			         queue that lost any reports the count at `queue`. Then `Context.forget(who)`.
+			         Not touched: a pending list a dispatch is still walking, the `unseen` records,
+			         and the baselines, budget and call slots, which `Driver` forgets one by one.
+			On error: none
+			Requires: `who` is not nil. Called on the server, from `PlayerRemoving`.
+
+			A player who left. Their pending intent is input nobody is waiting for, and their
+			context record would otherwise outlive them.
+		]]
 		forget = function(who: any)
 			--[[ A departed peer's resync bookkeeping, which would otherwise hold their record for
 			     the life of the server — the same leak `PLAN-M3` D-6 is about, one table over. ]]

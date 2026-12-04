@@ -61,6 +61,15 @@ export type Budget = {
 ]]
 local overRate: { [number]: string } = {}
 
+--[[
+	Does: returns the sentence a packet over its channel's rate is refused with, naming `rate`,
+	      built the first time that rate refuses anything and kept.
+	Effects: writes the module-level `overRate[rate]` on the first call for a rate. One entry per
+	         distinct declared rate, never one per packet.
+	On error: none
+	Requires: `rate` is the channel's declared rate, not a number off the wire. Reached by a hostile
+	          peer's bytes — every packet of a flood past the rate.
+]]
 local function overRateReason(rate: number): string
 	local reason = overRate[rate]
 
@@ -93,6 +102,23 @@ function Budget.new(clock: (() -> number)?): Budget
 
 	return {
 		--[[
+			Does: charges one packet of `bytes` to this sender's token bucket for `channel`, and
+			      returns nil to admit it or the over-rate sentence to refuse it. Returns nil
+			      without charging anything when the channel declares no `rate`, or when `sender`
+			      is nil.
+			Effects: the first packet of a sender creates `perSender[sender]`, and the first on a
+			         channel its record; both stay until `forget(sender)`. On every later call the
+			         bucket is refilled for the time elapsed, capped at the channel's `burst` (its
+			         `rate` when no burst is declared, and never under one token); the one-second
+			         reporting window is restarted when it has run out; then either a token is
+			         taken and the packet and its bytes are counted, or the refusal and its bytes
+			         are. `channel.rate` and `channel.burst` are read on each call.
+			On error: none. A refusal is the returned string, the same one for every packet at
+			          that rate.
+			Requires: none. `bytes` is only added to a tally. Reached by a hostile peer's bytes:
+			          every data packet that got past the checks before it in `Inbound`'s
+			          `sink.admit`.
+
 			Runs **before** the payload is decoded, which is the security property rather than an
 			ordering detail. Refusing costs a lookup, a clock read and two comparisons; accepting
 			costs all of that plus a full deserialisation. Denial staying cheaper than acceptance is
@@ -210,8 +236,16 @@ function Budget.new(clock: (() -> number)?): Budget
 			return nil
 		end,
 
-		--[[ A player who left. Their records are the only thing here that grows with the player
-		     count, so dropping them is what keeps a long-running server flat. ]]
+		--[[
+			Does: drops every record kept for `sender`, on every channel.
+			Effects: removes `perSender[sender]`. A packet from the same sender afterwards starts a
+			         full bucket again.
+			On error: none
+			Requires: `sender` is not nil.
+
+			A player who left. Their records are the only thing here that grows with the player
+			count, so dropping them is what keeps a long-running server flat.
+		]]
 		forget = function(sender: any)
 			perSender[sender] = nil
 		end,

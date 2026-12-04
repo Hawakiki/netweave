@@ -97,6 +97,18 @@ local chosenSet: { [any]: boolean } = {}
 local presentFor: { any }? = nil
 local present: { [any]: true } = {}
 
+--[[
+	Does: returns the set of the players in `players`, for membership by lookup. The set is rebuilt
+	      only when `players` is a different table from the one the last call brought.
+	Effects: on a new list, clears and refills the module-level `present` and points `presentFor`
+	         at the list. The set returned is that module-level table, shared by every caller and
+	         valid until a call brings another list. The list and its players stay referenced here
+	         until then.
+	On error: none
+	Requires: a list that is brought again was not changed in place in between: the table's identity
+	          is the only thing compared, so a player removed from the same table is still answered
+	          as present. `roster.all()` on Roblox returns a fresh table each call.
+]]
 local function presence(players: { any }): { [any]: true }
 	if presentFor ~= players then
 		table.clear(present)
@@ -120,6 +132,16 @@ local DUPLICATED = "an audience.select returned the same player more than once, 
 	.. "were dropped. A recipient receives a packet or does not; listing one twice put the packet in "
 	.. "that player's batch twice, which is bandwidth nothing asked for"
 
+--[[
+	Does: reports, once per audience for each of the two, that its `select` handed back something
+	      that is not a recipient (`dropped`) or the same player twice (`duplicated`).
+	Effects: writes the module-level `announced[audience]`, weakly keyed by the audience, so the
+	         record goes when the audience does. Each first report is an `Observer.emit` at `send`,
+	         under the channel's qualified name or "?" when `channel` is nil. Later calls for the
+	         same audience and kind do nothing.
+	On error: none
+	Requires: `audience` is the audience table itself, not nil.
+]]
 local function announce(audience: any, channel: any, dropped: boolean, duplicated: boolean)
 	local said = announced[audience]
 
@@ -184,6 +206,13 @@ export type Roster = {
 
 	The Roblox roster. `nearby` measures from the subject to each player's character, and a player
 	with no character is not near anything — which is the honest answer rather than an error.
+
+	:::caution
+	Only inside Roblox: it reaches for `game` and raises where there is none. Its `within` fills
+	`out` from index 1 and clears nothing past the count it returns, and it caches every player's
+	position against the identity of the `players` table — so a list handed in twice must be the
+	same frame's and unchanged, or the distances are measured from stale positions.
+	:::
 ]=]
 function Recipients.roblox(): Roster
 	local Players = game:GetService("Players")
@@ -228,6 +257,18 @@ function Recipients.roblox(): Roster
 	local positionsFor: { any }? = nil
 	local positions: { Vector3 | false } = {}
 
+	--[[
+		Does: returns each listed player's position, index for index with `players`, with `false`
+		      for a player who has no character. Read from the engine only when `players` is a
+		      different table from the one the last call brought.
+		Effects: on a new list, overwrites the roster's `positions` array, drops what a longer list
+		         left past its end, and points `positionsFor` at the list. The array returned is
+		         that one, shared and valid until a call brings another list.
+		On error: none
+		Requires: a list that is brought again is the same frame's and was not changed in place:
+		          only the table's identity is compared, so positions are as old as the first call
+		          that brought it.
+	]]
 	local function positionsOf(players: { any }): { Vector3 | false }
 		if positionsFor ~= players then
 			local count = #players
@@ -297,6 +338,18 @@ function Recipients.roblox(): Roster
 			return Players:GetPlayerFromCharacter(instance)
 		end,
 
+		--[[
+			Does: writes into `out`, from index 1, every player of `players` whose character is
+			      within `studs` of the subject's position, and returns how many. Returns 0 when
+			      no position can be read off the subject (`positionOf` answers nil).
+			Effects: overwrites `out[1]` to `out[count]` and leaves anything past that as it was;
+			         the caller trims. Refreshes the position cache when `players` is a new list
+			         (`positionsOf`).
+			On error: none
+			Requires: `players` is this frame's player list, unchanged since it was first brought.
+			          It decides distance only: whether each player is still connected is the
+			          caller's question.
+		]]
 		within = function(subject: any, studs: number, out: { any }, players: { any }): number
 			local origin = positionOf(subject)
 
@@ -331,9 +384,18 @@ function Recipients.roblox(): Roster
 	}
 end
 
---[[ Drops what an earlier, wider audience left in the scratch past `count`. The array is dense
-     from 1, so this stops at the first hole and costs one write per stale entry, once — not a
-     `table.clear` per subject per tick. ]]
+--[[
+	Does: clears `out` from index `count + 1` up to the first nil, so the array holds exactly its
+	      first `count` entries.
+	Effects: writes nil into the caller's array. Nothing else.
+	On error: none
+	Requires: `out` has no hole between `count` and the stale entries to be dropped: an entry past
+	          a hole is not reached and stays.
+
+	Drops what an earlier, wider audience left in the scratch past `count`. The array is dense
+	from 1, so this stops at the first hole and costs one write per stale entry, once — not a
+	`table.clear` per subject per tick.
+]]
 local function trim(out: { any }, count: number)
 	local index = count + 1
 
@@ -353,6 +415,7 @@ end
 	@param channel any? -- named in the report when a `select` returns something that is not a recipient
 	@param players { any }? -- the roster's players, when the caller already holds them for the frame
 	@return number -- how many recipients, or -1 for "everyone"
+	@error "(the selector's own error)" -- whatever the game's `audience.select`, or the roster, raises; nothing here raises on its own
 
 	Resolves an audience to recipients.
 
@@ -368,6 +431,12 @@ end
 	With `players`, membership is answered from that list rather than by asking the roster per
 	recipient (`PLAN-M5` phase 5): the tick brings the same list for every subject of the frame,
 	so the set behind it is built once a tick.
+
+	:::caution
+	`players` is trusted by identity. The set is rebuilt only when a different table is brought, so
+	a list changed in place between two calls is answered from what it held at the first. A `select`
+	audience runs the game's selector, and may report once per audience through the observer.
+	:::
 ]=]
 function Recipients.of(
 	audience: any,

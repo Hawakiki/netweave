@@ -43,12 +43,23 @@ local Driver = {}
 	@param outbound Outbound -- where a client's hello is written
 	@return () -> () -- run before every send and every receive
 	@private
+	@error "the server stage of a policy on ... raised" -- from the returned step, on the server, the first time it runs: a policy's server stage raised
+	@error "the server stage of a policy on ... yielded" -- the same, for a stage that did not finish synchronously
 
 	Builds the step that opens the wire: it fixes the numbering, then on the server runs every
 	policy's server stage, and on a client says hello — once for each protocol, whoever sealed it.
 
 	Separate from [Driver.install] because that one needs real remotes and this needs none, which is
 	what lets the handshake's first step be tested without Studio.
+
+	:::caution
+	The returned step is not free of side effects. Its first run seals the numbering, after which no
+	namespace can be declared. On the server that run also calls game code — every policy's server
+	stage — and a stage that raises does so out of whichever send or receive came first; on the
+	receive path that batch is then not read, and nothing reports it through the observer. On a
+	client it writes a hello and a digest into the batch for the server, which makes that batch the
+	loaded outgoing buffer, once for each protocol it sees.
+	:::
 ]=]
 function Driver.opening(isServer: boolean, outbound: Outbound.Outbound): () -> ()
 	--[[
@@ -122,6 +133,17 @@ end
 	Builds the transport and installs it. Called once, from `src/netweave.luau`, and only inside a
 	running game — the link needs real remotes, and on a client it waits for a server to have made
 	them. Studio's Edit mode has neither, which is why the caller asks before calling (issue #15).
+
+	@error "netweave remotes never replicated to the client" -- on a client, from [Link.roblox], when the remotes do not arrive within its timeout
+	@error "a transport is already installed" -- on a second call, from `Transport.install` — raised last, after this call has already connected its own handlers
+
+	:::caution
+	On a client it **yields** until the remotes replicate. It connects to both remotes, to
+	`RunService.PostSimulation` and, on the server, to `Players.PlayerRemoving`, and none of those
+	is ever disconnected. The frame step is one function with no guard of its own, in the order
+	`inbound.tick`, `query.tick`, the replication tick, `pacer.tick`, `outbound.flush`: a raise that
+	leaves one step skips the steps after it for that frame, and the flush is last.
+	:::
 ]=]
 function Driver.install()
 	local RunService = game:GetService("RunService")
@@ -281,6 +303,18 @@ function Driver.install()
 	end
 
 	Transport.install({
+		--[[
+			Does: what a client view's `:send` ends in. Runs the opening step, then hands an `intent`
+			      to the pacer, which sends it now or holds it to the declared rate, and writes any
+			      other class into the batch for the server.
+			Effects: the first call seals the numbering and puts this client's hello in front of the
+			         packet. Then a packet appended to the server's batch, or a value held by the
+			         pacer.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, with
+			          the batch as it was — except for an intent that is held, which is not checked
+			          until the pacer pushes it on a later frame (`Pacer`).
+			Requires: on a client; the value is the game's, never wire data.
+		]]
 		send = function(channel: any, value: any)
 			ensure()
 
@@ -293,26 +327,68 @@ function Driver.install()
 			end
 		end,
 
+		--[[
+			Does: what a server view's `:publish` ends in: the opening step, then
+			      `outbound.publish`, which resolves the channel's audience for `subject` and
+			      writes the packet for each recipient.
+			Effects: the first call seals the numbering and runs every policy's server stage. Then
+			         everything `outbound.publish` does.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids; what
+			          the game's `audience.select` raises; and, on the first call only, what a
+			          policy's server stage raises.
+			Requires: on the server.
+		]]
 		publish = function(channel: any, subject: any, value: any)
 			ensure()
 			outbound.publish(channel, subject, value)
 		end,
 
+		--[[
+			Does: what a server view's `:broadcast` ends in: the opening step, then one packet for
+			      every player (`outbound.broadcast`).
+			Effects: as `publish`, with no audience to resolve.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, and on
+			          the first call only, what a policy's server stage raises.
+			Requires: on the server.
+		]]
 		broadcast = function(channel: any, value: any)
 			ensure()
 			outbound.broadcast(channel, value)
 		end,
 
-		--[[ The timeout is the part that matters. Blink and Zap have none, so a peer that never
-		     answers parks the caller's thread for the session (`RESEARCH §3.7-G`); `timeout` is a
-		     required field on `nw.query` and there is no value of it meaning "wait forever". ]]
+		--[[
+			Does: what a client view's `:invoke` ends in: the opening step, then `query.invoke`,
+			      which writes the request and parks the calling thread until the answer, a
+			      refusal or the channel's timeout. Returns the answer, or nil and a reason.
+			Effects: the first call seals the numbering and writes this client's hello. Yields the
+			         calling thread.
+			On error: raises when the calling thread cannot yield, and the encoder's "[netweave]"
+			          error when `args` does not satisfy the schema; in both cases nothing is left
+			          waiting. A refusal, a failure on the server and a timeout are returned, not
+			          raised.
+			Requires: on a client, from a thread that may yield.
+
+			The timeout is the part that matters. Blink and Zap have none, so a peer that never
+			answers parks the caller's thread for the session (`RESEARCH §3.7-G`); `timeout` is a
+			required field on `nw.query` and there is no value of it meaning "wait forever".
+		]]
 		invoke = function(channel: any, args: any): (any?, string?)
 			ensure()
 			return query.invoke(channel, args)
 		end,
 
-		--[[ A handler has just been attached, so anything that arrived before it did is delivered
-		     now rather than lost to the order the game happened to require its modules in. ]]
+		--[[
+			Does: what `:listen` and `:handle` end in, after the handler is on the channel: delivers
+			      to it what arrived before it was attached (`inbound.drain`).
+			Effects: the game's handler runs, now, inside the call that attached it, once for each
+			         queued packet or held replicated subject — and may yield.
+			On error: none raised; a handler that raises is reported at `handler`.
+			Requires: `channel.handler` is already set. The opening step is not run here: a drain
+			          sends nothing and reads nothing off the wire.
+
+			A handler has just been attached, so anything that arrived before it did is delivered
+			now rather than lost to the order the game happened to require its modules in.
+		]]
 		dispatch = function(channel: any)
 			inbound.drain(channel)
 		end,

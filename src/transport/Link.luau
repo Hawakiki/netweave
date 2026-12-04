@@ -51,6 +51,16 @@ export type Link = {
 	receive: ((packed: buffer, instances: { unknown }, sender: any?) -> ()) -> (),
 }
 
+--[[
+	Does: returns the `NETWEAVE` folder under `ReplicatedStorage`. On the server it is found, or
+	      created when missing; on a client it is waited for.
+	Effects: on the server, may create one `Folder` and parent it to `ReplicatedStorage`. On a
+	         client, yields the calling thread until the folder replicates, for up to
+	         `WAIT_TIMEOUT` seconds.
+	On error: on a client, raises "netweave remotes never replicated to the client" when the wait
+	          times out. Outside Roblox, raises on the missing `game`. No wire data is involved.
+	Requires: inside a running Roblox game; on a client, a thread that may yield.
+]]
 local function remoteFolder(): Folder
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -74,6 +84,17 @@ local function remoteFolder(): Folder
 	return folder
 end
 
+--[[
+	Does: returns the remote called `name` inside `folder`. On the server it is found, or created —
+	      an `UnreliableRemoteEvent` when `unreliable` is true, a `RemoteEvent` otherwise; on a
+	      client it is waited for.
+	Effects: on the server, may create one Instance and parent it to `folder`. On a client, yields
+	         for up to `WAIT_TIMEOUT` seconds.
+	On error: on a client, raises `netweave remote "<name>" never replicated` when the wait times
+	          out. No wire data is involved.
+	Requires: inside a running Roblox game; `folder` is what `remoteFolder` returned. On the
+	          server an existing child of that name is returned whatever its class is.
+]]
 local function remote(folder: Folder, name: string, unreliable: boolean): any
 	if game:GetService("RunService"):IsServer() then
 		local existing = folder:FindFirstChild(name)
@@ -104,6 +125,16 @@ end
 
 	Calling this outside Roblox fails, which is correct — a test wants a loopback link, not a
 	pretend `RemoteEvent`.
+
+	@error "netweave remotes never replicated to the client" -- on a client, the folder did not arrive within 30 seconds
+	@error "netweave remote \"...\" never replicated" -- on a client, one of the two remotes did not arrive within 30 seconds
+
+	:::caution
+	On a client it **yields**, up to 30 seconds for each of three waits, so requiring netweave there
+	can yield. On the server it creates the folder and the remotes if they are missing. `send` and
+	`sendAll` pass a raise from the engine straight through — `FireClient` on something that is not
+	a `Player`, for one — and `receive` connects for good: there is no disconnect.
+	:::
 ]=]
 function Link.roblox(): Link
 	local folder = remoteFolder()
@@ -132,6 +163,21 @@ function Link.roblox(): Link
 			end
 		end,
 
+		--[[
+			Does: connects `handler` to both remotes. From then on every arriving remote call whose
+			      first argument is a buffer reaches it as `handler(packed, instances, sender)`:
+			      `sender` is the player on the server and nil on a client, and `instances` is the
+			      second argument when that is a table and a new empty table otherwise.
+			Effects: two event connections, never disconnected; calling it twice delivers every
+			         batch twice. Each arrival runs `handler` on the thread Roblox gives that
+			         remote event.
+			On error: none of its own. A first argument that is not a buffer is dropped without a
+			          word or a count — on the server that is a client sending something netweave
+			          never sends. What `handler` raises is not caught here.
+			Requires: called once. This is the first code a hostile client's arguments reach: on
+			          the server both are whatever the client chose, and only their types are
+			          checked here — the contents of the buffer and of the table are not.
+		]]
 		receive = function(handler: (packed: buffer, instances: { unknown }, sender: any?) -> ())
 			if isServer then
 				local function onServer(player: Player, packed: any, instances: any)

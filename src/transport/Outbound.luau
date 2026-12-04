@@ -120,6 +120,13 @@ export type Outbound = {
 	@param link Link
 	@param roster Roster
 	@return Outbound
+
+	:::caution
+	It multiplexes the **one** global outgoing buffer in `Buffer` and remembers which destination it
+	loaded there. Anything else that calls `Buffer.load` or `Buffer.take` behind its back — a second
+	`Outbound` included — leaves it writing a destination's packets into another buffer. One per
+	process, and write through its members only.
+	:::
 ]=]
 function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	--[[
@@ -157,6 +164,17 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	     (SECURITY-REPORT-M4 76; `bench/residue` rung 76). ]]
 	local unreliable: Buffer.Save = Buffer.emptySave()
 
+	--[[
+		Does: puts the loaded destination's batch back in its parked record, and records that no
+		      destination is loaded. Does nothing when none is.
+		Effects: `Buffer.saveInto` overwrites the loaded record with the outgoing buffer's current
+		         state; `loaded` and `loadedRecord` become nil. The global outgoing buffer itself is
+		         left pointing at that destination's bytes.
+		On error: none
+		Requires: none before the call. After it, the caller must `Buffer.load` something before it
+		          writes: a write straight after a park lands in the parked destination's buffer
+		          and is not recorded in its `used`.
+	]]
 	local function park()
 		if loadedRecord then
 			Buffer.saveInto(loadedRecord)
@@ -165,6 +183,21 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end
 	end
 
+	--[[
+		Does: makes `destination`'s batch the outgoing buffer every `Buffer` write goes to. Returns
+		      at once when it already is.
+		Effects: parks the batch that was loaded, then loads the destination's parked record. A
+		         destination seen for the first time gets a new record in `parked`, which stays —
+		         with the buffer behind it — until `forget(destination)`. Sets `loaded` and
+		         `loadedRecord`.
+		On error: raises "table index is nil" for a nil destination while another one is loaded.
+		          With nothing loaded a nil destination returns without loading anything, and the
+		          next write lands in whatever buffer was last current. Neither is wire data: a
+		          destination comes from the game or from `Recipients.of`.
+		Requires: `destination` is a connected player, `EVERYONE` or `SERVER`, never nil. A value
+		          that will never leave through `forget` is a record held for the life of the
+		          process, which is why `Recipients.of` checks what an audience hands back.
+	]]
 	local function switchTo(destination: any)
 		if loaded == destination then
 			return
@@ -189,6 +222,19 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	end
 
 	--[[
+		Does: runs `writer(...)`, one of the `Batch.write*` functions, against the loaded batch. If
+		      it raises, rewinds the batch to where it was before the call and raises the same error
+		      again.
+		Effects: on success, the packet the writer appended. On a raise, `Buffer.rollback` to the
+		         mark taken first: the bytes and sidecar entries of the half-written packet are gone
+		         and any block left open is discarded.
+		On error: re-raises the writer's error unchanged (level 0). It is caused by a value game
+		          code supplied — a payload, or a handler's answer — never by wire data. Of the
+		          callers that run on the receive path's behalf, `Query` catches it around a reply,
+		          and the hello and the resync are written from numbers and names, not from a value
+		          a schema can refuse.
+		Requires: the destination's batch is loaded (`switchTo`) before the call.
+
 		A packet whose value the schema forbids raises, and that is the encode-side posture. What it
 		must not do is leave the half-written packet in the batch: the bytes behind it are another
 		player's real traffic, and a partial packet in front of them makes the whole batch
@@ -214,8 +260,17 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		return channel.unreliable == true
 	end
 
-	--[[ The three destinations behind one call, so `flush` can put a `pcall` around the send without
-	     one per branch. ]]
+	--[[
+		Does: fires the reliable remote once with a finished batch: `link.sendAll` for `EVERYONE`,
+		      `link.send` with no destination for `SERVER`, `link.send` to the player otherwise.
+		Effects: one remote call. No state here changes.
+		On error: raises whatever the link raises — a destination that is not a `Player`, for one.
+		          `flush`, the only caller, runs it under `pcall`.
+		Requires: none
+
+		The three destinations behind one call, so `flush` can put a `pcall` around the send without
+		one per branch.
+	]]
 	local function deliver(destination: any, packed: buffer, instances: { Instance })
 		if destination == EVERYONE then
 			link.sendAll(true, packed, instances)
@@ -227,6 +282,19 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	end
 
 	--[[
+		Does: writes `value` as a batch of one packet and fires it on the unreliable remote now,
+		      without waiting for `flush`: to every client when `all` is true, to the server when
+		      `destination` is `SERVER`, to that player otherwise. A batch over the ceiling — the
+		      `unreliableBytes` limit, never more than 908 — is not sent: it is reported at `send`.
+		Effects: parks the loaded reliable batch, so `loaded` is nil afterwards and the next reliable
+		         write reloads its destination. Writes into the `unreliable` scratch record, takes
+		         an exact-size copy of it and leaves the record empty. One remote call, or one
+		         report.
+		On error: re-raises the encoder's error for a value the schema forbids, with the scratch
+		          emptied first. A raise from the link is not caught and reaches the game's call.
+		          Neither is wire data.
+		Requires: when `all` is false, `destination` is `SERVER` or a connected player.
+
 		An unreliable packet is a batch of one, written into a buffer nobody else is using so that
 		taking it cannot disturb a reliable batch mid-accumulation.
 	]]
@@ -281,8 +349,21 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	local self: Outbound
 
 	self = {
-		--[[ One recipient, named. A client's `send` and a single-recipient `publish` both land
-		     here. ]]
+		--[[
+			Does: writes one packet for one named destination. An unreliable channel's goes out at
+			      once (`pushUnreliable`); any other is appended to that destination's batch, to
+			      leave at the next `flush`.
+			Effects: the destination's batch becomes the loaded one and grows by a packet; a
+			         destination seen for the first time gets a parked record.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, with
+			          the batch as it was before the call. The value is the game's, on the game's
+			          own call stack.
+			Requires: `destination` is `SERVER` on a client, a connected player on a server, never
+			          nil.
+
+			One recipient, named. A client's `send` and a single-recipient `publish` both land
+			here.
+		]]
 		push = function(channel: any, destination: any, value: any)
 			if isUnreliable(channel) then
 				pushUnreliable(channel, destination, value, false)
@@ -294,6 +375,18 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end,
 
 		--[[
+			Does: writes the change that takes `subject` from `old` to `new` into `destination`'s
+			      batch (`Batch.writeChange`). Returns `true, nil` when a packet was written;
+			      `false, nil` when there was nothing to say; `false, reason` when the encoder
+			      raised.
+			Effects: the destination's batch becomes the loaded one; a destination seen for the
+			         first time gets a parked record. In both `false` cases the batch is exactly as
+			         it was. An encoder raise is reported at `replicate` under the channel's name.
+			On error: none raised. The encoder's raise is caught, rolled back, reported and
+			          returned as the second value.
+			Requires: `destination` is a connected player — `Tick` passes what `Recipients.of`
+			          answered. `old` is what that player's baseline holds, or nil.
+
 			One replicated subject's change, for one recipient.
 
 			**A raise here is reported rather than re-raised**, which is the opposite of `push`, and
@@ -331,16 +424,44 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			return result, nil
 		end,
 
-		--[[ This endpoint has lost track of a replicated channel and is asking for all of it again.
-		     Rides the outgoing batch like anything else, on the reserved control id, so it costs a
-		     packet rather than a round trip of its own. ]]
+		--[[
+			Does: appends a RESYNC control packet naming `channel.id` to the batch for the server.
+			Effects: the server's batch becomes the loaded one and grows by a few bytes; it leaves
+			         at the next `flush`. Safe during a read phase: only outgoing state moves.
+			On error: none expected — the packet is two varints and two bytes. A raise would be
+			          re-raised by `guarded`.
+			Requires: on a client; `channel` has its wire id, which any channel a packet arrived on
+			          does.
+
+			This endpoint has lost track of a replicated channel and is asking for all of it again.
+			Rides the outgoing batch like anything else, on the reserved control id, so it costs a
+			packet rather than a round trip of its own.
+		]]
 		resync = function(channel: any)
 			switchTo(SERVER)
 			guarded(attemptResync, channel.id)
 		end,
 
-		--[[ A publish resolves its audience and fans out. `everyone` takes the one-call path;
-		     everything else is serialised once and copied per recipient. ]]
+		--[[
+			Does: sends `value` to the channel's audience for `subject`. `Recipients.of` resolves
+			      it: everyone goes to `broadcast`; nobody writes nothing; one recipient goes to
+			      `push`; several on an unreliable channel get one unreliable send each; several on
+			      a reliable channel get the packet serialised once into `scratch` and its bytes
+			      and instances copied into each recipient's batch.
+			Effects: refills the `recipients` scratch array. Resolving the audience may run the
+			         game's `audience.select` and may report at `send`. Each recipient's batch
+			         grows and gets its version byte if it was empty; a recipient seen for the
+			         first time gets a parked record. After a reliable fan-out the last recipient's
+			         batch is the loaded one.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids. On the
+			          reliable fan-out that is before any recipient's batch is touched; on the
+			          unreliable one the recipients before the raise have already been sent to.
+			          Also raises whatever `audience.select` raises. None of it is wire data.
+			Requires: on a server.
+
+			A publish resolves its audience and fans out. `everyone` takes the one-call path;
+			everything else is serialised once and copied per recipient.
+		]]
 		publish = function(channel: any, subject: any, value: any)
 			local count = Recipients.of(channel.audience, subject, roster, recipients, channel)
 
@@ -402,8 +523,18 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			end
 		end,
 
-		--[[ Every player, in one call. Parked like any other destination so it batches with the
-		     rest of the frame rather than going out alone. ]]
+		--[[
+			Does: writes one packet for every connected player. An unreliable channel's goes out at
+			      once on the unreliable remote; any other is appended to the batch parked under
+			      `EVERYONE`, which `flush` sends with one `link.sendAll`.
+			Effects: the `EVERYONE` batch becomes the loaded one and grows by a packet.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, with
+			          the batch as it was before the call.
+			Requires: on a server.
+
+			Every player, in one call. Parked like any other destination so it batches with the
+			rest of the frame rather than going out alone.
+		]]
 		broadcast = function(channel: any, value: any)
 			if isUnreliable(channel) then
 				pushUnreliable(channel, nil, value, true)
@@ -415,6 +546,15 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end,
 
 		--[[
+			Does: appends a query request — the channel id, the call id `call`, then the arguments —
+			      to the batch for the server, to leave at the next `flush`.
+			Effects: the server's batch becomes the loaded one and grows by a packet.
+			On error: raises the encoder's "[netweave]" error when `value` does not satisfy the
+			          `args` schema, with the batch as it was before the call. `Query.invoke` relies
+			          on that raise leaving nothing behind.
+			Requires: on a client. `call` is an id no outstanding call holds; `Query.invoke` picks
+			          it.
+
 			A query going out from the client. There is one destination and it is not addressable, so
 			this is `push` with a call id — batched with the frame's other traffic rather than sent
 			alone, because a request that leaves early still waits a frame for the answer.
@@ -425,6 +565,18 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end,
 
 		--[[
+			Does: appends a query reply to `destination`'s batch: the channel id, the call id, the
+			      status, and for `Batch.OK` the answer.
+			Effects: the destination's batch becomes the loaded one and grows by a packet; a
+			         destination with no parked record gets one.
+			On error: raises the encoder's "[netweave]" error when the status is `Batch.OK` and
+			          `value` does not satisfy the `returns` schema, with the batch as it was. The
+			          value is the handler's, not wire data, and `Query` catches the raise and
+			          answers FAILED instead.
+			Requires: `destination` is still connected. For a player `forget` has already dropped,
+			          this builds a new record that nothing will forget again; `Query.answer` checks
+			          before it calls.
+
 			The answer, back to the one player who asked.
 
 			It is not budgeted, and that is an argument rather than an omission: a reply is
@@ -452,6 +604,16 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end,
 
 		--[[
+			Does: appends a HELLO control packet carrying `hash` to `destination`'s batch, and behind
+			      it a DIGEST of `namespaces` when that is given.
+			Effects: the destination's batch becomes the loaded one and grows by the two packets; a
+			         destination with no parked record gets one. Nothing is sent until `flush`.
+			On error: none expected — a hash and a list of names and hashes, nothing a schema can
+			          refuse. A raise would be re-raised by `guarded`.
+			Requires: `destination` is `SERVER` on a client, or a connected player on a server. To
+			          be the first packet of a batch, it has to be called before anything else is
+			          written to that destination this frame.
+
 			The handshake, on reserved id 0. Parked like any other packet rather than sent alone, so
 			it rides out in front of whatever provoked it — which is what makes the peer's *first*
 			batch carry the hash, and what lets the packets behind it in that same batch be refused
@@ -469,9 +631,23 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			end
 		end,
 
-		--[[ Once a frame. Everything accumulated goes out as one call per destination, which is the
-		     difference between a batching library's ~126 remote invocations a second and raw's
-		     ~6,400 (`bench/RESULTS.md`). ]]
+		--[[
+			Does: sends every parked batch that holds anything, one reliable remote call per
+			      destination, and leaves each batch empty.
+			Effects: parks the loaded batch, so `loaded` is nil afterwards. For each non-empty
+			         record: loads it, takes an exact-size copy of its bytes and its instances,
+			         saves the now-empty record back — before the send, so a send that raises
+			         cannot leave the bytes to be sent again — and fires the remote. A send that
+			         raises is reported at `send` under the channel name "?". Empty records are
+			         kept, with the buffers they grew to.
+			On error: none raised. One destination's failed send is a report, and the rest still go.
+			Requires: called once a frame, after everything that writes — `Driver` calls it last in
+			          `PostSimulation`. Unreliable packets never wait for it.
+
+			Once a frame. Everything accumulated goes out as one call per destination, which is the
+			difference between a batching library's ~126 remote invocations a second and raw's
+			~6,400 (`bench/RESULTS.md`).
+		]]
 		flush = function()
 			park()
 
@@ -514,8 +690,18 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			end
 		end,
 
-		--[[ A player who left. Their parked batch is bytes nobody will receive, and holding it
-		     holds the buffer behind it. ]]
+		--[[
+			Does: drops the parked batch of a destination that is gone, unsent bytes included.
+			Effects: removes `parked[destination]`. If that destination's batch was the loaded one,
+			         `loaded` and `loadedRecord` become nil and the global outgoing buffer is
+			         replaced with a fresh empty one (`Buffer.load(nil)`).
+			On error: none
+			Requires: `destination` is not nil. Called on the server, from `PlayerRemoving`; a later
+			          write to the same destination builds its record again.
+
+			A player who left. Their parked batch is bytes nobody will receive, and holding it
+			holds the buffer behind it.
+		]]
 		forget = function(destination: any)
 			if loaded == destination then
 				loaded = nil
