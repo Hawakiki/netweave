@@ -1,0 +1,156 @@
+# PLAN-M6 — the issue tracker, worked through
+
+**Status: opened 2026-12-04**, on `develop`. The first milestone whose input is the public tracker
+rather than an audit: fourteen issues filed on `github.com/Hawakiki/netweave` on 2026-11-27 and
+2026-11-28 against `d9f6185`, which is the tree this milestone opens on.
+
+## 1. Goal
+
+When this is done, every open issue from #2 to #15 is either closed by a change with a test that was
+confirmed to fail on `d9f6185`, or recorded here with the decision that leaves it open. In
+particular, an honest batch is no longer lost to one Instance its receiver cannot see (#5), a client
+that asks for its own protocol before its first packet still greets the server (#10), requiring
+netweave in Studio's Edit mode returns at once (#15), and every place the documents say something the
+code does not do says what the code does (#2, #6, #7, #13).
+
+## 2. Why now
+
+M5 closed on 2026-09-24 and the repository went public the next day (`CLAUDE.md` §8); these are the
+first findings from outside the audit process, and three of them are failures an honest game hits
+without doing anything wrong. #5 is the one `RESEARCH §3.8-R` was written to prevent — a defect in one
+packet taking the rest of its batch with it, the failure Blink and Zap share and §6's second success
+criterion names — arriving through the Instance sidecar (`§3.6-B3`) instead of through the length
+prefix. With StreamingEnabled a Workspace part far from a player is also absent on that client, so it
+is not confined to `ServerStorage`.
+
+The rest are the categories `CLAUDE.md` §9 already has rules for: a type that admits code that cannot
+work (#8, #12), a refusal path that is silent (#6), a hand-kept order believed by code that pairs by
+position (#11), runtime tests that a mutation survives (#14), and documents that drifted (#2, #7,
+#13). #3, #4 and #9 are a missing way to say something and a measured cost.
+
+## 3. Scope
+
+Each issue is worked in its own worktree (`Hawakiki/nw-<key>`) by a separate agent and lands on
+`develop` as its own commit.
+
+| Issue | Deliverable | Artifact |
+|---|---|---|
+| #10 | the client's hello follows the protocol it carried, not the seal | `src/transport/Driver.luau`, `tests/transport_runtime.luau` or `tests/protocol_runtime.luau` |
+| #5 | a lost Instance is one lost packet | `src/transport/Batch.luau`, `docs/WIRE-FORMAT.md`, `tests/hostile_runtime.luau`, `tests/roblox_runtime.luau` |
+| #15 | Edit mode installs nothing | `src/netweave.luau`, `src/api/Transport.luau`, `tests/editmode_runtime.luau` |
+| #3, #4 | a bounded `t.map`/`t.set`; the 16383-byte packet field decided | `src/types/`, `src/codec/Ir.luau`, `src/transport/Batch.luau`, `tests/` |
+| #14 | a test that kills each surviving mutation, or the argument that it is equivalent | `tests/*_runtime.luau` |
+| #9 | the fused writer takes booleans, enums and optionals, byte-identical to the general path | `src/codec/Serdes.luau`, `bench/`, `tests/serdes_runtime.luau` |
+| #6 | an unhandled query is reported on the server | `src/transport/Inbound.luau`, `src/api/Observer.luau`, `tests/query_runtime.luau`, `tests/hostile_runtime.luau` |
+| #12 | the replicated client listener's value is `payload?` | `src/api/View.luau`, `tests/replicate_reject.luau` |
+| #8 | `nw.all` returns `nw.Configured<T>` | `src/api/Policy.luau`, `tests/api_reject.luau` |
+| #11 | `Protocol.difference` looks names up | `src/api/Protocol.luau`, `tests/protocol_runtime.luau` |
+| #13 | the five documents, and the ones the fix found beside them | `docs/`, `tests/observer_runtime.luau`, `tests/tutorial_ok.luau` |
+| #2, #7 | limits and tallies say packet | `src/api/Config.luau`, `src/api/Observer.luau`, `src/transport/Outbound.luau`, `docs/WIRE-FORMAT.md` §2 |
+
+## 4. Non-goals
+
+- **What v1.0 means.** No document defines a release: `RESEARCH §5`'s old M5 (Wally, npm, documents)
+  was struck when hosting was unavailable, and the reason it gave is gone since 2026-09-25. Writing the
+  release criteria — versioning, a package, CI that loads the library on every commit (`RESEARCH §6`,
+  last criterion) — is the next milestone's, not this one's.
+- **The type-layer work the 2026-11-03 checker survey points at** (luau-lsp ≥ 0.742, `_reject` markers
+  that quote solver text). It waits on a luau-lsp release, and moving the checker is its own commit by
+  the rule that survey sets.
+- **A real-network measurement.** Every number here is lune or Studio loopback (`CLAUDE.md` §5).
+
+## 5. Design decisions
+
+Recorded as each issue lands; an entry here is written from the worker's report and the diff, and
+says what was chosen over what.
+
+### D-1 — one issue, one worktree, one commit; the coordinator owns git
+
+Each issue is fixed by its own agent in its own worktree, which leaves the change uncommitted; the
+coordinator reviews the diff, commits it on the worktree's branch, rebases it onto `develop` and
+fast-forwards. `develop` stays linear (`CLAUDE.md` §8). Issues that interact are one task: #3 and #4,
+because #4's suggested refusal at declaration would refuse every channel holding a map until #3 lands;
+#2 and #7, because they are one mismatch and need one wording. The commit names both models — the one
+that wrote the change and the one that made the commit — because `CLAUDE.md` §8 asks for the model
+that actually did the work, and here that is two.
+
+### D-2 — a change to the frozen wire format is the owner's, asked before it is written
+
+`docs/WIRE-FORMAT.md` is frozen v1. A description that was wrong about existing bytes is corrected
+in place with a strikethrough (#13's length-past-the-batch, #11's digest order); a change to the bytes
+is put to the owner with its options and costs first (#5, and #4 if it comes to that).
+
+### D-3 — `nw.all` returns `nw.Configured<T>` (#8)
+
+A composition has no factory to hand a configuration to, so the call always raises, and the type
+said it was fine. The narrower return type turns the load-time failure into an analysis error; the
+runtime error stays for code nothing type-checks. It is a visible typing change: a game that annotated
+the result `nw.Policy<T>` now writes `nw.Configured<T>`. No research section; the rule is
+`CLAUDE.md` §9, "a rejection count guarding a feature with no positive test guards nothing", applied
+the other way round.
+
+### D-4 — an unhandled query is reported at `queue` (#6)
+
+Not a stage of its own and not `handler`. `queue` already means "the game attached no listener", and
+a query keeps no backlog, so its first request is the overflow; a new stage would add a rule and a
+default for a condition the vocabulary has. `handler` would print a traceback of netweave's own
+receive path, and since repeat suppression is per channel and stage, three of these would silence the
+first real raise. The reason is one constant string, because the peer chooses the rate (`CLAUDE.md`
+§9, "Count it instead of weighing it").
+
+### D-5 — Edit mode: the game must be running and there must be an endpoint to be (#15)
+
+`RunService:IsRunning()` alone installs under a plugin's `RunService:Run()`; an endpoint test alone
+(`IsServer()` or a `LocalPlayer`) installs in an Edit session that has a `LocalPlayer`. Both, at the
+cost that a first require made while a playtest is paused installs nothing. The Team Create case is
+recalled, not measured — Studio pass, §6.
+
+### D-6 — the words follow the bytes (#2, #7)
+
+The unreliable limit compares the whole buffer and a refusal is counted from its channel id; both are
+right, because the buffer is what Roblox measures (`RESEARCH §3.7-F`) and a refused packet's id and
+frame crossed the wire too. The documents move; the code does not.
+
+## 6. Tasks
+
+Started 2026-12-04, all twelve at once. Merge order is the order they settle.
+
+- [ ] #12 — replicated listener value `payload?`
+- [ ] #11 — `Protocol.difference` by lookup; the digest-order wording in `WIRE-FORMAT` and `Batch`
+- [ ] #13 — the five documents; `DESIGN-API`'s observer and `ctx.player` lines found beside them
+- [ ] #15 — the Edit-mode guard and `tests/editmode_runtime.luau`
+- [ ] #8 — `nw.Configured<T>`
+- [ ] #2, #7 — packet, not payload; control-packet refusals counted like the rest
+- [ ] #6 — unhandled query at `queue`; `Query.enter`'s per-packet reasons (found while fixing it)
+- [ ] #10 — the hello
+- [ ] #5 — the lost Instance
+- [ ] #3, #4 — map/set bounds; the 16383 field
+- [ ] #14 — the surviving mutations
+- [ ] #9 — the fused writer
+- [ ] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed
+- [ ] The Studio half, with the console read: the suite, Edit mode's `RunService`/`LocalPlayer`
+      answers for D-5, and #5 in "Clients and Servers" with two players
+- [ ] Each issue closed on GitHub with its commit — the owner's call, at the push
+
+## 7. Acceptance criteria
+
+1. Every issue #2–#15 is closed by a commit on `develop` or has an entry in §9 saying why not.
+2. Every behavioural fix has a test that was run against `d9f6185`'s code and failed; the report
+   quoted in the commit or in §9 says what it printed.
+3. `pwsh scripts/check.ps1` is green on the merged tree.
+4. The Studio suite is green on the merged tree with zero console errors, and #5's two-player case
+   delivers the packet behind the lost Instance on both clients.
+5. No byte on the wire changes without a D-entry recording the owner's decision.
+
+## 8. Risks
+
+- **Twelve parallel changes, one merge.** Several touch the same files (`DESIGN-API.md`,
+  `Observer.luau`, `api_ok.luau`, `tutorial_ok.luau`, `netweave.luau`). Mitigation: each worker was
+  told which neighbour touches its files and to keep to its lines; the check runs on the merged tree,
+  not only on each worktree.
+- **Agents' reports are claims.** A worker's "confirmed to fail on the pre-fix code" is evidence only
+  if it says what failed. Mitigation: the coordinator reads the diff, and the report quotes the
+  failure; a report without one is sent back.
+- **#5 may need a wire change** that an old peer cannot read. The protocol hash already makes two
+  builds that disagree refuse each other at `protocol`, so the failure is loud; D-2 is what makes it a
+  decision rather than a side effect.

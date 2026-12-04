@@ -87,7 +87,7 @@ decisions to be made per game (`docs/DESIGN-API.md` §1).
 You can check it took:
 
 ```lua
-print(nw.milestone)  --> "M4"
+print(nw.milestone)  --> "M6"
 ```
 
 ## What you will see when it is wrong
