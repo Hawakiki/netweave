@@ -143,7 +143,9 @@ local sink: Batch.Sink = {
 		table.insert(received, { name = channel.qualified, value = value })
 	end,
 
-	change = function() end,
+	change = function(): boolean
+		return true
+	end,
 	reply = function() end,
 	hello = function() end,
 	resync = function() end,

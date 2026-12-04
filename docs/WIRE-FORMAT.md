@@ -39,6 +39,11 @@ batch := version:u8  packet*
 The version byte is per batch, not per packet. At 200 packets per frame it costs 0.005 bytes per
 packet, and it is what lets this document have a v2.
 
+A batch is never empty: a writer sends one only when it holds a packet. So an empty buffer is
+refused at `parse`, and so is a remote call whose first argument is not a buffer, which the receiver
+reads as an empty batch. ~~Such a call was dropped without a report~~ Until the M6 audit fixes both
+were dropped with nothing reported or counted (TRANSPORT-15, DOC-8).
+
 ## 2. Packet
 
 ```
@@ -245,6 +250,13 @@ middle of one, and stepping over a refused packet is the guarantee the length pr
 emits a removal — flags and nothing behind them — and a change carrying values, so where a refused
 one ends cannot be known from the schema alone.
 
+**A change is held to its frame like any other packet.** One that reads whole and leaves bytes inside
+its length is refused, and costs its subject (below); one that reads whole having taken fewer
+Instances than its frame counted abandons the batch, as for every class (§6). Until the M6 audit
+fixes a change was checked for neither — only for reading *more* Instances than counted — so padding
+was folded in with nothing said, and an overstated count handed the packet behind it the wrong
+Instance (TRANSPORT-11, TRACK-2, CODEC-7, REPL-10). No writer produces either shape.
+
 ### Asking for it all again
 
 A change is only meaningful against the value it was computed from, so a change that did not arrive
@@ -311,13 +323,25 @@ one subject of twenty cost the other nineteen 290 frames in 300.
 
 What still costs the channel is a refusal with no subject to pin it on: a frame that does not parse,
 a packet refused before its subject was read, a subject that fails to read for any reason but an
-unseen Instance (§5), the rest of a batch that was abandoned.
+unseen Instance (§5), ~~the rest of a batch that was abandoned~~ a batch that was abandoned. The
+struck words were true of the packet that stopped the batch and of nothing behind it: the
+changes behind the stop were never read, so nobody knew their channels, and the next patch for one of
+those subjects folded into the value before the lost change. A receiver whose batch is abandoned with
+packets behind the stop now gives up **every** replicated channel it holds, one ask each; a batch
+that stops because its last packet runs off the end has nothing behind it, and costs that packet's
+channel alone.
 
 The peer that *refused* the packet is the one that knows, so it says so, on the reserved control id:
 
 ```
 resync := 0  kind:u8 = 2  length:varint  channel:varint
 ```
+
+Only a client sends one. A client that receives one refuses it at `direction` and reads on; until
+the M6 audit fixes it raised inside the read phase and lost the rest of the batch (TRANSPORT-10). A
+server refusing a peer at `protocol` reports that peer's ask against the channel it names, not
+against no channel, so the asks of one peer cannot use up the console lines that name another's
+deploy skew (TRANSPORT-3).
 
 ~~The server's answer is to forget what it believed that peer had. The next tick then finds no
 baseline and writes a change against nothing~~ The server's answer is to stop believing the peer can

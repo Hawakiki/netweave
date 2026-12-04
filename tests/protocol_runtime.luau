@@ -1184,8 +1184,10 @@ do
 	     this peer's two buried in the middle and repeated at the end. ]]
 	local long: { Protocol.NamespaceDigest } = {}
 
+	--[[ ~~The index last~~ The index first, so the name a reason shows — the first 64 bytes, since
+	     the M6 audit's TRANSPORT-3 — still says which one it is. ]]
 	for index = 1022, 1, -1 do
-		table.insert(long, { name = string.rep("z", 250) .. string.format("%05d", index), hash = index })
+		table.insert(long, { name = string.format("%05d", index) .. string.rep("z", 250), hash = index })
 
 		if index == 511 then
 			table.insert(long, both[2])
@@ -1198,7 +1200,7 @@ do
 	local longest = survives("the longest list", long) or ""
 	check(
 		"the longest list names the first of the peer's own in name order",
-		string.find(longest, string.rep("z", 250) .. "00001", 1, true) ~= nil
+		string.find(longest, '"00001' .. string.rep("z", 59) .. '..."', 1, true) ~= nil
 			and string.find(longest, "the peer declares", 1, true) ~= nil
 	)
 
@@ -1361,6 +1363,166 @@ do
 	equals("its payload", delivered[2], 8)
 
 	Ping.handler = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A peer's namespace name is shown escaped, and its asks spend no one else's console (M6 audit
+-- TRANSPORT-3)
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		The name in a digest is the peer's, and it became that peer's refusal reason for the rest of
+		the session: in the console, on every channel it touched, and in every `nw.observe`
+		callback's `rejection.reason`. Raw, a name holding a newline and a whole `[netweave]` line
+		printed a forged entry. Measured before the fix: 21 of 22 reasons carried the raw name, and 16
+		console writes the forged line.
+	]]
+	local mallory = { Name = "mallory" }
+	local reasons: { string } = {}
+	local lines: { string } = {}
+
+	Observer.reset()
+	Observer.setSink(function(line: string)
+		table.insert(lines, line)
+	end)
+	Observer.observe(function(rejection)
+		table.insert(reasons, rejection.reason)
+	end)
+
+	local mine = Namespace.protocol().hash
+
+	local function serverWith(agreement: Protocol.Agreement): Inbound.Inbound
+		return Inbound.new({
+			resolve = function(id: number): any
+				return byId[id]
+			end,
+
+			admit = function(): string?
+				return nil
+			end,
+
+			isServer = true,
+			agreement = agreement,
+		})
+	end
+
+	local agreement = Protocol.new({
+		hash = function(): number
+			return mine
+		end,
+
+		announce = function() end,
+
+		namespaces = function()
+			return { { name = "probe", hash = 1 } }
+		end,
+
+		isServer = true,
+	})
+
+	local inbound = serverWith(agreement)
+	local FORGED = "[netweave] game.c1 refused at authorize from Builderman: denied"
+	local name = "\n" .. FORGED .. "\n" .. string.rep("A", 150)
+
+	Buffer.load(nil)
+	Batch.writeHello(mine + 1)
+	Batch.writeDigest({ { name = name, hash = 2 } })
+
+	for seq = 1, 3 do
+		Batch.writePacket(Ping, { seq = seq })
+	end
+
+	inbound.receive(Buffer.take(), nil, mallory)
+
+	equals("the hello, the digest and the three packets are reported", #reasons, 5)
+
+	local escaped = 0
+
+	for _, reason in reasons do
+		check("no reason carries a raw newline", string.find(reason, "\n", 1, true) == nil)
+		check("nor the name past 64 bytes", string.find(reason, string.rep("A", 40), 1, true) == nil)
+
+		if string.find(reason, '"\\n' .. FORGED, 1, true) then
+			escaped += 1
+		end
+	end
+
+	--[[ The digest's report and the three packets refused under the reason it rewrote. ]]
+	equals("the name is shown, escaped, wherever it is the reason", escaped, 4)
+	check(
+		"and cut, saying so",
+		string.find(reasons[2] or "", FORGED .. '..." that this peer', 1, true) ~= nil
+	)
+
+	for _, line in lines do
+		check("no console line holds a forged entry", string.find(line, "\n" .. FORGED, 1, true) == nil)
+	end
+
+	check("the console did print the namespace line", #lines >= 2)
+
+	--[[
+		The other half. A refusal naming no channel keys the console's repeat bound at "?", which
+		every peer shares, and a refused peer's RESYNC was reported there: a wrong hello and three
+		asks, twenty bytes, and the next stale player's mismatch printed nothing. Measured before the
+		fix: 0 console lines for the second player. The ask is now reported against the channel it
+		names.
+	]]
+	Observer.reset()
+	table.clear(lines)
+	table.clear(reasons)
+	Observer.setSink(function(line: string)
+		table.insert(lines, line)
+	end)
+
+	local Mirror = { id = 250, qualified = "probe.mirror", class = "replicate" }
+	byId[Mirror.id] = Mirror
+
+	local fresh = serverWith(Protocol.new({
+		hash = function(): number
+			return mine
+		end,
+
+		announce = function() end,
+		isServer = true,
+	}))
+
+	local channels: { string } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(channels, rejection.channel)
+	end)
+
+	Buffer.load(nil)
+	Batch.writeHello(mine + 1)
+
+	for _ = 1, 3 do
+		Batch.writeResync(Mirror.id)
+	end
+
+	fresh.receive(Buffer.take(), nil, mallory)
+
+	equals("the hello and the three asks are reported", #channels, 4)
+	equals("the hello names no channel", channels[1], "?")
+
+	for index = 2, 4 do
+		equals("a refused peer's ask is reported on the channel it names", channels[index], Mirror.qualified)
+	end
+
+	local before = #lines
+	local stale = { Name = "stale" }
+
+	Buffer.load(nil)
+	Batch.writeHello(mine + 1)
+	fresh.receive(Buffer.take(), nil, stale)
+
+	check(
+		"a second stale player's mismatch still reaches the console",
+		#lines > before and string.find(lines[#lines], "from stale", 1, true) ~= nil
+	)
+
+	byId[Mirror.id] = nil
 	Observer.reset()
 end
 

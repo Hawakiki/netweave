@@ -386,6 +386,16 @@ local function announce(channel: string, stage: Stage, reason: string, player: P
 		"fourth player is as stuck as the first" case the `protocol` comment worried about is
 		answered by `nw.observe`, which receives every one, and by `nw.diagnostics()`, which counts
 		them — both of which the suppression line says out loud.
+
+		**A limit, recorded rather than closed** (M6 audit TRANSPORT-3). The key has no player in
+		it, so a refusal that names no channel — `"?"` — shares one allowance across every peer,
+		and at `protocol` that allowance is the console line naming a deploy skew. Three stale
+		players spend it with no attacker, which is the trade above. One client alone can spend
+		two of the three: its wrong hello and the digest that names the namespace, each once per
+		peer for as long as it is connected (`Protocol`, `judged`). It could spend all three with a
+		`RESYNC` until the transport moved a refused peer's ask onto the channel it names. Keying
+		by player would close the rest at a `seen` entry per player that nothing clears, and
+		`nw.observe` and `nw.diagnostics()` already hear every one.
 	]]
 	local key = `{channel}\0{stage}`
 	local times = (seen[key] or 0) + 1

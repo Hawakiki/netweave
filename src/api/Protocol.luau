@@ -412,6 +412,58 @@ local INSIDE = 1
 local MINE_ONLY = 2
 local THEIRS_ONLY = 3
 
+--[[ How much of a namespace name a reason shows, in bytes of the name. A digest may carry 255. ]]
+local NAME_SHOWN = 64
+
+--[[ What each byte a reason must not carry raw is written as: the control bytes, which include
+     the newline a forged console line needs, and the quote and backslash that would let a name
+     close its own quotes. Built once. ]]
+local ESCAPES: { [string]: string } =
+	{ ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+
+for byte = 0, 31 do
+	local char = string.char(byte)
+	ESCAPES[char] = ESCAPES[char] or string.format("\\x%02x", byte)
+end
+
+ESCAPES[string.char(127)] = "\\x7f"
+
+--[[
+	Does: returns `name` as a reason may show it: at most `NAME_SHOWN` bytes of it, cut back to the
+	      start of a UTF-8 character and followed by "..." when cut, with every control byte, quote
+	      and backslash escaped (`ESCAPES`).
+	Effects: none. Builds the string.
+	On error: none, for any string.
+	Requires: none. Called only where a reason is being built, which is once per refused peer.
+
+	A name in a reason can be the peer's: `Protocol.difference` names the first namespace the two
+	builds disagree on, and one only the peer declares came off the wire. Interpolated raw, 255 bytes
+	with newlines became that peer's refusal reason for the rest of the session — a forged
+	`[netweave]` line in the console, on every channel it touched, and in every `nw.observe`
+	callback's `rejection.reason` (M6 audit TRANSPORT-3). Escaped here, at the one place a name
+	meets a sentence, rather than where the digest is decoded: there it is compared byte for byte
+	with this peer's own names, which a declaration lets hold anything but a dot.
+]]
+local function shown(name: string): string
+	local cut = #name > NAME_SHOWN
+	local text = name
+
+	if cut then
+		local stop = NAME_SHOWN
+
+		--[[ Back to a character's first byte, so the "..." does not follow half of one. ]]
+		while stop > 0 and bit32.band(string.byte(name, stop + 1), 0xC0) == 0x80 do
+			stop -= 1
+		end
+
+		text = string.sub(name, 1, stop)
+	end
+
+	text = string.gsub(text, '[%c"\\]', ESCAPES)
+
+	return if cut then text .. "..." else text
+end
+
 local function find(list: { NamespaceDigest }, name: string): NamespaceDigest?
 	for _, entry in list do
 		if entry.name == name then
@@ -436,6 +488,12 @@ end
 
 	:::note
 	Where a list repeats a name, the first entry is the one compared.
+	:::
+
+	:::note
+	The name is shown escaped and cut: control bytes, `"` and `\` are written as `\n`, `\x1b`,
+	`\"` and `\\`, and a name past 64 bytes ends in `...`. The peer chooses its names, and the
+	sentence this returns is its refusal reason in the console and in every `nw.observe` callback.
 	:::
 
 	:::caution
@@ -488,13 +546,17 @@ function Protocol.difference(mine: { NamespaceDigest }, theirs: { NamespaceDiges
 
 	if first == nil then
 		return nil
-	elseif shape == INSIDE then
-		return `the two disagree inside the namespace "{first}": a channel in it has another `
+	end
+
+	local name = shown(first)
+
+	if shape == INSIDE then
+		return `the two disagree inside the namespace "{name}": a channel in it has another `
 			.. `name, class or schema on the peer`
 	elseif shape == THEIRS_ONLY then
-		return `the peer declares a namespace "{first}" that this peer does not`
+		return `the peer declares a namespace "{name}" that this peer does not`
 	else
-		return `this peer declares a namespace "{first}" that the peer does not`
+		return `this peer declares a namespace "{name}" that the peer does not`
 	end
 end
 

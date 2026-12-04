@@ -60,6 +60,15 @@ local NO_BASELINES = "a replicated packet arrived at an endpoint with no baselin
      because it is the one thing about replication a hostile peer can send at will. ]]
 local NOT_REPLICATED = "a peer asked to be resynchronised on an id that is not a replicated channel"
 
+--[[ Constant, though a departure is not a peer's choice of rate: one string, however many entries a
+     parked walk was holding for the player who left. ]]
+local LEFT_DURING_DISPATCH = "the sender left while a handler that yielded held this packet's batch, so it "
+	.. "was dropped rather than run for a player who is gone"
+
+--[[ Constant: a hostile server chooses how often it is said. ]]
+local RESYNC_AT_CLIENT = "a RESYNC arrived at a client, and only a client asks to be resynchronised: the "
+	.. "server sending it is not netweave, or not this build"
+
 --[[ Constant because a flood is exactly when it is said. It used to carry `dropped {n} so far`,
      which allocated a string per dropped packet to print a number three times — the repeat
      suppression caps the console at three lines per stage, and `nw.observe` sees every one and can
@@ -420,6 +429,9 @@ type Pending = {
 	calls: { number },
 	statuses: { number },
 	count: number,
+	--[[ How many entries `walk` took from this list when it started, while it is being walked; 0
+	     otherwise. What `forget` reads to find a departed player's entries the walk has not reached. ]]
+	walking: number,
 }
 
 local function emptyPending(): Pending
@@ -432,6 +444,7 @@ local function emptyPending(): Pending
 		calls = {},
 		statuses = {},
 		count = 0,
+		walking = 0,
 	}
 end
 
@@ -493,6 +506,12 @@ function Inbound.new(config: Config): Inbound
 	local POOLED = 8
 	local free: { Pending } = { emptyPending() }
 
+	--[[ The lists being walked right now, in no order: more than one only while a handler that
+	     yielded has let another batch dispatch. An array rather than a set so that a walk starting
+	     and ending writes a slot rather than a key; `forget` reads it to find a departed player's
+	     entries a parked walk has not reached yet. ]]
+	local walks: { Pending } = {}
+
 	--[[
 		At most one `intent` per player per tick reaches the handler. Stale input has no value, so an
 		attacker who fills the rate budget cannot convert it into per-packet server work — and that
@@ -537,6 +556,11 @@ function Inbound.new(config: Config): Inbound
 	     arrived.~~, and since D-18 the subjects it refused a change for. Empty on a server, which
 	     reads no changes, and on any client that has read every change it was sent. ]]
 	local unseen: { [any]: Unseen } = {}
+
+	--[[ Every replicated channel a change has arrived on, so that a batch abandoned part-way can
+	     give up the ones whose changes may have been behind the stop (`receive`). One entry per
+	     channel, set on its first change and never removed: a channel's own count, not a peer's. ]]
+	local replicating: { [any]: boolean } = {}
 
 	--[[
 		Does: on a client, gives up replicated `channel`: forgets every baseline held for it and
@@ -624,6 +648,21 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
+		Does: on a client, gives up every replicated channel a change has ever arrived on
+		      (`replicating`), with `desync`: one ask each.
+		Effects: what `desync` does, once per such channel. The `replicating` set is not changed.
+		On error: raises what the `desynced` callback raises; the channels after it are not given up.
+		          `receive`, the one caller, runs it under `pcall`.
+		Requires: a client with `baselines`, after a batch from the server was abandoned part-way.
+		          `sender` is nil there, which is what `desync` keys a client's baselines by.
+	]]
+	local function abandon()
+		for channel in replicating do
+			desync(channel, nil)
+		end
+	end
+
+	--[[
 		Does: runs the channel's policy, `channel.authorize(ctx, value)`, and returns whether it
 		      allowed the packet and the value it narrowed to: `true, nil` when the channel has no
 		      policy, `true, verdict.value` when the verdict is a table whose `ok` is exactly true,
@@ -669,8 +708,9 @@ function Inbound.new(config: Config): Inbound
 
 		--[[ A check that yielded across another packet of this player read a refreshed record after
 		     the yield; the policy's own docstring forbids the yield, and this is where breaking that
-		     stops being silent. One integer compare, one constant reason (`PLAN-M5` D-5). ]]
-		if Context.generation(who) ~= generation then
+		     stops being silent. One integer compare, one constant reason (`PLAN-M5` D-5). Growth
+		     only: a generation that fell is a record `forget` dropped, not another packet. ]]
+		if Context.generation(who) > generation then
 			report(channel, who, "authorize", YIELDED_ACROSS_PACKET, bytes)
 		end
 
@@ -872,8 +912,12 @@ function Inbound.new(config: Config): Inbound
 			survives — reading and dispatching are separate passes for this reason — and until now
 			the corruption did too, silently, everywhere the Studio guard is not. Reported with a
 			constant reason so a flood of them allocates nothing (`CLAUDE.md` §9, "count it").
+
+			~~`~=`~~ `>`, because a generation only grows while its record lives: one that went *down*
+			is a record `forget` dropped while the handler was parked — the player left, and no other
+			packet of theirs ran — and saying another one did was a false report (M6 audit DOC-10).
 		]]
-		if Context.generation(who) ~= generation then
+		if Context.generation(who) > generation then
 			report(channel, who, "handler", YIELDED_ACROSS_PACKET, bytes)
 		end
 
@@ -908,8 +952,10 @@ function Inbound.new(config: Config): Inbound
 		Does: dispatches every entry of `list`, in order. An entry whose status is 0 or more is a
 		      query reply and goes to `queries.answered`, which resumes the thread parked in
 		      `:invoke`; every other entry goes to `call`, under a `pcall` of its own.
-		Effects: sets `list.count` to 0 before the first entry, and clears each entry's channel,
-		         sender, value and subject before dispatching it. Game code runs and may yield, so
+		Effects: sets `list.count` to 0 before the first entry, records the count it took in
+		         `list.walking` and adds the list to `walks`, and clears each entry's channel,
+		         sender, value and subject before dispatching it. An entry `forget` cleared while
+		         this walk was parked has no channel and is skipped. Game code runs and may yield, so
 		         this may yield: other batches can be read and dispatched before it returns, each on
 		         a list of its own. A raise out of `call` is reported at `handler` as "dispatch
 		         raised" and the loop carries on. The list is not given back here; `dispatch` does
@@ -931,6 +977,8 @@ function Inbound.new(config: Config): Inbound
 		local count = list.count
 
 		list.count = 0
+		list.walking = count
+		table.insert(walks, list)
 
 		for index = 1, count do
 			local channel = channels[index]
@@ -944,6 +992,13 @@ function Inbound.new(config: Config): Inbound
 			senders[index] = nil
 			values[index] = nil
 			subjects[index] = nil
+
+			--[[ Taken out by `forget` while this walk was parked: its sender has left, and running
+			     the handler for them would rebuild the context record `forget` just dropped, for a
+			     `Player` nothing would forget again (M6 audit DOC-10). Already reported there. ]]
+			if channel == nil then
+				continue
+			end
 
 			--[[ A status of zero or more is a reply, and a reply resumes a thread instead of calling
 			     a handler. Anything else — including a query *request* — goes to `call`. ]]
@@ -1004,7 +1059,8 @@ function Inbound.new(config: Config): Inbound
 	local attempt: (...any) -> ...any = walk
 
 	--[[
-		Does: runs `walk(list)` under one `pcall`, then gives the list back to the `free` pool, or
+		Does: runs `walk(list)` under one `pcall`, takes the list out of `walks` and sets its
+		      `walking` to 0, then gives the list back to the `free` pool, or
 		      drops it for the collector when the pool already holds `POOLED` lists.
 		Effects: everything `walk` does — game code runs and may yield, so this may yield, and the
 		         read-phase upvalues (`sender`, `filling`, `full`) may have been used by other
@@ -1019,6 +1075,18 @@ function Inbound.new(config: Config): Inbound
 	]]
 	local function dispatch(list: Pending)
 		local ok, failure = pcall(attempt, list)
+
+		--[[ Out of `walks` here rather than at the end of `walk`, so a walk that raised leaves too.
+		     Swapped with the last, because the order means nothing and a shift would. ]]
+		list.walking = 0
+
+		for index = #walks, 1, -1 do
+			if walks[index] == list then
+				walks[index] = walks[#walks]
+				walks[#walks] = nil
+				break
+			end
+		end
 
 		if #free < POOLED then
 			table.insert(free, list)
@@ -1491,7 +1559,8 @@ function Inbound.new(config: Config): Inbound
 		      query channel.
 		Effects: `queries.refuse` writes a status-only reply into `who`'s outgoing batch, which
 		         under `Driver` makes that batch the loaded outgoing buffer. No call slot is taken
-		         or given back, and no game code runs.
+		         or given back. ~~No game code runs~~ No game code runs but the observers behind a failed write's
+		         report, which cannot yield this read (`report`).
 		On error: none. `Query` writes the reply under `pcall`, and a write that fails is a report at
 		          `send`.
 		Requires: `who` is still connected — it is the sender of the batch being read. Reached by a
@@ -1504,7 +1573,8 @@ function Inbound.new(config: Config): Inbound
 		fails in five seconds.
 
 		Writing during the read phase is safe: `src/codec/Buffer.luau` keeps the incoming cursor and
-		the outgoing buffer in separate state, and nothing here calls game code.
+		the outgoing buffer in separate state, and ~~nothing here calls game code~~ nothing here can
+		yield: the one piece of game code it can reach is an observer, on `Observer`'s own thread.
 	]]
 	local function decline(channel: any, who: any?, id: number?, status: number)
 		local serving = queries
@@ -1739,10 +1809,12 @@ function Inbound.new(config: Config): Inbound
 			end,
 
 		--[[
-			Does: acts on a peer's RESYNC for wire id `id`, or defers it. A sender whose
-			      declarations disagree is refused at `protocol`. An id that names no channel, or
-			      one that is not replicated, is refused at `replicate`, and so is any ask on an
-			      endpoint built without `baselines`. Otherwise, if this sender's last ask for the
+			Does: acts on a peer's RESYNC for wire id `id`, or defers it. On a client every one is
+			      refused at `direction`, with no channel named. On a server: an id that names no
+			      channel, or one that is not replicated, is refused at `replicate` with no channel
+			      named; a sender whose declarations disagree is refused at `protocol`, against the
+			      channel the id names; and so is any ask on an endpoint built without `baselines`,
+			      at `replicate`. Otherwise, if this sender's last ask for the
 			      channel was acted on less than `resyncTicks` ticks ago, the ask is remembered in
 			      `owed` for `tick` to honour and reported at `replicate`; if not, it is acted on
 			      now.
@@ -1751,10 +1823,12 @@ function Inbound.new(config: Config): Inbound
 			         and records the tick in `resyncs[sender][channel]`. `resyncs[sender]` is
 			         created on a sender's first valid ask and removed by `forget`. Deferring it
 			         sets `owed[channel][sender]`.
-			On error: none on a server. Every refusal is a report with a constant reason.
-			Requires: the read phase, with `sender` set and not nil — a server endpoint. With a nil
-			          sender, which is a client, an ask that passes the checks writes
-			          `resyncs[nil]`, and Luau raises on a nil table key. Reached by a hostile
+			On error: none. Every refusal is a report with a constant reason, or the reason the
+			          agreement already holds for that peer.
+			Requires: the read phase, with `sender` set. ~~— a server endpoint. With a nil sender,
+			          which is a client, an ask that passes the checks writes `resyncs[nil]`, and Luau
+			          raises on a nil table key.~~ A client refuses before anything is keyed by its
+			          nil sender. Reached by a hostile
 			          peer's bytes, five bytes an ask, charged to no budget: the window is the bound.
 
 			A peer asking for a replicated channel in full.
@@ -1775,6 +1849,29 @@ function Inbound.new(config: Config): Inbound
 			walk its channel table on demand.
 		]]
 		resync = function(id: number, bytes: number)
+			--[[ Only a client asks to be resynchronised, so one arriving at a client is from a server
+			     that is not netweave's or not this build. It used to reach `resyncs[sender]` with a
+			     nil sender, raise "table index is nil" inside the read phase and cost the rest of the
+			     batch (M6 audit TRANSPORT-10, DOC-9). Refused and stepped over, like a packet on a
+			     channel this side only sends on. ]]
+			if not isServer then
+				report(nil, sender, "direction", RESYNC_AT_CLIENT, bytes)
+				return
+			end
+
+			local channel = resolve(id)
+
+			--[[ Before the verdict, so that the refusal a disagreeing peer's ask earns is counted
+			     against the channel it names. Reported at "?" it spent the one console allowance
+			     every peer shares for the line that names a deploy skew: one client, a wrong hello
+			     and three asks, twenty bytes, and the next stale player's mismatch printed nothing
+			     (M6 audit TRANSPORT-3). Resolving an id is a table read and refusing it does no work,
+			     so nothing here lets a refused peer make this endpoint do any. ]]
+			if not channel or channel.class ~= "replicate" then
+				report(nil, sender, "replicate", NOT_REPLICATED, bytes)
+				return
+			end
+
 			--[[
 				**A peer whose declarations disagree does not get to make this endpoint work.**
 
@@ -1789,16 +1886,9 @@ function Inbound.new(config: Config): Inbound
 				local disagreement = agreement.verdict(sender)
 
 				if disagreement then
-					report(nil, sender, "protocol", disagreement, bytes)
+					report(channel, sender, "protocol", disagreement, bytes)
 					return
 				end
-			end
-
-			local channel = resolve(id)
-
-			if not channel or channel.class ~= "replicate" then
-				report(nil, sender, "replicate", NOT_REPLICATED, bytes)
-				return
 			end
 
 			local store = baselines
@@ -1865,7 +1955,8 @@ function Inbound.new(config: Config): Inbound
 			Effects: one of — `queues[channel]`; `coalescedValue` and `coalescedBytes`, whose
 			         per-channel tables are created on the first intent and whose per-sender entry
 			         lasts until `tick` or `forget`; `filling` and `full`. A superseded intent is
-			         dropped without a report. No game code runs.
+			         dropped without a report. ~~No game code runs.~~ The only game code reached is the
+			         observers behind a report, which cannot yield this read (`report`).
 			On error: none
 			Requires: the read phase, with `sender` and `filling` set by `receive`; `sink.admit`
 			          allowed the packet and `value` decoded against the channel's schema. `id` is
@@ -1967,7 +2058,11 @@ function Inbound.new(config: Config): Inbound
 		--[[
 			Does: reads one replicated change at the cursor and folds it into what this endpoint
 			      holds for `subject`: the kept-back value if the subject is being kept back,
-			      otherwise the baseline. Then one of four things. A change that does not read, or
+			      otherwise the baseline. A change that read whole but took fewer Instances than
+			      `instanceEnd` allows: returns false at once, having folded and reported nothing,
+			      for `Batch.read` to stop the batch. Otherwise it returns true, after one of four
+			      things. A change that does not read, that leaves bytes inside its length
+			      (`Batch.UNCONSUMED`), or
 			      that is not whole where this endpoint holds nothing for the subject: reported at
 			      `parse`, and that one subject is given up (`lose`) ~~the channel is given up
 			      (`desync`)~~ — its baseline and kept-back value dropped, the other subjects left
@@ -1984,12 +2079,15 @@ function Inbound.new(config: Config): Inbound
 			         off again after it. Writes the baseline store for (sender, channel, subject),
 			         the `unseen` record for the channel, `filling` and `full`. With no handler
 			         attached the baseline is still updated and nothing is queued: `drain` delivers
-			         from the baseline later. No game code runs, and no packet is written except by
-			         the `desync` past the ceiling.
+			         from the baseline later. ~~No game code runs~~ The only game code reached is the
+			         observers behind a report, which cannot yield this read (`report`); no packet
+			         is written except by the `desync` past the ceiling.
 			On error: none. `channel.delta.apply` returns a failure as a value. On an endpoint built
-			          without `baselines` the packet is reported at `replicate` and not read.
+			          without `baselines` the packet is reported at `replicate` and not read, and
+			          true is returned.
 			Requires: called by `Batch.read`, after the subject was read, with the cursor at the
-			          change and the limit at the packet's end; the read phase, with `sender` set.
+			          change, the limit at the packet's end and the sidecar bounded at
+			          `instanceEnd`; the read phase, with `sender` set.
 			          Runs on a client, over the server's bytes: on a server `sink.admit` refuses
 			          every packet on a replicated id at `direction` before this can be reached.
 
@@ -2000,13 +2098,15 @@ function Inbound.new(config: Config): Inbound
 			cannot let the next packet decode against a half-applied value. That is D-6's
 			read-then-dispatch applied to a payload that mutates state rather than replacing it.
 		]]
-		change = function(channel: any, subject: any, bytes: number)
+		change = function(channel: any, subject: any, bytes: number, instanceEnd: number): boolean
 			local store = baselines
 
 			if not store then
 				report(channel, sender, "replicate", NO_BASELINES, bytes)
-				return
+				return true
 			end
+
+			replicating[channel] = true
 
 			--[[
 				**A change that names an Instance this endpoint cannot see is kept back, not given
@@ -2068,6 +2168,29 @@ function Inbound.new(config: Config): Inbound
 				allowUnseen(false)
 			end
 
+			--[[
+				Read whole is not the same as read to the end, and both halves are checked before
+				anything is folded — the checks every other class gets in `Batch.read`, made here
+				because only this sink reads a change (M6 audit TRANSPORT-11, TRACK-2, CODEC-7,
+				REPL-10).
+
+				Fewer Instances than the packet counted is the lie that stops the batch (`PLAN-M6`
+				D-8): the packet behind this one would read its Instance from the wrong entry. Told to
+				`Batch.read` by returning false, which reports it; nothing here is kept or reported,
+				and the refusal gives the channel up. Bytes left inside the length are a refusal of
+				this packet alone — the failure path below, so only the subject is lost — where they
+				used to be folded in with nothing said.
+			]]
+			if not failure then
+				if Buffer.instanceCursor() < instanceEnd then
+					return false
+				end
+
+				if Buffer.cursor() ~= Buffer.limit() then
+					failure = Batch.UNCONSUMED
+				end
+			end
+
 			--[[ A change that could not be read is not a removal, and treating it as one would drop
 			     a subject because a peer sent a short packet. ~~The baseline is left exactly as it was
 			     and the channel is given up on~~ The subject is given up on, and only the subject
@@ -2093,7 +2216,7 @@ function Inbound.new(config: Config): Inbound
 					lose(store, channel, subject)
 				end
 
-				return
+				return true
 			end
 
 			--[[ Read, so whatever the sender believes this endpoint holds for the subject, it does:
@@ -2117,7 +2240,7 @@ function Inbound.new(config: Config): Inbound
 				     `:listen` attached late is handed. ]]
 				holdBack(channel, subject, value)
 				report(channel, sender, "parse", if missed > 0 then HELD_BACK else STILL_HELD_BACK, bytes)
-				return
+				return true
 			else
 				--[[ Every Instance it names arrived, so it is a value like any other again — with
 				     the fields that changed while it was kept back already in it. ]]
@@ -2142,7 +2265,7 @@ function Inbound.new(config: Config): Inbound
 				on the join path, in exactly the module order the queue exists for (M4-1, 중대).
 			]]
 			if not channel.handler then
-				return
+				return true
 			end
 
 			local count = filling.count + 1
@@ -2155,7 +2278,7 @@ function Inbound.new(config: Config): Inbound
 				     leaves the game's own mirror behind this endpoint's baseline. Everything on this
 				     channel has to be asked for again. ]]
 				desync(channel, sender)
-				return
+				return true
 			end
 
 			filling.count = count
@@ -2166,6 +2289,7 @@ function Inbound.new(config: Config): Inbound
 			filling.sizes[count] = bytes
 			filling.calls[count] = 0
 			filling.statuses[count] = -1
+			return true
 		end,
 
 		reply = holdReply,
@@ -2278,7 +2402,10 @@ function Inbound.new(config: Config): Inbound
 			On error: none raised. A raise in the read phase is caught and reported at `parse` as
 			          "the read phase raised", charged the whole buffer; what was already pending is
 			          still dispatched and the rest of the batch is lost. A raise in the dispatch is
-			          caught by `dispatch`.
+			          caught by `dispatch`. On a client with `baselines`, a batch the read abandoned
+			          part-way — stopped by `Batch.read`, or raised out of — gives up every
+			          replicated channel a change has arrived on (`abandon`), one ask each, because
+			          the changes behind the stop are on channels nobody read.
 			Requires: `packed` is a buffer and `instances` a table or nil — `Link` checks both,
 			          because a client chooses them. `from` is the sending player on a server and
 			          nil on a client. Not called from inside a read phase; from a handler, which
@@ -2303,15 +2430,38 @@ function Inbound.new(config: Config): Inbound
 			--[[ The same reason as `dispatch`: the read phase ~~calls no game code and~~ should not
 			     be able to raise, and "should not" is what the sidecar was. Restoring the three
 			     upvalues on both paths is what keeps a raise from costing every batch after it. ]]
-			local ok, failure = pcall(read, packed, instances, sink)
+			local ok, whole = pcall(read, packed, instances, sink)
+
+			if not ok then
+				report(nil, from, "parse", `the read phase raised: {tostring(whole)}`, buffer.len(packed))
+			end
+
+			--[[
+				A batch abandoned part-way, on a client, costs every replicated channel it holds
+				(phase-1 finding, measured with M6's audit fixes). The packets behind the stop were
+				never read, so nobody knows which channels they were on — and the one whose packet
+				stopped the batch is the only one `sink.refuse` gives up. A change for any other
+				channel behind it was lost while the server went on believing it arrived, and the
+				next patch for that subject folded into the value before it: measured, a listener
+				left holding `{ n = 3, m = 1 }` where the server held `{ n = 3, m = 2 }`, with
+				nothing reported and nothing asked. Inside the read phase, because `desync` is a
+				read-phase act (`sender` is the batch's).
+
+				Never on a server, which reads no changes. An honest server never sends a batch that
+				stops; what does is a build that disagrees, whose packets are refused anyway, or a
+				hostile one, and one ask per channel per such batch is what that costs.
+			]]
+			if not (ok and whole) and not isServer and baselines then
+				local gaveUp, raised = pcall(abandon)
+
+				if not gaveUp then
+					report(nil, from, "parse", `the read phase raised: {tostring(raised)}`, 0)
+				end
+			end
 
 			sender = outerSender
 			filling = outerFilling
 			full = outerFull
-
-			if not ok then
-				report(nil, from, "parse", `the read phase raised: {tostring(failure)}`, buffer.len(packed))
-			end
 
 			dispatch(list)
 		end,
@@ -2513,8 +2663,10 @@ function Inbound.new(config: Config): Inbound
 			Effects: removes `resyncs[who]`, their entries in `owed`, their waiting intents in
 			         `coalescedValue` and `coalescedBytes`, and every packet of theirs still in a
 			         queue — each queue is compacted in place, keeping the order of the rest, and a
-			         queue that lost any reports the count at `queue`. Then `Context.forget(who)`.
-			         Not touched: a pending list a dispatch is still walking, the `unseen` records,
+			         queue that lost any reports the count at `queue`. Every entry of theirs that a
+			         walk parked on a yielding handler has not reached yet is cleared, so the walk
+			         skips it, and reported at `queue`. Then `Context.forget(who)`.
+			         Not touched: ~~a pending list a dispatch is still walking,~~ the `unseen` records,
 			         and the baselines, budget and call slots, which `Driver` forgets one by one.
 			On error: none
 			Requires: `who` is not nil. Called on the server, from `PlayerRemoving`.
@@ -2585,6 +2737,35 @@ function Inbound.new(config: Config): Inbound
 
 				if dropped > 0 then
 					report(channel, who, "queue", `dropped {dropped} queued packets; the sender left`, 0)
+				end
+			end
+
+			--[[
+				And whatever of theirs a parked walk has not reached yet (M6 audit DOC-10).
+
+				A handler that yields parks the walk it was called from, and the packets behind it in
+				that batch wait there — the queue's case one stage later. When the player left in the
+				gap, the walk resumed and ran the rest of their handlers for somebody who was gone, and
+				`Context.acquire` rebuilt the record the line below drops, which nothing forgot again:
+				measured, `Context.generation` back at 2 after the walk. Each entry is reported where
+				it is dropped, once: a handler yielding is the game's choice, but who leaves when is
+				not, and nothing on this path is silent.
+			]]
+			for _, list in walks do
+				local channels = list.channels
+				local senders = list.senders
+
+				for index = 1, list.walking do
+					local channel = channels[index]
+
+					if channel ~= nil and senders[index] == who then
+						report(channel, who, "queue", LEFT_DURING_DISPATCH, list.sizes[index])
+
+						channels[index] = nil
+						senders[index] = nil
+						list.values[index] = nil
+						list.subjects[index] = nil
+					end
 				end
 			end
 

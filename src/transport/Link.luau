@@ -38,6 +38,49 @@ local WAIT_TIMEOUT = 30
 local SERVER_ENDPOINT = "NETWEAVE_SERVER_ENDPOINT"
 local CLIENT_ENDPOINT = "NETWEAVE_CLIENT_ENDPOINT"
 
+--[[ What a remote call whose first argument was not a buffer is handed on as: an empty batch, which
+     `Batch.read` refuses and reports, and no instances. One of each for every such call — shared,
+     because a peer chooses the rate, and frozen, because nothing downstream may write either. A
+     zero-length buffer has nothing in it to write. ]]
+local NO_BATCH = buffer.create(0)
+local NO_INSTANCES: { unknown } = table.freeze({} :: { unknown })
+
+--[=[
+	@within Link
+	@function arguments
+	@param packed any -- the first argument a remote call carried
+	@param instances any -- the second
+	@return buffer -- `packed` if it is a buffer, otherwise an empty one
+	@return { unknown } -- `instances` if it is a table, otherwise an empty, frozen one
+	@private
+
+	What a remote call's two arguments are handed to the receive path as. Both are whatever the
+	peer chose, so only their types are checked here, and the contents are the reader's to refuse.
+
+	A call that carried no buffer is ~~dropped~~ handed on as an empty batch, which `Batch.read`
+	refuses and reports against the peer that made it. Dropped, it was the one refusal on the receive
+	path that neither `nw.observe` nor `nw.diagnostics` ever heard of: 8,000 calls, nothing counted
+	(M6 audit TRANSPORT-15, DOC-8; `CLAUDE.md` §9, "nothing on the receive path is silent"). A
+	function of its own, rather than inside the two handlers `receive` connects, so the suite can run
+	it under lune.
+
+	:::caution
+	The empty buffer and the empty table are the same two objects for every such call, and the table
+	is frozen: nothing downstream may write to either. Allocates nothing.
+	:::
+]=]
+--[[ ~~A non-table second argument became a new empty table~~ It becomes the shared frozen one: a
+     table per hostile call, at the rate the caller chooses, bought nothing the shared one does not. ]]
+local function arguments(packed: any, instances: any): (buffer, { unknown })
+	if type(packed) ~= "buffer" then
+		return NO_BATCH, NO_INSTANCES
+	end
+
+	return packed, if type(instances) == "table" then instances else NO_INSTANCES
+end
+
+Link.arguments = arguments
+
 --[=[
 	@interface Link
 	@within Link
@@ -246,38 +289,43 @@ function Link.roblox(): (Link, () -> boolean)
 		end,
 
 		--[[
-			Does: connects `handler` to both remotes. From then on every arriving remote call whose
-			      first argument is a buffer reaches it as `handler(packed, instances, sender)`:
+			Does: connects `handler` to both remotes. From then on every arriving remote call ~~whose
+			      first argument is a buffer~~ reaches it as `handler(packed, instances, sender)`:
 			      `sender` is the player on the server and nil on a client, and `instances` is the
-			      second argument when that is a table and a new empty table otherwise.
+			      second argument when that is a table and ~~a new empty table~~ an empty, frozen one
+			      otherwise. A call whose first argument is not a buffer arrives as an empty buffer
+			      with that table — the same two objects every time — for the reader to refuse
+			      (`Link.arguments`).
 			Effects: two event connections, never disconnected; calling it twice delivers every
 			         batch twice. Each arrival runs `handler` on the thread Roblox gives that
 			         remote event.
-			On error: none of its own. A first argument that is not a buffer is dropped without a
-			          word or a count — on the server that is a client sending something netweave
-			          never sends. What `handler` raises is not caught here.
+			On error: none of its own. ~~A first argument that is not a buffer is dropped without a
+			          word or a count~~ A first argument that is not a buffer is handed on as an
+			          empty batch, which `Batch.read` reports — on the server that is a client
+			          sending something netweave never sends. What `handler` raises is not caught
+			          here.
 			Requires: called once. This is the first code a hostile client's arguments reach: on
 			          the server both are whatever the client chose, and only their types are
-			          checked here — the contents of the buffer and of the table are not.
+			          checked here — the contents of the buffer and of the table are not. `handler`
+			          writes to neither: the pair a refused call is handed is shared and frozen.
 		]]
 		receive = function(handler: (packed: buffer, instances: { unknown }, sender: any?) -> ())
 			if isServer then
 				local function onServer(player: Player, packed: any, instances: any)
 					--[[ Both arguments come from a client and are whatever it chose to send. A
-					     wrong type here is a hostile peer, not a bug, so it is dropped rather
-					     than passed on to be discovered inside the decoder. ]]
-					if type(packed) == "buffer" then
-						handler(packed, if type(instances) == "table" then instances else {}, player)
-					end
+					     wrong type here is a hostile peer, not a bug, so it is ~~dropped rather
+					     than passed on to be discovered inside the decoder~~ checked before the
+					     decoder sees it (`Link.arguments`). ]]
+					local batch, carried = arguments(packed, instances)
+					handler(batch, carried, player)
 				end
 
 				reliable.OnServerEvent:Connect(onServer)
 				unreliable.OnServerEvent:Connect(onServer)
 			else
 				local function onClient(packed: any, instances: any)
-					if type(packed) == "buffer" then
-						handler(packed, if type(instances) == "table" then instances else {}, nil)
-					end
+					local batch, carried = arguments(packed, instances)
+					handler(batch, carried, nil)
 				end
 
 				reliable.OnClientEvent:Connect(onClient)

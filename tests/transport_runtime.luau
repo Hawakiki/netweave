@@ -1014,6 +1014,10 @@ end
 local alice = { name = "alice" }
 local bob = { name = "bob" }
 local carol = { name = "carol" }
+--[[ Players no other section touches, for the cases that forget one or send garbage as one. ]]
+local dave = { name = "dave" }
+local erin = { name = "erin" }
+local mallory = { name = "mallory" }
 
 --[[ `nearby` returns whoever the test says is nearby. The geometry belongs to Roblox and is
      covered where Roblox is, not by pretending here. ]]
@@ -2096,6 +2100,170 @@ do
 
 	channel.handler = nil
 	byId[90] = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A player who leaves while a yielding handler holds their batch (M6 audit DOC-10)
+-- ---------------------------------------------------------------------------------------------
+
+suite.failing()
+
+do
+	reset()
+
+	--[[
+		`forget` took a departed player's packets out of the queues and left the ones a parked walk
+		was holding. When the walk resumed it ran the rest of their handlers for somebody who was
+		gone, and `Context.acquire` rebuilt the record `forget` had just dropped, which nothing
+		forgot again. Measured before the fix: two more handlers ran after `forget`, and
+		`Context.generation` read 2 where 0 is "no record".
+	]]
+	local channel = outboundChannel(91, t.struct({ n = t.u8 }), { class = "signal" })
+	byId[91] = channel
+
+	local ran: { number } = {}
+	local parked: thread? = nil
+
+	channel.handler = function(_ctx: any, value: any)
+		table.insert(ran, value.n)
+
+		if value.n == 1 then
+			parked = coroutine.running()
+			coroutine.yield()
+		end
+	end
+
+	local inbound, reported = inboundOf(true, {})
+
+	for n = 1, 3 do
+		Batch.writePacket(channel, { n = n })
+	end
+
+	local packed = Buffer.take()
+	local arrived = coroutine.resume(coroutine.create(function()
+		inbound.receive(packed, nil, dave)
+	end))
+
+	check("the batch arrives", arrived)
+	equals("and parks in its first handler", #ran, 1)
+
+	inbound.forget(dave)
+	equals("forget drops the record", Context.generation(dave), 0)
+
+	local resumed = if parked then coroutine.resume(parked) else false
+	check("the walk resumes", resumed)
+	equals("and runs no handler for the player who left", #ran, 1)
+	equals("nor rebuilds a context record for them", Context.generation(dave), 0)
+
+	local queued, yieldedAcross = 0, 0
+
+	for _, entry in reported do
+		if entry == "queue:test.c91" then
+			queued += 1
+		elseif entry == "handler:test.c91" then
+			yieldedAcross += 1
+		end
+	end
+
+	equals("each packet it dropped is reported at queue", queued, 2)
+	equals("and the parked handler is not said to have yielded across another packet", yieldedAcross, 0)
+
+	--[[ The control: the same batch from a player who stays runs every handler. ]]
+	table.clear(ran)
+	table.clear(reported)
+	parked = nil
+
+	for n = 1, 3 do
+		Batch.writePacket(channel, { n = n })
+	end
+
+	local stays = Buffer.take()
+	coroutine.resume(coroutine.create(function()
+		inbound.receive(stays, nil, erin)
+	end))
+
+	if parked then
+		coroutine.resume(parked)
+	end
+
+	equals("a player who stays has every handler run", #ran, 3)
+	equals("with nothing reported", #reported, 0)
+
+	channel.handler = nil
+	byId[91] = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A remote call that carried no batch is reported, not dropped (M6 audit TRANSPORT-15, DOC-8)
+-- ---------------------------------------------------------------------------------------------
+
+suite.failing()
+
+do
+	reset()
+
+	--[[
+		`Link` dropped a remote call whose first argument was not a buffer, without a word or a
+		count: the one refusal on the receive path that neither `nw.observe` nor `nw.diagnostics`
+		ever heard of. Measured before the fix with `Link.roblox()` on a stand-in DataModel: 2,000
+		such calls, observer calls 0, diagnostics +0. `Link.arguments` is what both of its handlers
+		run, and the inbound here is what `Driver` hands them to.
+	]]
+	local inbound, reported = inboundOf(true, {})
+	local strangers: { any } = { "a string", 12345, { 1, 2, 3 }, true }
+	local empty, none = Link.arguments(nil, nil)
+
+	for _, first in strangers do
+		local packed, carried = Link.arguments(first, {})
+		check(`{typeof(first)} is handed on as the same empty batch`, packed == empty and carried == none)
+		inbound.receive(packed, carried, mallory)
+	end
+
+	inbound.receive(empty, none, mallory)
+
+	equals("each call is reported once", #reported, #strangers + 1)
+
+	for _, entry in reported do
+		check(`{entry} is a parse refusal naming no channel`, entry == "parse:?")
+	end
+
+	check("the empty batch is empty", buffer.len(empty) == 0)
+	check("and its instances cannot be written to", table.isfrozen(none))
+
+	local diagnostics = Observer.diagnostics()
+	equals("and counted", diagnostics.total, #strangers + 1)
+
+	--[[ One reason for all of them: a peer chooses the rate (`CLAUDE.md` §9, "count it"). ]]
+	local reasons: { [string]: boolean } = {}
+	local distinct = 0
+
+	Observer.reset()
+	Observer.observe(function(rejection)
+		if not reasons[rejection.reason] then
+			reasons[rejection.reason] = true
+			distinct += 1
+		end
+	end)
+
+	for index = 1, 500 do
+		local packed, carried = Link.arguments(index, nil)
+		inbound.receive(packed, carried, mallory)
+	end
+
+	equals("five hundred of them say one thing", distinct, 1)
+
+	--[[ The control: a buffer and a table pass through untouched, and a buffer with no table gets
+	     the shared empty one rather than a table per call. ]]
+	local batch = buffer.create(3)
+	local sidecar = {}
+	local passed, alongside = Link.arguments(batch, sidecar)
+	check("a buffer passes through", passed == batch and alongside == sidecar)
+
+	local _, substituted = Link.arguments(batch, "not a table")
+	check("a non-table sidecar becomes the shared empty one", substituted == none)
+
 	Observer.reset()
 end
 

@@ -137,6 +137,21 @@ local declared = Namespace.declare("h", {
 		audience = nw.audience.everyone,
 		store = nw.store.of({}),
 	}),
+	--[[ Two replicated channels for the client's side of a change's frame: one whose patch is
+	     shorter than its whole value, so a padded patch still fits under the ceiling, and one that
+	     carries an Instance, so a change counts its instances in the frame. ]]
+	ledger = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ n = t.u8, m = t.u8, tag = t.optional(t.u8) }),
+		audience = nw.audience.everyone,
+		store = nw.store.of({}),
+	}),
+	pinned = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ who = t.optional(t.instance), n = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of({}),
+	}),
 })
 
 local protocol = Namespace.seal()
@@ -159,6 +174,8 @@ local Silent = declared.channels.silent
 local Broadcast = declared.channels.broadcast
 local Hushed = declared.channels.hushed
 local Replicated = declared.channels.mirrored :: any
+local Ledger = declared.channels.ledger :: any
+local Pinned = declared.channels.pinned :: any
 
 --[[ An id past the last one assigned. Nothing resolves it, which is the one failure the format
      cannot isolate. ]]
@@ -309,7 +326,12 @@ do
 
 	local survived = feed()
 	check("an empty batch does not raise", survived)
-	equals("and says nothing", #reports, 0)
+	--[[ ~~and says nothing~~ Reported: netweave never sends one, and it is what `Link` hands on for a
+	     remote call whose first argument was not a buffer — the one silent exit the M6 audit found
+	     on this path (TRANSPORT-15, DOC-8). ]]
+	equals("and is reported once", #reports, 1)
+	equals("at parse", reportedAt("parse"), 1)
+	equals("charged nothing, because nothing arrived", if reports[1] then reports[1].bytes else -1, 0)
 end
 
 do
@@ -2311,6 +2333,276 @@ do
 	(Batch :: any).readDigest = readDigest
 	alternating.forget(mallory)
 	alternating.forget(victor)
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Replication, at the client: what a server's batch can lie about
+-- ---------------------------------------------------------------------------------------------
+
+--[[ One change's bytes, without the batch's version byte, and the instances it wrote — so a case
+     can alter a byte of the frame and put the batch back together. ]]
+local function changeBytes(channel: any, subject: number, old: any, new: any): ({ number }, { any })
+	Buffer.take()
+	Buffer.load(nil)
+	Batch.writeChange(channel, subject, old, new)
+
+	local packed, instances = Buffer.take()
+	local bytes = {}
+
+	for offset = 1, buffer.len(packed) - 1 do
+		table.insert(bytes, buffer.readu8(packed, offset))
+	end
+
+	return bytes, instances :: any
+end
+
+local function batchOf(...: { number }): buffer
+	local all = { Batch.VERSION }
+
+	for _, bytes in { ... } do
+		for _, byte in bytes do
+			table.insert(all, byte)
+		end
+	end
+
+	local packed = buffer.create(#all)
+
+	for index, byte in all do
+		buffer.writeu8(packed, index - 1, byte)
+	end
+
+	return packed
+end
+
+--[[ A client as `Driver.install` builds one, with the asks it makes counted. `departed` answers no:
+     the suite's Instances are stand-ins with no DataModel to be in. ]]
+local function clientOf(): (Inbound.Inbound, Baseline.Baseline, { string })
+	local store = Baseline.new(false)
+	local asked: { string } = {}
+
+	local client = Inbound.new({
+		resolve = Namespace.channelById,
+		admit = function(): string?
+			return nil
+		end,
+		isServer = false,
+		baselines = store,
+		desynced = function(channel: any)
+			table.insert(asked, channel.qualified)
+		end,
+		departed = function(): boolean
+			return false
+		end,
+	})
+
+	return client, store, asked
+end
+
+local function askedFor(asked: { string }, channel: any): boolean
+	return table.find(asked, channel.qualified) ~= nil
+end
+
+do
+	reset()
+
+	--[[
+		A change whose length covers bytes its patch never reads (M6 audit TRANSPORT-11, TRACK-2).
+		Every other class refuses the same bytes at `parse`; a change was folded in with nothing
+		said. Measured before the fix: the padded patch moved subject 7 to n = 2, and nothing was
+		reported. A patch, because a whole value is already at the ceiling and one byte more is
+		refused at `budget` instead.
+	]]
+	check("the frame's offsets below assume one-byte ids and lengths", Ledger.id < 128)
+
+	local client, store, asked = clientOf()
+	local heard: { [number]: any } = {}
+
+	Ledger.handler = function(subject: number, value: any)
+		heard[subject] = value
+	end
+
+	client.receive(
+		batchOf(changeBytes(Ledger, 7, nil, { n = 1, m = 1 }), changeBytes(Ledger, 8, nil, { n = 1, m = 1 })),
+		{},
+		nil
+	)
+
+	reset()
+
+	local padded = changeBytes(Ledger, 7, { n = 1, m = 1 }, { n = 2, m = 1 })
+	padded[2] += 1
+	table.insert(padded, 0xAA)
+
+	local behind = changeBytes(Ledger, 8, { n = 1, m = 1 }, { n = 3, m = 1 })
+	local stood = pcall(client.receive, batchOf(padded, behind), {}, nil)
+
+	check("a padded change does not raise", stood)
+	equals("it is refused, once", #reports, 1)
+	equals("at parse", first().stage, "parse")
+	equals("as not ending where its length says", first().reason, Batch.UNCONSUMED)
+	equals("on its own channel", first().channel, Ledger.qualified)
+	equals("the listener was not told it", if heard[7] then heard[7].n else -1, 1)
+	check("and it was not folded in: that subject is given up", store.of(nil, Ledger, 7) == nil)
+	equals("the change behind it arrived", if heard[8] then heard[8].n else -1, 3)
+	equals("and that subject is kept", if store.of(nil, Ledger, 8) then store.of(nil, Ledger, 8).n else -1, 3)
+	equals("the channel is not given up for one subject's packet", #asked, 0)
+
+	--[[ The control: the same patch, its length honest. ]]
+	reset()
+
+	local honest = changeBytes(Ledger, 8, { n = 3, m = 1 }, { n = 4, m = 1 })
+	client.receive(batchOf(honest), {}, nil)
+
+	equals("an honest patch is refused nowhere", #reports, 0)
+	equals("and arrives", if heard[8] then heard[8].n else -1, 4)
+
+	Ledger.handler = handler
+end
+
+do
+	reset()
+
+	--[[
+		A change counting an Instance it does not read (M6 audit CODEC-7, REPL-10). The change
+		branch checked "more than counted" only, so the packet behind it took its Instance one
+		entry late. Measured before the fix: the server named `a` for subject 2, the listener was
+		told `b`, and nothing was reported. The same lie on any other class stops the batch
+		(`PLAN-M6` D-8), and so does this one now.
+	]]
+	local client, _store, asked = clientOf()
+	local heard: { [number]: any } = {}
+
+	Pinned.handler = function(subject: number, value: any)
+		heard[subject] = value
+	end
+
+	local a = harness.instance("a", "Part")
+	local b = harness.instance("b", "Part")
+	local counting = changeBytes(Pinned, 1, nil, { n = 1 })
+	local naming = changeBytes(Pinned, 2, nil, { who = a, n = 2 })
+
+	equals("the first change counts no Instance", counting[3], 0)
+	equals("the second counts one", naming[3], 1)
+
+	--[[ The control first: honest counts, honest sidecar. ]]
+	client.receive(batchOf(counting, naming), { a }, nil)
+
+	equals("honestly framed, nothing is refused", #reports, 0)
+	check("and subject 2 names a", heard[2] ~= nil and heard[2].who == a)
+
+	reset()
+	table.clear(heard)
+	table.clear(asked)
+
+	counting[3] = 1
+
+	local stood = pcall(client.receive, batchOf(counting, naming), { a, b }, nil)
+
+	check("an overstated count does not raise", stood)
+	equals("it is refused, once", #reports, 1)
+	check(
+		"as reading fewer instances than counted",
+		string.find(first().reason, "fewer instances than its packet counted", 1, true) ~= nil
+	)
+	equals("on its own channel", first().channel, Pinned.qualified)
+	check("and the packet behind it is not handed the wrong Instance", heard[2] == nil)
+	check("the channel is asked for again", askedFor(asked, Pinned))
+
+	Pinned.handler = handler
+end
+
+do
+	reset()
+
+	--[[
+		A RESYNC arriving at a client (M6 audit TRANSPORT-10, DOC-9). Only a client sends one, so
+		this is a server that is not netweave's; it reached `resyncs[nil]`, raised "table index is
+		nil" inside the read phase, and cost every packet behind it. Measured before the fix: 1 of
+		3 events delivered, and a report naming a source line.
+	]]
+	local client = clientOf()
+
+	Batch.writePacket(Broadcast, { n = 1 })
+	Batch.writeResync(Replicated.id)
+	Batch.writePacket(Broadcast, { n = 2 })
+	Batch.writePacket(Broadcast, { n = 3 })
+
+	local packed = takeAsWire()
+	local stood = pcall(client.receive, packed, {}, nil)
+
+	check("a resync at a client does not raise", stood)
+	equals("the events around it arrived", delivered, 3)
+	equals("it is refused, once", #reports, 1)
+	equals("at direction", first().stage, "direction")
+	check("saying what it is", string.find(first().reason, "RESYNC arrived at a client", 1, true) ~= nil)
+	equals("and the read phase did not raise", reportedAt("parse"), 0)
+end
+
+do
+	reset()
+
+	--[[
+		A batch that stops with packets behind it, on a client (found with the M6 audit fixes'
+		first phase). Only the channel whose packet stopped the batch was given up; a change for
+		another one behind the stop was lost while the server believed it arrived, and the next
+		patch folded into the value before it. Measured before the fix: no ask, and a listener left
+		holding m = 1 where the server held m = 2.
+	]]
+	local client, store, asked = clientOf()
+	local heard: { [number]: any } = {}
+
+	Ledger.handler = function(subject: number, value: any)
+		heard[subject] = value
+	end
+
+	client.receive(
+		batchOf(changeBytes(Replicated, 1, nil, { n = 1 }), changeBytes(Ledger, 7, nil, { n = 1, m = 1 })),
+		{},
+		nil
+	)
+
+	reset()
+	check("the frame below assumes a one-byte unknown id", UNKNOWN_ID < 128)
+
+	local stood = pcall(
+		client.receive,
+		batchOf(
+			changeBytes(Replicated, 1, { n = 1 }, { n = 2 }),
+			{ UNKNOWN_ID },
+			changeBytes(Ledger, 7, { n = 1, m = 1 }, { n = 2, m = 2 })
+		),
+		{},
+		nil
+	)
+
+	check("a batch stopping on an unknown id does not raise", stood)
+	equals("the stop is reported once", #reports, 1)
+	check("a channel behind the stop is asked for again", askedFor(asked, Ledger))
+	check("and so is every other this client holds", askedFor(asked, Replicated))
+	check("and what it held there is given up", store.of(nil, Ledger, 7) == nil)
+
+	--[[ The patch the server writes next, against what it believes the client holds: refused, not
+	     folded into the value from before the stop. ]]
+	reset()
+	client.receive(batchOf(changeBytes(Ledger, 7, { n = 2, m = 2 }, { n = 3, m = 2 })), {}, nil)
+
+	equals("the next patch is refused", #reports, 1)
+	check("rather than folded into a stale value", heard[7] == nil or heard[7].m ~= 1 or heard[7].n ~= 3)
+
+	--[[ The control: a batch whose last packet runs off the end has nothing behind it, and costs
+	     only its own channel. ]]
+	reset()
+	table.clear(asked)
+
+	local cut = changeBytes(Ledger, 8, nil, { n = 1, m = 1 })
+	table.remove(cut)
+	client.receive(batchOf(cut), {}, nil)
+
+	equals("a truncated last packet is reported once", #reports, 1)
+	equals("and costs only its own channel", #asked, 1)
+	check("which is that one", askedFor(asked, Ledger))
+
+	Ledger.handler = handler
 end
 
 -- ---------------------------------------------------------------------------------------------

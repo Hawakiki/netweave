@@ -288,7 +288,9 @@ local function rung74()
 		deliver = function()
 			delivered += 1
 		end,
-		change = function() end,
+		change = function(): boolean
+			return true
+		end,
 		reply = function() end,
 		hello = function() end,
 		resync = function() end,

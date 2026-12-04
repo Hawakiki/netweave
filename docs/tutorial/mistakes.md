@@ -128,6 +128,11 @@ that spells the fix. A yield with no packet of that player in between is neither
 harmed. The report comes *after* the damage, so the rest of this entry still applies; what changed
 is that it is no longer silent.
 
+And if the player leaves while your handler is parked, the packets of theirs behind it in that batch
+are dropped and reported at `queue` rather than run for somebody who is gone — until the M6 audit
+fixes they ran, after `PlayerRemoving`. The handler that yielded still resumes: it is your code,
+already running.
+
 **The fix.** Read values you already cached, or copy the fields you need and hand the rest to a
 `task.spawn`. If the client needs the answer, it was a `query`: `:handle` is the one handler that
 may yield, on a thread and a context of its own.

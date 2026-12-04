@@ -187,8 +187,9 @@ in the batch still arrives (Step 5, guarantees G4 and G5):
   `NaN`;
 - an instance of the wrong class, from outside the declared container, missing from the sidecar,
   or replaced in the sidecar by something that is not an `Instance`;
-- a payload that does not end where its length says, a length that runs past the batch, an
-  unknown channel id, a batch with the wrong version byte.
+- a payload that does not end where its length says — a replicated change included — a length
+  that runs past the batch, an unknown channel id, a batch with the wrong version byte, an empty
+  batch or a remote call that carried no buffer at all.
 
 And the two that never reach the decoder at all: a payload claiming more bytes than the schema can
 produce is refused at stage `budget` before a byte of it is read, and a packet on a channel this

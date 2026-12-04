@@ -64,6 +64,26 @@ local ONE_BYTE_MAX = 127
 --[[ Constant, because a peer chooses how often it is said. ]]
 local UNCONSUMED = "the payload does not end where its declared length says it does"
 
+--[=[
+	@prop UNCONSUMED string
+	@within Batch
+
+	The reason a packet is refused for ending somewhere other than where its length said. Exported
+	for the one reader outside this module that has to say it: a replicated change, which the sink
+	reads (`Sink.change`).
+]=]
+Batch.UNCONSUMED = UNCONSUMED
+
+--[[
+	A remote call that brought no batch: a first argument that was not a buffer, which `Link` hands
+	on as an empty one, or an empty buffer itself. netweave never sends either, so this is a peer
+	that is not netweave or not this build. It was the one exit from the receive path that nothing
+	heard of — no observer, no tally, no console line (M6 audit TRANSPORT-15, DOC-8). Constant: a
+	peer chooses the rate.
+]]
+local NO_BATCH = "the remote call carried no batch: its first argument was not a buffer, or was an empty "
+	.. "one, which netweave never sends"
+
 --[[
 	The two ways a packet's instance count can disagree with its own payload, and why either one
 	ends the batch rather than the packet.
@@ -121,6 +141,7 @@ end
 	.answers boolean -- true where a query packet is a request: the server
 	.admit (channel: any, bytes: number) -> (string?, string?) -- nil to decode it, or a reason and its stage
 	.deliver (channel: any, value: any, bytes: number, call: number?) -> ()
+	.change (channel: any, subject: any, bytes: number, instanceEnd: number) -> boolean -- false to stop the batch: the change took fewer Instances than counted
 	.reply (channel: any, call: number, status: number, value: any?, bytes: number) -> ()
 	.hello (hash: number) -> () -- a peer's protocol hash, off a control packet
 	.refuse (channel: any?, stage: Stage, reason: string, bytes: number, call: number?) -> ()
@@ -148,8 +169,17 @@ export type Sink = {
 	deliver: (channel: any, value: any, bytes: number, call: number?) -> (),
 	--[[ A replicated subject's change. The subject has been read; the change itself has not,
 	     because folding it into a baseline needs one this module does not hold. The sink reads it
-	     from the buffer, which is positioned at it and limited to the packet's end. ]]
-	change: (channel: any, subject: any, bytes: number) -> (),
+	     from the buffer, which is positioned at it and limited to the packet's end, with the
+	     sidecar bounded at `instanceEnd`.
+
+	     The sink is also the one that knows whether the change was read to its end, so it checks
+	     both halves before it folds anything: a change that read whole and left bytes inside its
+	     length is refused by the sink, as `Batch.UNCONSUMED`, like any other packet; one that read
+	     whole and took fewer Instances than the packet counted is answered with **false**, having
+	     folded and reported nothing, and this module stops the batch — the sidecar behind it cannot
+	     be attributed (`PLAN-M6` D-8). True otherwise, including for a change the sink refused or
+	     did not read at all. (M6 audit TRANSPORT-11, TRACK-2, CODEC-7, REPL-10.) ]]
+	change: (channel: any, subject: any, bytes: number, instanceEnd: number) -> boolean,
 	reply: (channel: any, call: number, status: number, value: any?, bytes: number) -> (),
 	--[[ A peer's protocol hash, off a control packet. Once per session per peer, in the first batch
 	     it sends — and `bytes` is what the whole control packet cost, so a mismatch is reported with
@@ -561,6 +591,14 @@ end
 
 	Raises if the value does not satisfy the schema — that is the encode-side posture, and the
 	caller owns the rewind (`Serdes.Codec.write`).
+
+	:::caution
+	A raise leaves the partial packet in the buffer, and a batch sent with it is undecodable from
+	that offset on. The two callers that send rewind: `Outbound`'s `guarded` rolls back to a mark,
+	and its unreliable path takes and discards the whole one-packet batch. Everything else that calls
+	this — the benchmarks, the suites — writes values the schema accepts. Checked for the M6 audit
+	fixes, after phase 1 added raises to the writers (the vector checks, D-14's missing field).
+	:::
 ]=]
 function Batch.writePacket(channel: any, value: any)
 	Batch.begin()
@@ -708,25 +746,41 @@ end
 	@param packed buffer
 	@param instances { Instance }?
 	@param sink Sink
+	@return boolean -- false when the batch stopped with packets behind the stop that were never read
 
 	Walks a batch, delivering what decodes and reporting what does not.
 
 	Nothing here raises. Every failure is a value handed to `sink.refuse`, because the bytes came
 	off the wire and a malicious client must not be able to abort the loop (`DESIGN-API.md` G4).
+	An empty batch is refused too: netweave never sends one, and it is what `Link` hands on for a
+	remote call that carried no buffer.
 
 	:::caution
 	It takes the one global read cursor (`Buffer.beginRead`) and holds it until it returns, so a
 	sink member must not yield and must not start another read: a second batch read in the gap
-	would leave this loop walking that batch's bytes. A raise from a sink member is not caught
+	would leave this loop walking that batch's bytes. ~~A sink member must not yield~~ Since
+	`PLAN-M6` D-16 that holds by construction for the one piece of game code a sink reaches — the
+	observers behind a refusal run on `Observer`'s own thread and cannot park this one — and what a
+	sink must still not do is start another read. A raise from a sink member is not caught
 	here: it leaves this function with the rest of the batch unread. `Inbound.receive` is the
 	caller that wraps it in a `pcall`.
 	:::
+
+	:::note
+	A false return means packets behind the stop were lost without being read, so nobody knows which
+	channels they were on: a version this build does not read, an id it cannot frame, or a sidecar
+	count that disagreed with its payload with bytes behind it. The sink has been told about the stop
+	once, through `refuse`; the caller decides what else the loss costs — on a client, every
+	replicated channel it holds (`Inbound.receive`). A stop because a varint, a length or a body runs
+	off the end returns true: there is nothing behind it but the packet the refusal already names.
+	:::
 ]=]
-function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
+function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink): boolean
 	local size = buffer.len(packed)
 
 	if size == 0 then
-		return
+		sink.refuse(nil, "parse", NO_BATCH, 0)
+		return true
 	end
 
 	Buffer.beginRead(packed, instances)
@@ -739,7 +793,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 	if Buffer.rejected() or version ~= Batch.VERSION then
 		sink.refuse(nil, "parse", `batch version {version} is not {Batch.VERSION}`, size)
-		return
+		return false
 	end
 
 	while Buffer.cursor() < size do
@@ -750,7 +804,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 		if Buffer.rejected() then
 			sink.refuse(nil, "parse", "truncated channel id", size - packetStart)
-			return
+			return true
 		end
 
 		--[[
@@ -766,7 +820,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 			if Buffer.rejected() then
 				sink.refuse(nil, "parse", "truncated control packet", size - packetStart)
-				return
+				return true
 			end
 
 			local bodyStart = Buffer.cursor()
@@ -774,7 +828,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 			if bodyEnd > size then
 				sink.refuse(nil, "parse", "control body runs past the batch", size - packetStart)
-				return
+				return true
 			end
 
 			--[[ What a refusal of this packet reports: id, kind, length and body, the same span every
@@ -856,7 +910,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 			--[[ The one unrecoverable case. Without a channel there is no framing, so the end of
 			     this packet is unknowable and everything behind it is unreachable. ]]
 			sink.refuse(nil, "parse", `unknown channel id {id}`, size - packetStart)
-			return
+			return false
 		end
 
 		--[[
@@ -887,7 +941,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 				--[[ Unrecoverable for the same reason a truncated id is: the varint ran off the end
 				     of the batch, so there is nothing behind it to resynchronise on. ]]
 				sink.refuse(channel, "parse", "truncated call id", size - packetStart)
-				return
+				return true
 			end
 
 			if not answers then
@@ -899,7 +953,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 				if Buffer.rejected() then
 					sink.refuse(channel, "parse", "truncated reply status", size - packetStart)
-					return
+					return true
 				end
 			end
 		end
@@ -918,7 +972,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 			if Buffer.rejected() then
 				sink.refuse(channel, "parse", "truncated packet length", size - packetStart)
-				return
+				return true
 			end
 		else
 			payloadLength = codec.fixedSize
@@ -929,7 +983,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 			if Buffer.rejected() then
 				sink.refuse(channel, "parse", "truncated instance count", size - packetStart)
-				return
+				return true
 			end
 		end
 
@@ -940,7 +994,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 			--[[ A length that runs off the end of the batch. Refusing the packet is not enough:
 			     the boundary it claims does not exist, so there is nothing to resynchronise on. ]]
 			sink.refuse(channel, "parse", "packet length runs past the batch", size - packetStart)
-			return
+			return true
 		end
 
 		local instanceStart = Buffer.instanceCursor()
@@ -1027,26 +1081,40 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 						cursor and reattributed another packet's instances.
 					]]
 					local subject, refused = channel.subjectCodec.read()
+					local whole = true
 
 					if refused then
 						sink.refuse(channel, "parse", refused, bytes, call)
 					else
-						sink.change(channel, subject, bytes)
+						whole = sink.change(channel, subject, bytes, instanceEnd)
 					end
 
 					--[[
-						Only the half a change can show. Whether the sink read the change to its end
+						~~Only the half a change can show. Whether the sink read the change to its end
 						is the sink's knowledge — it refuses one with no baseline under it without
-						reading a byte — so "fewer than counted" is not a lie this branch can prove.
+						reading a byte — so "fewer than counted" is not a lie this branch can prove.~~
 						"More than counted" is, and the packet has been reported by the sink already,
 						so what is refused here is everything behind it.
+
+						"Fewer than counted" is the sink's to see, because only it knows whether it
+						read the change to its end; it says so by returning false, before it folds
+						anything, and the stop is here, the same as for every other class. Not
+						checking it let a change counting two Instances and reading one hand the
+						packet behind it the wrong Instance (M6 audit CODEC-7, REPL-10). The sink
+						reported nothing for this one, so the refusal covers it and everything
+						behind it.
 					]]
+					if not whole then
+						sink.refuse(channel, "parse", INSTANCES_SHORT_OF_COUNT, size - packetStart, call)
+						return payloadEnd >= size
+					end
+
 					if Buffer.instanceCursor() > instanceEnd then
 						if payloadEnd < size then
 							sink.refuse(channel, "parse", INSTANCES_PAST_COUNT, size - payloadEnd)
 						end
 
-						return
+						return payloadEnd >= size
 					end
 				else
 					local value, failure = codec.read()
@@ -1054,12 +1122,12 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 					if instancesRead > instanceEnd then
 						sink.refuse(channel, "parse", INSTANCES_PAST_COUNT, size - packetStart, call)
-						return
+						return payloadEnd >= size
 					end
 
 					if not failure and instancesRead < instanceEnd then
 						sink.refuse(channel, "parse", INSTANCES_SHORT_OF_COUNT, size - packetStart, call)
-						return
+						return payloadEnd >= size
 					end
 
 					--[[ The payload has to end where its length said it would. A reader that stopped
@@ -1098,6 +1166,8 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 		Buffer.seekInstances(instanceEnd)
 		Buffer.clearRejection()
 	end
+
+	return true
 end
 
 return Batch
