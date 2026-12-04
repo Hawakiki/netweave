@@ -195,6 +195,44 @@ field against a value never read), backoff alone (the untroubled subjects go sta
 handing the listener `nil` (D-8), a subject in `RESYNC` (D-2). The server has no new path: the ask is
 the packet a client could always send, under the same window.
 
+### D-13 — the reader takes a struct of absent optionals against nothing
+
+A change against nothing left a nested struct's bit clear when nothing under it was present, and the
+merger read that clear bit against no baseline as a hole and refused it: the client gave the channel
+up, asked again, and was sent the same two bytes — a standing loop on a value the schema accepts. The
+reader was the wrong side, because `WIRE-FORMAT.md` already says an endpoint with no baseline accepts a
+change carrying every field the schema requires, and the root had handled the all-absent case since
+M4. So the merger builds such a struct blank, from the schema at declaration, and a required leaf
+anywhere below keeps the refusal. The same question had a second wrong answer, now fixed: an optional
+with a default arrived as nil against nothing, in a field the declaration types as never nil — a
+change games can see, on a subject's first arrival. The cost, shared with a top-level optional: a
+patch against a baseline the client lost, leaving such a struct alone, is the same bytes and merges.
+D-14 made the writer set that bit, so this path now reads only an earlier writer's bytes and that
+patch.
+
+### D-14 — a change against nothing sets every bit (owner's choice under D-2)
+
+"Against nothing" is the sender's belief, not the receiver's state: a resync answered late lands on a
+client an earlier answer refilled, and a client past `baselinesPerClient` is written whole every tick
+while holding the last value. The differ run against nil left an absent optional's bit clear —
+*unchanged* — so the optional the server had cleared stayed on the client, with nothing said. No fix
+that leaves the writer alone was found, because a client cannot tell a snapshot from a patch that moved
+every required field. The owner chose, of four:
+
+- **W, taken**: the writer sets every presence bit against nothing — an absent optional as *changed,
+  not there now*, a nested struct's bit always. No bit, byte or length is added and the protocol hash
+  does not move: it is byte for byte the patch that clears that optional, which a v1 writer already
+  emits and a v1 reader already reads. **What moved is the flag bits of such a snapshot.** A value
+  missing a required field is refused at the sender now, naming the field by its path.
+- X, leave the writer and record the defect open: closes none of the three routes.
+- Y, answer a resync with a removal then the value: 2–3 bytes per subject per answer, a listener that
+  sees nil then the value, and the `baselinesPerClient` route covered only by doing it every tick.
+- Z, an explicit "whole" bit: hash-visible, and buys nothing W does not.
+
+Beside it, with no byte changed: the server marks a resyncing client's baselines stale
+(`Baseline.stale`) rather than clearing them, so a subject destroyed or an audience left between an ask
+and its answer is still taken off that client.
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -224,17 +262,32 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
     options, both D-2 questions: a "this change is whole" bit (no byte if it fits the flag byte,
     hash-visible), or a subject in `RESYNC`'s body (one subject down instead of the channel, and
     per-peer pacing state on the server bounded by `baselinesPerClient`)
-  - **a second standing loop, on honest data**: a subject whose nested struct holds only absent
+  - ~~**a second standing loop, on honest data**: a subject whose nested struct holds only absent
     optionals can never arrive. `t.struct({ n = t.u8, extra = t.struct({ a = t.optional(t.u8) }) })`
     with `{ n = 1, extra = {} }` — `Delta.write(nil, v)` leaves the nested bit clear and `apply(nil)`
-    answers "a change patched a subject this endpoint has no baseline for" (found with the resync fix)
-  - **a snapshot folded into a baseline the client still holds keeps an optional the server cleared**:
-    `write(nil, { n = 2, tag = nil })` over `{ n = 1, tag = 9 }` gives `{ n = 2, tag = 9 }`. Reachable
-    when the server honours a deferred resync, the client was refilled meanwhile, and an optional went
-    absent that tick. **Silent** — wrong state with nothing said (found with the resync fix)
-  - a removal in the same tick as a resync never reaches the listener: the server's baseline for the
+    answers "a change patched a subject this endpoint has no baseline for" (found with the resync
+    fix)~~ Fixed in `1b9132f` (D-13)
+  - ~~**a snapshot folded into a baseline the client still holds keeps an optional the server
+    cleared**: `write(nil, { n = 2, tag = nil })` over `{ n = 1, tag = 9 }` gives `{ n = 2, tag = 9 }`.
+    Reachable when the server honours a deferred resync, the client was refilled meanwhile, and an
+    optional went absent that tick. **Silent** — wrong state with nothing said (found with the resync
+    fix)~~ Fixed in `3e2fd35` (D-14). Reachable three ways, not one: the deferred ask; a client past
+    `baselinesPerClient`, written whole every tick with no resync at all, which made it permanent on
+    honest traffic; and the nested form, `extra = {}` over a held `extra = { a = 4 }`
+  - ~~a removal in the same tick as a resync never reaches the listener: the server's baseline for the
     client was just cleared, so the removal pass sends nothing and the game's mirror keeps the subject
-    (found with the resync fix)
+    (found with the resync fix)~~ Fixed in `3e2fd35`: the server marks a resyncing client's baselines
+    stale (`Baseline.stale`) instead of clearing them, so both removal passes still know who was told
+  - a subject removed while its client is past `baselinesPerClient` is never taken off that client:
+    there is no record, so neither removal pass fires (found with D-14)
+  - after a client gives a channel up, a patch in flight that moves every required field is accepted
+    as a whole value, and the listener is told it without the optionals that did not move, until the
+    answer lands — a frame or two, up to `resyncTicks` if deferred. Since D-14 there is a fix with no
+    new bit: with no baseline, refuse a change whose bits are not all set, for one more ask and one
+    more resend per such patch. It changes the reader rule in `WIRE-FORMAT.md`, so it is a D-2
+    question (found with D-14)
+  - a required field set to nil in a *patch* still reaches the leaf writer, which raises in the VM's
+    words; D-14 gave the snapshot path `Serdes`' "field is missing" and the patch path did not change
   - a peer-supplied namespace name reaches the console raw, up to 255 bytes with newlines — bounded,
     once per refused peer, but a way to forge a log line (#11)
   - a change packet's *overstated* instance count is not detected, only its understated one; closing
