@@ -321,6 +321,7 @@ lune run bench/check          # everything under bench/ parses
 lune run bench/pace           # the client pacer, against the server's bucket: 0 refusals
 lune run bench/residue        # the optimisation residue M4 found, one rung per finding, each gone
 lune run bench/crossover      # where a diff loses to a resend, in bytes, on the real writer
+lune run bench/resync         # what D-18's reader rule costs in asks, resends and bytes; two of its three columns are quoted
 lune run bench/fused          # which route each struct shape takes, and that both write the same bytes
 stylua --check src tests analyze.luau bench spike
 selene src tests

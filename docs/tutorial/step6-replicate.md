@@ -101,8 +101,13 @@ a prediction raises rather than leaving that field wrong for ever. Copy as deep 
 
 A client that joins mid-session has no baseline, and no baseline is the same condition as any other
 gap: the server sends everything for that channel. A client entering a `nearby` or `select` audience
-is the same case. A client that receives a change it cannot read gives up the channel and asks for
-all of it again; the server honours one such resync per `resyncTicks` window per client per channel
+is the same case. ~~A client that receives a change it cannot read gives up the channel and asks for
+all of it again;~~ A client that receives a change it cannot read gives up that one subject: it keeps
+every other subject on the channel, its listener keeps the value it last had for that one, and it
+asks for the channel again once a gap has passed — one `resyncTicks` window, doubling to 64 of them
+for as long as the subject stays unreadable. Only a batch damaged past telling which subject was
+lost still costs the whole channel, at once. Either way the server honours one such resync per
+`resyncTicks` window per client per channel
 and reports the rest, so a peer asking every frame cannot make the server re-encode its state every
 frame. A disconnecting player leaves no baseline behind.
 
@@ -115,6 +120,12 @@ channel again, at a gap that doubles from one `resyncTicks` window to 64 of them
 be called again with values it already has. Each change kept back is reported at `parse` as a
 `missing instance` ([Step 5](step5-refusals.md)). If a subject must reach players who cannot see
 what it names, replicate an id instead of the Instance.
+
+A `subject` that is itself an Instance the client cannot see is stepped over in the same spirit:
+there is nothing to keep its change under, so nothing is kept, the other subjects carry on, and the
+listener is handed the whole value once the Instance has arrived and the next ask finds it. Until
+then it hears nothing for that subject — and if the subject is removed while its Instance is out of
+sight, it never hears that either, which is the best reason to key a channel by an id.
 
 Reliable delivery is what makes deltas safe, which is why `unreliable = true` on a `replicate`
 channel does not type-check: a dropped delta would leave that client wrong until the next full

@@ -248,30 +248,70 @@ one ends cannot be known from the schema alone.
 ### Asking for it all again
 
 A change is only meaningful against the value it was computed from, so a change that did not arrive
-makes every change after it unreadable. Nothing recovers from that by itself and nothing notices
-later: the values would simply be wrong.
+makes every change after it ~~unreadable~~ *to that subject* unreadable. Nothing recovers from that
+by itself and nothing notices later: the values would simply be wrong.
 
 **So a patch with no baseline under it is refused rather than merged.** A change's flag bits say
 which fields it carries; every other field is "unchanged", which is only readable against a value
 that has it. Merged into nothing, a patch produces a value with fields missing — one the channel's
-own schema refuses, reaching a handler that was promised it could not. A receiver that has no
+own schema refuses, reaching a handler that was promised it could not. ~~A receiver that has no
 baseline for a subject therefore accepts only a change that carries every field the schema requires,
-which is exactly the change written against nothing above. Anything else is a refusal, at `parse`,
-and the recovery is the packet below. Found by fuzzing the client side in M4 phase 6.
+which is exactly the change written against nothing above.~~ **A receiver that has no baseline for a
+subject accepts a removal, and a change in which every "did it change" bit is set, and nothing
+else** (`PLAN-M6` D-18). That is exactly the change written against nothing above, since that
+change sets every such bit — and it is not the old rule, which asked only for the fields the schema
+*requires*. Under that one a patch that happened to move every required field was read as the whole
+value, with each optional it had left alone absent or at its default: a listener was handed
+`{ n = 2 }` for a subject the server has only ever held as `{ n = 2, tag = 9 }`, until the answer to
+the give-up that caused it landed. An optional a patch leaves alone is "as you have it", not "not
+there", and a receiver holding nothing has nothing for it to be. Anything else is a refusal, at
+`parse`, and the recovery is the packet below. Found by fuzzing the client side in M4 phase 6; the
+optional case by the M6 audit (REPL-7).
 
-**A nested struct is not itself such a field.** Its bit says something below it moved, and
-~~a change against nothing sets it only when something below was written — so a struct whose fields
-are all optional, with none of them there, goes out with its bit clear.~~ a writer before `PLAN-M6`
+*Which* bits: one per field of the value's top-level struct and of every struct nested directly in
+a struct, the nested struct's own included — the bits this section calls "what moved". Not the bits
+a value owns, which share the bitfield: a boolean, an enum's index, an optional's "there now", a
+union's branch, an exact array's per-position flags. A whole value that is all zeroes leaves every
+one of those clear and is still whole. And not the root's bit, which is the removal.
+
+**No bit, byte or length moved to say this, and neither did the protocol hash.** The writer has set
+every one of those bits against nothing since "every field" above; what changed is that the reader
+now asks for all of them. A build from before that paragraph wrote a struct of absent optionals with
+its bit clear, and those bytes are refused against nothing now — but the two ends of a game are one
+build of this library, so that writer never meets this reader.
+
+~~**A nested struct is not itself such a field.** Its bit says something below it moved, and
+a change against nothing sets it only when something below was written — so a struct whose fields
+are all optional, with none of them there, goes out with its bit clear. a writer before `PLAN-M6`
 D-2 set it against nothing only when something below was written, so a struct whose fields are all
 optional, with none of them there, went out with its bit clear; since D-2 ("every field", above) the
 bit is set. A receiver with no baseline reads that clear bit as the struct with every optional absent
-(or at its default), and refuses it only where a field below is required. ~~No byte changed to say
-this: it is what a v1 writer has always sent, and the reader that refused it was the defect~~ That
+(or at its default), and refuses it only where a field below is required. No byte changed to say
+this: it is what a v1 writer has always sent, and the reader that refused it was the defect That
 reader was a defect first: it refused what a writer then sent — the client gave the channel up,
 asked again and was sent the same bytes, once per `resyncTicks` (`PLAN-M6`). It is kept for the bytes
 an earlier writer sends and for the case the format cannot tell apart: a patch, written against a
 baseline the receiver has lost, that left such a struct alone, which is the same bytes as the
-clear-bit snapshot was, as it already was for an optional at the top level.
+clear-bit snapshot was, as it already was for an optional at the top level.~~ **A nested struct is
+such a field, like any other** (D-18). The paragraph struck here had a receiver read a nested
+struct's clear bit, against nothing, as that struct with every optional absent. That was for the
+writer of the time, which sent a blank struct that way, and it could not tell that from a patch that
+had left the struct alone. The writer sets the bit now, so a clear one is a patch's, and is refused.
+
+**What a refusal costs is the subject, not the channel** (D-18). A change is one subject's, in a
+frame of its own, so a receiver that refuses one — for want of a baseline, or because the value in
+it did not read — drops what it holds for that subject and keeps everything else. The changes that
+follow for that subject are then patches against nothing, and are refused by the rule above rather
+than folded into a value the sender has moved past. What puts the subject right is the sender
+writing it whole, so the receiver asks, with the packet below, at a gap that doubles from one
+`resyncTicks` window to 64 for as long as a subject stays lost — the schedule §5 gives a subject kept
+back for naming an unseen Instance, and the same record. Until D-18 every such refusal gave the
+channel up and asked at once, and a value the reader refuses is still that value when it is resent:
+one subject of twenty cost the other nineteen 290 frames in 300.
+
+What still costs the channel is a refusal with no subject to pin it on: a frame that does not parse,
+a packet refused before its subject was read, a subject that fails to read for any reason but an
+unseen Instance (§5), the rest of a batch that was abandoned.
 
 The peer that *refused* the packet is the one that knows, so it says so, on the reserved control id:
 
@@ -639,8 +679,27 @@ Instance would be, keeps the result back under its subject as the value the next
 been written against, reports it at `parse` as a missing instance, and does not hand it to the
 listener or give the channel up. Because nothing on the wire says an Instance has since arrived, a
 client keeping a subject back sends the `resync` of §2 at a gap that doubles from one `resyncTicks`
-window to 64. `DESIGN-API.md` §3 has what a listener sees and what it costs. A change whose
-*subject* is the unseen Instance has nowhere to be kept and is still refused as before.
+window to 64. `DESIGN-API.md` §3 has what a listener sees and what it costs. ~~A change whose
+*subject* is the unseen Instance has nowhere to be kept and is still refused as before.~~
+
+**A change whose *subject* is the unseen Instance is stepped over** (`PLAN-M6` D-18). It has nowhere
+to be kept, and until D-18 that made it a refusal that cost the channel: with ten parts replicated by
+Instance and one of them out of range, the nine in range were behind for 290 frames in 300. Its
+frame is whole, so the client reports it at `parse` as a missing instance that is the subject, reads
+on, and asks for the channel on the same doubling gap, because nothing on the wire will say the
+Instance has arrived. When it has, its changes can be read and are patches against nothing, which §2
+refuses; the next ask brings it whole.
+
+One thing has to go with the step: **what the client holds on that channel under an Instance it no
+longer has.** The change it could not read moved the server's copy of *some* subject, and the client
+cannot tell which. If it once had that Instance — streamed in, replicated, streamed out — it holds a
+baseline under it that the server no longer believes in, and a patch arriving after the Instance
+returns would be folded into it with nothing refused. So on a change with an unreadable subject the
+client drops every baseline and kept-back value on that channel whose subject is an Instance outside
+its DataModel, once per batch. **Inferred, and for the Studio half to confirm**: that such an
+Instance answers false to `IsDescendantOf(game)` on the client, and that one streamed back in is the
+object it was. If it returns as a different object, nothing was held under it and there is nothing
+to drop.
 
 ## 6. Decode failure
 

@@ -443,6 +443,101 @@ do
 end
 
 do
+	--[[
+		**An exact array of optionals is compared position by position, never by `#`** (M6 audit
+		REPL-1).
+
+		`t.array(t.optional(T), n)` is the one array that may have holes, and `#` over a table with a
+		hole is a border the VM chooses. The comparison asked `#` and walked to it; the writer and the
+		tick's own gate walk the declared count. So an inventory filled by assignment — slot 1, then
+		slot 4 — measured 1, a change to slot 4 was "the same", and no patch was written: the client
+		kept the old slot for as long as the border stayed where it was, with nothing said on either
+		side and the tick trying again every frame.
+
+		Built by assignment on purpose. `{ 1, nil, nil, 5 }` as a literal sizes its array part to
+		four and measures 4, which is why the round-trip property above — and every suite — passed.
+	]]
+	local schema = t.struct({ hp = t.u8, slots = t.array(t.optional(t.u8), 4) })
+	local delta = Delta.build(Ir.lower(schema))
+
+	local function sparse(first: number?, fourth: number?): { number? }
+		local slots: { number? } = {}
+
+		slots[1] = first
+		slots[4] = fourth
+
+		return slots
+	end
+
+	local held = { hp = 10, slots = sparse(1, 5) }
+
+	--[[ The premise, asserted so that a VM which measures this table differently fails here rather
+	     than letting everything below pass for another reason. ]]
+	equals("an array filled by assignment has its border at the first hole", #held.slots, 1)
+
+	local wrote, merged = roundTrip(delta, held, { hp = 10, slots = sparse(1, 6) })
+
+	check("an element past the border that changed is a change", wrote)
+	equals("and it arrives", merged.slots[4], 6)
+	equals("beside the one before the hole", merged.slots[1], 1)
+
+	local cleared, emptied = roundTrip(delta, merged, { hp = 10, slots = sparse(1, nil) })
+
+	check("an element past the border going away is a change", cleared)
+	equals("and it is gone", emptied.slots[4], nil)
+
+	local filled, back = roundTrip(delta, emptied, { hp = 10, slots = sparse(1, 7) })
+
+	check("and so is one arriving there", filled)
+	equals("which arrives", back.slots[4], 7)
+
+	check(
+		"the same sparse array, built again, is not a change",
+		not roundTrip(delta, held, { hp = 10, slots = sparse(1, 5) })
+	)
+
+	--[[ An optional with a default is the same walk with a different word for absent. ]]
+	local preset = Delta.build(Ir.lower(t.struct({ slots = t.array(t.optional(t.u8, 0), 4) })))
+	local raised, level = roundTrip(preset, { slots = sparse(1, nil) }, { slots = sparse(1, 9) })
+
+	check("a defaulted element past the border is a change too", raised)
+	equals("and arrives", level.slots[4], 9)
+	check(
+		"while the default written out there is not",
+		not roundTrip(preset, { slots = sparse(1, nil) }, { slots = sparse(1, 0) })
+	)
+
+	--[[
+		What the length test was right about, kept without asking `#`: an exact array whose element
+		is *not* an optional is refused by its writer at any length but its own, and a value with one
+		element too many has to reach that writer to be refused.
+	]]
+	suite.failing()
+
+	local fixed = Delta.build(Ir.lower(t.struct({ hp = t.u8, row = t.array(t.u8, 4) })))
+
+	Buffer.take()
+	Buffer.load(nil)
+
+	local wroteLong, said = pcall(
+		fixed.write,
+		{ hp = 1, row = { 1, 2, 3, 4 } },
+		{ hp = 1, row = { 1, 2, 3, 4, 5 } }
+	)
+
+	check("one element too many in an exact array still reaches the writer", not wroteLong)
+	check(
+		"which refuses it by its length",
+		string.find(tostring(said), "array must hold exactly 4, got 5", 1, true) ~= nil
+	)
+
+	Buffer.take()
+	Buffer.load(nil)
+
+	suite.passing()
+end
+
+do
 	--[[ A nested struct nothing touched comes back **by reference**. That is not a micro-optimisation
 	     to assert for its own sake: it is what makes a patch cheap on the receive side, and the
 	     alternative — cloning every level on every patch — is the allocation this module exists to
@@ -608,9 +703,18 @@ do
 		snapshot folded into a value the receiver still held kept the optionals it did not carry. A
 		change against nothing now sets every bit — the nested struct's, and the optional's as
 		"changed, not there now" — in the same two bytes. So the pin below is the new flag byte, and
-		the bytes a writer sent before it are read by hand underneath: the reader's blank path, which
-		no v1 writer reaches any more, is what still reads them, and a patch against a baseline this
-		endpoint has lost is the same bytes.
+		the bytes a writer sent before it are read by hand underneath ~~: the reader's blank path,
+		which no v1 writer reaches any more, is what still reads them, and a patch against a baseline
+		this endpoint has lost is the same bytes.~~
+
+		**And refused, since `PLAN-M6` D-18.** Those bytes are also a patch's — `n` moved, `extra`
+		left alone — and against nothing a patch is refused whatever it happens to carry, because
+		with every bit set by the writer a clear one can only mean "left to the baseline". The blank
+		path that read them is gone from `Delta`. What that costs is one ask: an endpoint handed
+		these bytes with nothing under them drops the subject and asks for the channel when its gap
+		passes, and a writer since D-14 answers with `0x17`. A writer from before D-14 would answer
+		with the same two bytes again — but the two ends of a game are one build of this library, so
+		there is no such writer to meet this reader.
 	]]
 	local optional = t.optional(t.u8)
 
@@ -651,14 +755,36 @@ do
 	local before = buffer.create(2)
 	buffer.writeu8(before, 0, 0x11)
 	buffer.writeu8(before, 1, 1)
+
+	suite.failing()
+
 	Buffer.beginRead(before, nil)
 
 	local fromBefore, refusedBefore = Delta.build(Ir.lower(schema)).apply(nil)
 
-	check("the bytes a writer sent before D-2 are read to their end", Buffer.remaining() == 0)
 	Buffer.load(nil)
-	equals("and are not a reason to refuse the subject", refusedBefore, nil)
-	check("arriving as the same value", deepEquals(fromBefore, { n = 1, extra = {} }))
+	equals(
+		"~~the bytes a writer sent before D-2 are read to their end~~ the bytes a writer sent before D-2 are nothing against nothing",
+		fromBefore,
+		nil
+	)
+	check(
+		"~~and are not a reason to refuse the subject~~ and are refused for want of a baseline",
+		refusedBefore ~= nil and string.find(refusedBefore, "no baseline", 1, true) ~= nil
+	)
+
+	--[[ ~~Arriving as the same value.~~ They are a patch, and over a value they still read as one:
+	     `n` moved, and the struct they left alone is the one that was there. ]]
+	Buffer.beginRead(before, nil)
+
+	local overValue, refusedOver = Delta.build(Ir.lower(schema)).apply({ n = 9, extra = { a = 4 } })
+
+	check("over a value the same bytes are read to their end", Buffer.remaining() == 0)
+	Buffer.load(nil)
+	equals("without a refusal", refusedOver, nil)
+	check("as the patch they are", deepEquals(overValue, { n = 1, extra = { a = 4 } }))
+
+	suite.passing()
 
 	--[[ What was built is a baseline like any other: the next change folds into it, in both
 	     directions. ]]
@@ -834,14 +960,19 @@ do
 	equals("while the same patch over its own baseline merges", clean, nil)
 	check("into the value it describes", deepEquals(merged, { n = 1, extra = { a = 5, deep = { x = 1 } } }))
 
-	suite.passing()
-
 	--[[
-		What it costs, stated rather than hidden. A patch written against a baseline this endpoint has
+		~~What it costs, stated rather than hidden. A patch written against a baseline this endpoint has
 		lost, which happens to carry every required field, cannot be told from a snapshot — so where
 		everything it left alone is optional, it merges. That was already true of a top-level optional
 		(the first pair) and is now true of a struct of them (the second). `PLAN-M6` lists the same
-		limit from the other side, as a snapshot folded into a baseline still held.
+		limit from the other side, as a snapshot folded into a baseline still held.~~
+
+		**It can be told since D-14, and since `PLAN-M6` D-18 it is** (the M6 audit's REPL-7). A
+		snapshot sets every presence bit, so a change with one clear is a patch, and against nothing
+		a patch is refused — the optional it left alone is not "absent", it is "as you have it", and
+		this endpoint has nothing. Both merges this block pinned are refusals now. What they cost
+		while they were merges: a listener handed `{ n = 2 }` for a subject the server has only ever
+		held as `{ n = 2, a = 5 }`, until the answer to the give-up landed.
 	]]
 	local flat = Delta.build(Ir.lower(t.struct({ n = t.u8, a = optional })))
 
@@ -854,8 +985,15 @@ do
 
 	local thin, thinRefused = flat.apply(nil)
 
-	equals("a patch carrying every required field merges into nothing", thinRefused, nil)
-	equals("without the optional it left alone", if thin then thin.a else 0, nil)
+	equals(
+		"~~a patch carrying every required field merges into nothing~~ a patch carrying every required field is nothing against nothing",
+		thin,
+		nil
+	)
+	check(
+		"~~without the optional it left alone~~ refused, for the optional it left to a baseline",
+		thinRefused ~= nil and string.find(thinRefused, "no baseline", 1, true) ~= nil
+	)
 
 	Buffer.load(nil)
 	delta.write({ n = 1, extra = { a = 5 } }, { n = 2, extra = { a = 5 } })
@@ -866,10 +1004,269 @@ do
 
 	local hollow, hollowRefused = delta.apply(nil)
 
-	equals("and so does one that left a struct of optionals alone", hollowRefused, nil)
-	check("as that struct with nothing in it", hollow ~= nil and next(hollow.extra) == nil)
+	equals(
+		"~~and so does one that left a struct of optionals alone~~ and so is one that left a struct of optionals alone",
+		hollow,
+		nil
+	)
+	check(
+		"~~as that struct with nothing in it~~ refused for the same reason",
+		hollowRefused ~= nil and string.find(hollowRefused, "no baseline", 1, true) ~= nil
+	)
+
+	--[[ Over the value it was written against it is the patch it always was. ]]
+	Buffer.beginRead(staleNested, nil)
+
+	local folded, foldedRefused = delta.apply({ n = 1, extra = { a = 5 } })
+
+	equals("the same patch over its baseline is not refused", foldedRefused, nil)
+	check("and keeps the struct it left alone", deepEquals(folded, { n = 2, extra = { a = 5 } }))
+
+	suite.passing()
 
 	Buffer.load(nil)
+end
+
+do
+	--[[
+		**Against nothing, a change is whole only with every bit set** (`PLAN-M6` D-18).
+
+		The two directions the rule has to hold in, over one schema that has every place a presence
+		bit can sit and every kind of bit that is *not* one: **a snapshot is never refused, and a
+		patch is never accepted.**
+
+		The second kind is what makes the first worth asserting. A value's own bits — a boolean, an
+		enum's index, whether an optional is there now, the per-position flags of an exact array —
+		sit in the same bitfield as the "did it change" bits, and a snapshot of an all-zero value
+		leaves every one of them clear. A reader that asked for *every* bit would refuse it. The set
+		the reader asks for is the set the writer's snapshot sets, built by the same walk
+		(`buildWhole`), so the first value below is the one that tells the two apart.
+	]]
+	local optional = t.optional(t.u8)
+
+	--[[ Through `any`, as the map above is: a field that is `any` is not a netweave type to
+	     `t.struct`'s own payload function. ]]
+	local shape = (t.struct :: any)({
+		n = t.u8,
+		on = t.boolean,
+		kind = t.enum({ a = true, b = true, c = true }),
+		tag = optional,
+		speed = t.optional(t.u8, 16),
+		flag = t.optional(t.boolean),
+		list = t.array(t.u8, 0, 4),
+		slots = t.array(optional, 3),
+		by = (t.map :: any)(t.string(0, 4), t.u8),
+		act = t.union({ idle = t.struct({ a = optional }), go = t.u8 }),
+		extra = t.struct({ a = optional, deep = t.struct({ b = optional, x = t.u8 }) }),
+		maybe = t.optional(t.struct({ a = optional })),
+	})
+
+	local delta = Delta.build(Ir.lower(shape))
+
+	--[[ Every value bit clear: false, the first variant, every optional absent, every container
+	     empty. ]]
+	local function zero(): any
+		return {
+			n = 0,
+			on = false,
+			kind = "a",
+			list = {},
+			slots = {},
+			by = {},
+			act = { tag = "go", value = 0 },
+			extra = { deep = { x = 0 } },
+		}
+	end
+
+	--[[ And every one set, differing from `zero` in every field at every level. ]]
+	local function full(): any
+		return {
+			n = 9,
+			on = true,
+			kind = "c",
+			tag = 7,
+			speed = 3,
+			flag = true,
+			list = { 1, 2 },
+			slots = { 1, 2, 3 },
+			by = { k = 1 },
+			act = { tag = "idle", value = { a = 2 } },
+			extra = { a = 4, deep = { b = 5, x = 6 } },
+			maybe = { a = 8 },
+		}
+	end
+
+	--[[ What a reader makes of a value: the same, with the default where the defaulted optional is
+	     absent. ]]
+	local function read(value: any): any
+		local out = table.clone(value)
+
+		if out.speed == nil then
+			out.speed = 16
+		end
+
+		return out
+	end
+
+	local function against(base: any, old: any, new: any): (any, string?)
+		Buffer.take()
+		Buffer.load(nil)
+		delta.write(old, new)
+
+		local packed = Buffer.take()
+
+		Buffer.beginRead(packed, nil)
+
+		local value, refused = delta.apply(base)
+
+		Buffer.load(nil)
+		return value, refused
+	end
+
+	for _, case in
+		{
+			{ name = "every value bit clear", value = zero() },
+			{ name = "every value bit set", value = full() },
+		}
+	do
+		local arrived, refused = against(nil, nil, case.value)
+
+		equals(`a snapshot with {case.name} is not refused`, refused, nil)
+		check("and is the value", deepEquals(arrived, read(case.value)))
+	end
+
+	--[[ A snapshot is whole whatever it is folded into, so the same two against a value that is held. ]]
+	local over = against(full(), nil, zero())
+
+	check("a snapshot over a held value is the snapshot", deepEquals(over, read(zero())))
+
+	suite.failing()
+
+	--[[
+		One field moving, for every field there is, in both directions: twelve at the top, and the
+		three below it. Each is a patch with one presence bit set of fifteen, and each is refused.
+	]]
+	local paths: { { string } } = {
+		{ "n" },
+		{ "on" },
+		{ "kind" },
+		{ "tag" },
+		{ "speed" },
+		{ "flag" },
+		{ "list" },
+		{ "slots" },
+		{ "by" },
+		{ "act" },
+		{ "maybe" },
+		{ "extra", "a" },
+		{ "extra", "deep", "b" },
+		{ "extra", "deep", "x" },
+	}
+
+	--[[ `into` with the field at `path` taken from `from`. Fresh tables down the path, so the two
+	     values handed to the differ share nothing it could mistake for unchanged. ]]
+	local function with(into: any, from: any, path: { string }): any
+		local out = table.clone(into)
+		local key = path[1]
+
+		if #path == 1 then
+			out[key] = from[key]
+		else
+			out[key] = with(into[key], from[key], { table.unpack(path, 2) })
+		end
+
+		return out
+	end
+
+	local refusedOne = 0
+	local mergedOne = 0
+
+	for _, path in paths do
+		for _, pair in { { zero(), full() }, { full(), zero() } } do
+			local old = pair[1]
+			local new = with(old, pair[2], path)
+			local value, refused = against(nil, old, new)
+
+			if value == nil and refused ~= nil and string.find(refused, "no baseline", 1, true) then
+				refusedOne += 1
+			end
+
+			--[[ The control: the same bytes over the value they were written against, as a reader
+			     holds it. ]]
+			local merged, clean = against(read(old), old, new)
+
+			if clean == nil and deepEquals(merged, read(new)) then
+				mergedOne += 1
+			end
+		end
+	end
+
+	equals(
+		"a patch moving one field is refused against nothing, for every field and both ways",
+		refusedOne,
+		2 * #paths
+	)
+	equals("and merges over the value it was written against", mergedOne, 2 * #paths)
+
+	--[[
+		All but one, which is the patch most like a snapshot: fourteen bits of fifteen. These are the
+		ones the rule before D-18 accepted whenever the field left alone was an optional — `tag`
+		absent where the server holds 7, `speed` at its default where the server holds 3, a struct
+		blank where it holds something.
+	]]
+	local refusedAllBut = 0
+
+	for _, path in paths do
+		for _, pair in { { zero(), full() }, { full(), zero() } } do
+			local old = pair[1]
+			local new = with(pair[2], old, path)
+			local value, refused = against(nil, old, new)
+
+			if value == nil and refused ~= nil and string.find(refused, "no baseline", 1, true) then
+				refusedAllBut += 1
+			end
+		end
+	end
+
+	equals(
+		"a patch moving every field but one is refused too, whichever one it leaves",
+		refusedAllBut,
+		2 * #paths
+	)
+
+	--[[ The three the old rule took for snapshots, by name, with what the listener would have been
+	     handed. ]]
+	local base = full()
+	local leftTag, leftTagRefused = against(nil, base, with(zero(), base, { "tag" }))
+
+	equals("leaving alone an optional the server holds is not that optional absent", leftTag, nil)
+	check("it is a refusal", leftTagRefused ~= nil)
+
+	local leftSpeed, leftSpeedRefused = against(nil, base, with(zero(), base, { "speed" }))
+
+	equals("leaving alone a defaulted optional the server holds is not its default", leftSpeed, nil)
+	check("it is a refusal too", leftSpeedRefused ~= nil)
+
+	local leftInner, leftInnerRefused = against(nil, base, with(zero(), base, { "extra", "a" }))
+
+	equals("leaving alone an optional inside a struct is not that struct without it", leftInner, nil)
+	check("and neither is that", leftInnerRefused ~= nil)
+
+	suite.passing()
+
+	--[[ And the edge of the rule: a patch in which every field did move has every bit set, and is the
+	     whole value — there is nothing it leaves to a baseline, so nothing is lost by reading it
+	     against none. ]]
+	local every, everyRefused = against(nil, zero(), full())
+
+	equals("a patch that moves every field is not refused against nothing", everyRefused, nil)
+	check("because it is the whole value", deepEquals(every, read(full())))
+
+	--[[ A removal is one bit and no fields, and is read against anything. ]]
+	local gone, goneRefused = against(nil, full(), nil)
+
+	equals("a removal against nothing is still a removal", gone, nil)
+	equals("not a refusal", goneRefused, nil)
 end
 
 do

@@ -494,6 +494,25 @@ cannot read ~~for any reason~~ makes it give up the channel and ask for all of i
 resync in §2. `PLAN-M4` phase 4 struck the sequence number; this section and D-2 were left saying it
 (M4-1).
 
+~~It gives up the channel.~~ **Since `PLAN-M6` D-18 it gives up the subject**, wherever the refusal
+can be pinned on one. A change is one subject's, in its own frame; a client that refuses one — the
+value in it does not read, or it is a patch and the client holds nothing to fold it into — drops what
+it holds for that subject, keeps every other subject on the channel, and asks for the channel when a
+gap has passed rather than at once: one `resyncTicks` window, then two, up to 64, for as long as a
+subject stays lost. The listener keeps what it was last handed for that subject, and is handed the
+whole value when an answer brings one it can read. Giving the channel up was sound and it was not
+bounded: a value the reader refuses is still that value when it is resent, so one bad subject of
+twenty cleared the other nineteen on every client once a window, and their listeners were behind for
+290 frames in 300 (the M6 audit's REPL-2). The channel is still given up where there is no subject to
+pin the refusal on — a frame that does not parse, a batch abandoned part-way.
+
+What makes dropping one subject enough is the rule a client reads by when it holds nothing: **a
+change against nothing is taken only if it is whole** — a removal, or every field's bit set, which is
+what the server writes for a subject it believes the client does not hold (`WIRE-FORMAT.md` §2).
+Before D-18 "whole" meant every *required* field, and a patch still in flight after a give-up that
+happened to move all of them was handed to the listener as the value, with the optionals it had left
+alone missing.
+
 **One reason is not that refusal: a value naming an Instance the client cannot see** (`PLAN-M6`).
 Roblox delivers nil in place of such an Instance — one in `ServerStorage`, or with streaming on, a
 part across the map — and giving the channel up for it does not end: the server resends, the value
@@ -521,8 +540,32 @@ only the reference is absent. So:
 
 So it is a bounded cost and a stale subject rather than a loop, and it is still better not to pay
 it: replicate an id the client can look up, or give the channel an audience that can see what its
-values name. **A subject that is itself an Instance the client cannot see is not covered** — there
-is nothing to keep the change under — and is still the refusal above, repeated.
+values name. ~~**A subject that is itself an Instance the client cannot see is not covered** — there
+is nothing to keep the change under — and is still the refusal above, repeated.~~
+
+**A subject that is itself an Instance the client cannot see is stepped over** (`PLAN-M6` D-18).
+There is nothing to keep its change under, so nothing is kept: the change is reported at `parse` as
+a `missing instance` that is the subject, the other subjects on the channel go on taking their
+patches, and the channel is asked for at the same doubling gap. Measured under lune with the real
+tick, three parts moving every frame and one of them out of one client's sight: in 320 frames the
+two in sight were never behind and the client asked five times, where it had been behind for 279 of
+them and asked 879 times (`tests/replication_runtime.luau`).
+
+- **The listener hears nothing for that subject until the Instance arrives and an ask finds it**,
+  which is up to the gap the asks had grown to — thirty-two seconds at the defaults. It is then
+  handed the whole value. Changes that reach the client in between are patches against nothing and
+  are refused, not folded in.
+- **A part the client had and lost is not kept current, and is not trusted either.** While it is out
+  of sight the client cannot tell which subject an unreadable change was for, so it drops what it
+  holds on that channel under every Instance that has left its DataModel. The listener keeps the
+  last value it was handed for the part, and gets the whole value again after it streams back in —
+  not the first patch that arrives, which would be folded into a value the server has moved past.
+- **A subject removed while the client cannot see its Instance is never taken off that client's
+  listener**: the removal names an Instance that arrives as nil, like any other change to it, and
+  the server writes a removal once. Measured under lune, and the same before D-18 as after it: 400
+  frames on, the listener still has the subject. Inferred and not measured, for the Studio half: a
+  *destroyed* Instance arrives as nil at every client, so this is every removal that follows a
+  `Destroy`. It is the strongest reason to replicate an id as the subject.
 
 That same path answers D-4 for free. A client entering a `nearby` audience has no baseline, which
 is the same condition as a gap, so "you are out of sync, here is everything" is one mechanism

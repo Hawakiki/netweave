@@ -88,6 +88,13 @@ local escorted: { [number]: any } = {}
      with that struct there and empty — the value a change against nothing writes no bit for. ]]
 local loose: { [number]: any } = {}
 
+--[[ An eighth, keyed by an Instance: here it is the subject itself a client may not be able to see. ]]
+local parted: { [any]: any } = {}
+
+--[[ A ninth whose value holds a number nothing else on the wire does, so one subject's value can be
+     found in a batch on its way to a client and made into one the reader refuses. ]]
+local coded: { [number]: any } = {}
+
 local declared = Namespace.declare("game", {
 	entities = nw.replicate({
 		subject = t.u16,
@@ -181,6 +188,25 @@ local declared = Namespace.declare("game", {
 		audience = nw.audience.everyone,
 		store = nw.store.of(loose),
 	}),
+
+	--[[ Two required fields, so a patch that moves one leaves the other to the baseline and is not a
+	     whole value — with one, every patch would be, and a client with no baseline would appear to
+	     keep up (the M6 audit's note on REPL-3). ]]
+	parts = nw.replicate({
+		subject = t.instance,
+		data = t.struct({ n = t.u8, m = t.u8, tag = t.optional(t.u8) }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(parted),
+	}),
+
+	--[[ `kind` is two bits of the value's flag byte and has three variants, so the fourth pattern is
+	     one the reader refuses and no writer emits. `code` is how the test finds that byte. ]]
+	coded = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ code = t.u32, kind = t.enum({ a = true, b = true, c = true }), n = t.u8, k = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(coded),
+	}),
 })
 
 Namespace.seal()
@@ -192,8 +218,18 @@ local heavy = declared.channels.bulk :: any
 local held = declared.channels.held :: any
 local escort = declared.channels.escort :: any
 local sparse = declared.channels.sparse :: any
+local parts = declared.channels.parts :: any
+local codes = declared.channels.coded :: any
 
 local function channelById(id: number): any?
+	if id == parts.id then
+		return parts
+	end
+
+	if id == codes.id then
+		return codes
+	end
+
 	if id == channel.id then
 		return channel
 	end
@@ -303,6 +339,9 @@ type Peer = {
 	mirror: { [number]: any },
 	broadcast: { [number]: any },
 	resyncs: number,
+	--[[ The Instances this client once had and no longer does — what its DataModel would answer,
+	     which lune has none of. ]]
+	gone: { [any]: boolean },
 }
 
 local peers: { [any]: Peer } = {}
@@ -327,6 +366,7 @@ local function peerFor(who: any): Peer
 		mirror = {},
 		broadcast = {},
 		resyncs = 0,
+		gone = {},
 	}
 
 	peer.inbound = Inbound.new({
@@ -342,6 +382,13 @@ local function peerFor(who: any): Peer
 		desynced = function(lost: any)
 			peer.resyncs += 1
 			clientOut.resync(lost)
+		end,
+
+		--[[ Supplied rather than left to the default, so that this file means the same thing in
+		     Studio — where the stand-ins are real Instances parented nowhere, and the default
+		     would call every one of them gone. ]]
+		departed = function(subject: any): boolean
+			return peer.gone[subject] == true
 		end,
 	})
 
@@ -729,38 +776,188 @@ do
 		has to be refused and asked for again — once — or the assertions above would hold for a
 		merger that had stopped refusing anything. Nothing else in this file reaches `Delta`'s
 		refusal through the real tick: the section above truncates a packet, which fails earlier.
+
+		~~Asked for again at once, with the channel given up.~~ Since `PLAN-M6` D-18 the refusal costs
+		that subject and not the channel: the subjects beside it stay held and keep taking patches,
+		and the ask is `tick`'s, one window on, at the gap a kept-back subject uses. What was pinned
+		here before — `resyncs == 1` in the frame of the refusal — is now `0` there and `1` a window
+		later, and the two subjects beside it are asserted *before* the answer as well as after.
 	]]
 	suite.failing()
 
 	Observer.reset()
 	Observer.setSink(function() end)
 
+	local lostReasons: { string } = {}
+	local stopLost = Observer.observe(function(rejection)
+		table.insert(lostReasons, rejection.reason)
+	end)
+
 	peers[alice].baselines.drop(nil, channel, 60)
 
 	world[60].gold = 7
 	frame()
 
-	equals(
-		"a patch over a baseline the client no longer holds is refused, and asked for again",
-		peers[alice].resyncs,
-		1
+	equals("a patch over a baseline the client no longer holds is refused", #lostReasons, 1)
+	check(
+		"for want of a baseline",
+		lostReasons[1] ~= nil and string.find(lostReasons[1], "no baseline", 1, true) ~= nil
 	)
+	equals("~~and asked for again~~ and is not an ask in that frame", peers[alice].resyncs, 0)
 	equals("without the field it carried reaching the game half-merged", mirrorOf(alice)[60].gold, 0)
+	check(
+		"the subjects beside it are still held",
+		peers[alice].baselines.of(nil, channel, 3) ~= nil
+			and peers[alice].baselines.of(nil, channel, 4) ~= nil
+	)
 
-	--[[ This is the second resync alice has sent on this channel, and the server coalesces a
-	     second one inside `resyncTicks` rather than acting on it (M4). `frame` drives the tick and
-	     not the server's inbound, which is what counts that window — so it is closed by hand here,
-	     the way thirty frames of `Driver` would have. ]]
-	for _ = 1, Config.limitOf("resyncTicks") do
+	--[[ A subject beside it moving, and the lost one moving again: the first is a patch like any
+	     other, the second is refused like the first and is still not an ask. ]]
+	world[3].hp = 8
+
+	local beside = frame()
+
+	check("a subject beside it still takes a patch", agrees(alice, 3))
+	check(`as {beside} bytes, not the {arrival} one subject arrives in`, beside < arrival)
+	equals("with nothing refused in it", #lostReasons, 1)
+
+	world[60].gold = 8
+	frame()
+
+	equals("a second patch to the lost subject is refused as well", #lostReasons, 2)
+	equals("and reaches the game no more than the first", mirrorOf(alice)[60].gold, 0)
+	equals("still without an ask", peers[alice].resyncs, 0)
+
+	--[[ The gap. `frame` runs a client's tick only when something arrives for it, so the frames in
+	     which nothing does are run by hand — a client counts its gap in those. ]]
+	local window = Config.limitOf("resyncTicks")
+	local waited = 0
+
+	while peers[alice].resyncs == 0 and waited < 2 * window do
+		receiving = peers[alice]
+		peers[alice].inbound.tick()
+		waited += 1
+	end
+
+	equals("the channel is asked for when the gap passes", peers[alice].resyncs, 1)
+	check(`which is inside one window: {waited} frames of {window}`, waited <= window)
+
+	--[[ The ask goes up. This is the second resync alice has sent on this channel, and the server
+	     coalesces a second one inside `resyncTicks` rather than acting on it (M4). `frame` drives
+	     the tick and not the server's inbound, which is what counts that window — so it is closed
+	     by hand here, the way thirty frames of `Driver` would have. ]]
+	frame()
+
+	for _ = 1, window do
 		serverIn.tick()
 	end
 
 	frame()
 
 	check("and the snapshot that answers it puts the client right", agrees(alice, 60))
+	equals("with the field both refused patches carried", mirrorOf(alice)[60].gold, 8)
 	equals("as one resync, not one a frame", peers[alice].resyncs, 1)
 	check("with the other subjects on the channel right again too", agrees(alice, 3) and agrees(alice, 4))
 
+	--[[ And with the subject back there is nothing left to ask about: the gap passes twice over
+	     without another. ]]
+	for _ = 1, 4 * window do
+		receiving = peers[alice]
+		peers[alice].inbound.tick()
+	end
+
+	frame()
+
+	equals("a subject that came back is not asked about again", peers[alice].resyncs, 1)
+
+	--[[
+		A subject lost into a record that is waiting out its gap with nothing owed.
+
+		Such a record is on its way to being dropped, and the gap it has left is whatever is left —
+		here four frames. What is most often lost is a patch in flight behind a give-up, with the
+		answer already on its way and the server allowed to hold that answer for a window. An ask
+		four frames on overtakes it and buys a second resend of the channel. So the first thing an
+		idle record is owed waits a full window from the loss, as the first thing a new one does.
+	]]
+	--[[ By what was said, because the server's own reports — an ask it deferred — reach the same
+	     observer. ]]
+	local function wanting(): number
+		local count = 0
+
+		for _, reason in lostReasons do
+			if string.find(reason, "no baseline", 1, true) then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	peers[alice].resyncs = 0
+	peers[alice].baselines.drop(nil, channel, 60)
+	world[60].gold = 9
+	frame()
+
+	equals("a subject lost again is refused again", wanting(), 3)
+
+	--[[ Put right before its gap passes, by an ask from elsewhere — sent by hand, deferred by the
+	     server as the second inside its window, and honoured when that window is closed. ]]
+	clientOut.resync(channel)
+	frame()
+
+	for _ = 1, window do
+		serverIn.tick()
+	end
+
+	frame()
+
+	check("an answer that arrives first puts the subject right", agrees(alice, 60))
+	equals("with no ask of the client's own", peers[alice].resyncs, 0)
+
+	--[[ Two of her frames have gone by since the loss. Run on to four before the gap. ]]
+	for _ = 1, window - 2 - 4 do
+		receiving = peers[alice]
+		peers[alice].inbound.tick()
+	end
+
+	equals("and the gap has not passed", peers[alice].resyncs, 0)
+
+	peers[alice].baselines.drop(nil, channel, 60)
+	world[60].gold = 10
+	frame()
+
+	equals("a subject lost four frames before an idle record's gap is refused like any other", wanting(), 4)
+
+	local sinceLoss = 1
+
+	while peers[alice].resyncs == 0 and sinceLoss < 3 * window do
+		receiving = peers[alice]
+		peers[alice].inbound.tick()
+		sinceLoss += 1
+	end
+
+	equals("and is asked about a full window after it was lost, not four frames after", sinceLoss, window)
+
+	frame()
+
+	for _ = 1, window do
+		serverIn.tick()
+	end
+
+	frame()
+
+	check("which the answer puts right", agrees(alice, 60))
+
+	for _ = 1, 4 * window do
+		receiving = peers[alice]
+		peers[alice].inbound.tick()
+	end
+
+	frame()
+
+	equals("for that one ask", peers[alice].resyncs, 1)
+
+	stopLost()
 	Observer.reset()
 
 	suite.passing()
@@ -1931,8 +2128,13 @@ do
 	--[[
 		What keeping a change back must not excuse: a change that is *also* broken. The stand-in is
 		only worth keeping when every byte around it was read, so an unseen Instance beside a short
-		payload is the old refusal — reported for what is wrong with it, nothing kept, and the
-		channel asked for again.
+		payload is the old refusal — reported for what is wrong with it, nothing kept, and ~~the
+		channel asked for again~~ the subject given up.
+
+		The subject, since `PLAN-M6` D-18, and not the channel: the frame around the change is whole,
+		so the subject is known and the loss is that subject's. What this pinned before was one more
+		ask at once and every baseline on the channel gone; it is now no ask in that frame, the
+		baselines beside it still held, and the ask `tick` makes when the gap passes.
 	]]
 	table.clear(refusals)
 
@@ -1957,17 +2159,49 @@ do
 		refusals[1] ~= nil and string.find(refusals[1].reason, "missing instance", 1, true) == nil
 	)
 	equals("nothing of it reaches the listener", got[alice][9], nil)
+	equals("and nothing of it is held", holds(alice, 9), nil)
 	equals(
-		"and the channel is given up, as for any change that cannot be read",
+		"~~and the channel is given up, as for any change that cannot be read~~ and it is not an ask at once",
 		peers[alice].resyncs,
-		before + 2
+		before + 1
 	)
-	equals("with the baselines it held", holds(alice, 1), nil)
+	check(
+		"~~with the baselines it held~~ nor the baselines beside it",
+		holds(alice, 1) ~= nil and holds(alice, 3) ~= nil
+	)
 
-	turn()
-	turn()
+	--[[ A subject beside it, moving before anything is asked: still a patch. ]]
+	escorted[1].n = 12
 
-	check("and the resend puts her right", seen(alice, 1, "n") == 11 and holds(alice, 1) ~= nil)
+	local besideShort = turn()
+
+	equals("a subject beside it still takes a change", seen(alice, 1, "n"), 12)
+	check(`as {besideShort} bytes of patch, not the {arrival} the channel costs whole`, besideShort < arrival)
+
+	local untilAsked = 0
+
+	while peers[alice].resyncs == before + 1 and untilAsked < 2 * window do
+		turn()
+		untilAsked += 1
+	end
+
+	equals("the subject is asked about when the gap passes", peers[alice].resyncs, before + 2)
+	check(`inside one window: {untilAsked} frames of {window}`, untilAsked <= window)
+
+	for _ = 1, 2 * window do
+		turn()
+	end
+
+	check("and the resend puts her right", seen(alice, 1, "n") == 12 and holds(alice, 1) ~= nil)
+	equals("with nothing for a subject the server never had", holds(alice, 9), nil)
+
+	--[[ The answer held nothing for the subject, because the server never had one — so the gap
+	     passes again with nothing owed, and is not an ask. ]]
+	for _ = 1, 6 * window do
+		turn()
+	end
+
+	equals("and nothing more is asked", peers[alice].resyncs, before + 2)
 
 	--[[
 		The server's side of it, which is that there is none. Everything above is the client deciding
@@ -2192,6 +2426,10 @@ do
 		The refusal this must not have cost, through the real tick: the baseline really gone, and a
 		patch that moves only the optional — so the one field the schema requires is left to a value
 		this client no longer holds. Refused, asked for once, and put right by the answer.
+
+		~~Asked for in the frame of the refusal.~~ Asked for when the gap passes (`PLAN-M6` D-18): the
+		refusal costs the subject, the empty subjects beside it stay held throughout, and the one ask
+		is `tick`'s.
 	]]
 	suite.failing()
 
@@ -2205,10 +2443,25 @@ do
 		"for want of a baseline",
 		refusals[1] ~= nil and string.find(refusals[1].reason, "no baseline", 1, true) ~= nil
 	)
-	equals("and the channel is asked for, once", peers[alice].resyncs, 1)
+	equals(
+		"~~and the channel is asked for, once~~ and the channel is not given up for it",
+		peers[alice].resyncs,
+		0
+	)
+	check("the empty subject beside it is still held", peers[alice].baselines.of(nil, sparse, 1) ~= nil)
 	equals("without the patch reaching the game half-merged", inside(alice, 2), 7)
 
-	for _ = 1, 2 * window do
+	local sparseWait = 0
+
+	while peers[alice].resyncs == 0 and sparseWait < 2 * window do
+		turn()
+		sparseWait += 1
+	end
+
+	equals("the channel is asked for, once, when the gap passes", peers[alice].resyncs, 1)
+	check(`inside one window: {sparseWait} frames of {window}`, sparseWait <= window)
+
+	for _ = 1, 6 * window do
 		turn()
 	end
 
@@ -2449,9 +2702,15 @@ do
 	--[[
 		The answer is a change written against nothing, and "nothing" is the server's belief. It is
 		wrong whenever a second ask is honoured after the first answer has landed — and a second ask
-		needs no dishonesty, only a network: the change the server wrote in the frame before the
+		needs no dishonesty, only a network: ~~the change the server wrote in the frame before the
 		first ask reached it arrives at a client that has just cleared its baselines, is refused for
-		want of one, and is asked about.
+		want of one, and is asked about.~~ a subject still lost, or still kept back, when its gap
+		passes is asked about while the first answer is on its way down.
+
+		**Until `PLAN-M6` D-18 the change in flight was itself the second ask**, and this block pinned
+		it as one (`resyncs == 2`). It is refused as before and is not an ask now: it costs its
+		subject, which the first answer is already carrying. The second ask is sent by hand below,
+		as the block above sends one, and what it is honoured with is unchanged.
 
 		The differ, run against nil, called an absent optional unmoved and left its bit clear. Folded
 		into a client that held `tag = 9`, clear is "unchanged", and the tag stayed for as long as
@@ -2486,14 +2745,28 @@ do
 	up(first)
 	up(down(flying))
 
-	equals("a change in flight when the client gave up is refused, and asked about", peers[alice].resyncs, 2)
+	equals(
+		"a change in flight when the client gave up is refused ~~, and asked about~~ and is not a second ask",
+		peers[alice].resyncs,
+		1
+	)
 	equals("for want of a baseline", said("no baseline"), 1)
-	equals("and the second ask is deferred", said("inside the window"), 1)
+	equals("without reaching the game", mirrorOf(alice)[1010].gold, 1)
 
 	whole()
 
 	check("the first answer puts her right", agrees(alice, 1010))
 	equals("with the optional", mirrorOf(alice)[1010].tag, 9)
+	equals("and with the field the refused change carried", mirrorOf(alice)[1010].gold, 2)
+
+	clientOut.resync(channel)
+	up(down({}))
+
+	equals(
+		"~~and the second ask is deferred~~ a second ask inside the window is deferred",
+		said("inside the window"),
+		1
+	)
 
 	closed = 0
 
@@ -2519,7 +2792,89 @@ do
 	)
 	check("which is the value the server has", agrees(alice, 1010))
 	check("on the client that never asked as well", agrees(bob, 1010))
-	equals("with no third ask", peers[alice].resyncs, 2)
+	equals("with no ~~third~~ ask of her own behind the first", peers[alice].resyncs, 1)
+
+	-- A change in flight that moves every required field --------------------------------------
+
+	--[[
+		`PLAN-M6` D-18, the M6 audit's REPL-7. Until it, a reader holding nothing took a change for
+		the whole value if it carried every field the schema *requires*. A patch in flight behind a
+		give-up that happened to move all of them was therefore read as the value, with every
+		optional it left alone absent: the listener was told `tag = nil` for a subject the server
+		has never held without its tag, and kept that until the answer landed — a frame or two, up
+		to `resyncTicks` when the ask is deferred.
+
+		Since D-14 a change written against nothing sets every presence bit, so whole is every bit,
+		and that patch is one bit short of it.
+	]]
+	for _ = 1, window do
+		whole()
+	end
+
+	table.clear(reasons)
+	peers[alice].resyncs = 0
+
+	make(1030, 9)
+	whole()
+
+	equals("another subject with its optional set arrives", mirrorOf(alice)[1030].tag, 9)
+
+	--[[ Every value her listener is handed for the subject, so that one it held for a single frame
+	     is still counted. ]]
+	local handed = 0
+	local withoutTag = 0
+	local plain = channel.handler
+
+	channel.handler = function(subject: number, value: any)
+		if receiving.who == alice and subject == 1030 then
+			handed += 1
+
+			if value ~= nil and value.tag == nil then
+				withoutTag += 1
+			end
+		end
+
+		plain(subject, value)
+	end
+
+	world[1030].hp = 2
+
+	local lostAsk = down(serverTurn(), true)
+
+	equals("a change that does not arrive whole is asked for", peers[alice].resyncs, 1)
+
+	--[[ Every field the schema requires moves, and the optional does not. Written before the ask
+	     arrives, so against the baseline the server still believes in. ]]
+	world[1030].hp = 3
+	world[1030].gold = 3
+	world[1030].pos.x = 3
+	world[1030].pos.y = 3
+
+	local everyRequired = serverTurn()
+
+	up(lostAsk)
+	up(down(everyRequired))
+
+	equals("a patch moving every required field, read against nothing, is refused", said("no baseline"), 1)
+	equals("and her listener is handed nothing by it", handed, 0)
+	equals("so it still has the value the server last gave it", mirrorOf(alice)[1030].hp, 1)
+	equals("optional and all", mirrorOf(alice)[1030].tag, 9)
+	equals("and it is not a second ask", peers[alice].resyncs, 1)
+
+	whole()
+
+	check("the answer puts her right", agrees(alice, 1030))
+	equals("with the optional the server held all along", mirrorOf(alice)[1030].tag, 9)
+	equals("and her listener was never handed the subject without it", withoutTag, 0)
+
+	channel.handler = plain
+
+	--[[ Taken away here, so the block below counts the subjects it makes against its limit. ]]
+	world[1030] = nil
+	visible[1030] = nil
+	whole()
+
+	equals("and the subject leaves like any other", mirrorOf(alice)[1030], nil)
 
 	-- The same, with no resync anywhere: a client past `baselinesPerClient` ---------------------
 
@@ -2573,7 +2928,7 @@ do
 	     mirror, and that is not this section's to count. ]]
 	local remaining = 0
 
-	for _, subject in { 1001, 1002, 1003, 1004, 1010, 1020, 1021 } do
+	for _, subject in { 1001, 1002, 1003, 1004, 1010, 1020, 1021, 1030 } do
 		if mirrorOf(alice)[subject] ~= nil or mirrorOf(bob)[subject] ~= nil then
 			remaining += 1
 		end
@@ -2582,6 +2937,703 @@ do
 	equals("and every subject this section made leaves both clients", remaining, 0)
 
 	stop()
+	Config.reset()
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A change that costs its subject and not its channel
+-- ---------------------------------------------------------------------------------------------
+
+--[[ One frame of both ends for a channel with a tick of its own, in the order `Driver` runs it — the
+     escort section's `turn`, with what is on its way to alice handed to `alter` first, the way a
+     network or a streaming radius would have altered it. Returns the bytes that reached her. ]]
+local function turnOf(
+	replicate: () -> (),
+	alter: (packed: buffer, instances: { unknown }) -> (buffer, { unknown })
+): number
+	serverIn.tick()
+	replicate()
+	serverOut.flush()
+
+	local bytes = 0
+
+	table.clear(carried)
+	table.move(toClient, 1, #toClient, 1, carried)
+	table.clear(toClient)
+
+	for _, sent in carried do
+		local peer = peers[sent.to]
+
+		if peer then
+			local packed: buffer, instances: { unknown } = sent.packed, sent.instances
+
+			if peer.who == alice then
+				packed, instances = alter(packed, instances)
+				bytes += buffer.len(packed)
+			end
+
+			receiving = peer
+			peer.inbound.receive(packed, instances, nil)
+		end
+	end
+
+	for _, who in { alice, bob } do
+		receiving = peers[who]
+		peers[who].inbound.tick()
+	end
+
+	clientOut.flush()
+
+	table.clear(carried)
+	table.move(toServer, 1, #toServer, 1, carried)
+	table.clear(toServer)
+
+	for _, sent in carried do
+		serverIn.receive(sent.packed, sent.instances, alice)
+	end
+
+	return bytes
+end
+
+suite.failing()
+
+do
+	--[[
+		`PLAN-M6` D-18, the M6 audit's REPL-3: the D-12 section's shape with the **subject** unseen.
+
+		A change is a subject and then a value, and a subject that is an Instance this client does
+		not have arrives as nil. There is no key to keep the change under, so it was refused, and a
+		refused change cost the channel: every frame the unseen part moved, the client cleared every
+		baseline it held, asked, and then refused the patches for the parts it *could* see, for
+		having nothing to fold them into. Measured on the code as it was: 290 of 300 frames behind
+		on those parts and about nine asks a frame, wherever in the batch the unseen one fell.
+
+		Three parts, every one moving every frame, one of them out of alice's sight. Bob sees all
+		three and is the control.
+	]]
+	Observer.reset()
+
+	--[[ The console is kept, not silenced: one line per channel and stage is what the repeat
+	     suppression promises, and a refusal a frame for as long as a part is out of range is the
+	     traffic that would break it. ]]
+	local lines: { string } = {}
+
+	Observer.setSink(function(line: string)
+		table.insert(lines, line)
+	end)
+
+	--[[ The reason and the stage, copied out: the record an observer is handed is the one shared
+	     record, overwritten by the next refusal. ]]
+	local reasons: { string } = {}
+	local stages: { string } = {}
+	local stop = Observer.observe(function(rejection)
+		table.insert(reasons, rejection.reason)
+		table.insert(stages, rejection.stage)
+	end)
+
+	local function said(fragment: string): number
+		local count = 0
+
+		for _, reason in reasons do
+			if string.find(reason, fragment, 1, true) then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	--[[ `CLAUDE.md` §9, count it: a reason built per packet differs per packet. ]]
+	local function distinct(): number
+		local seen: { [string]: boolean } = {}
+		local count = 0
+
+		for _, reason in reasons do
+			if not seen[reason] then
+				seen[reason] = true
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	local window = 8
+	local widest = 64 * window
+
+	Config.configure({ limits = { resyncTicks = window } })
+
+	local near = harness.instance("near")
+	local far = harness.instance("far")
+	local other = harness.instance("other")
+
+	--[[ What does not reach alice. ]]
+	local hidden: { [any]: boolean } = { [far] = true }
+
+	local got: { [any]: { [any]: any } } = { [alice] = {}, [bob] = {} }
+
+	--[[ How often alice's listener was handed, for the far part, a value the server did not hold at
+	     that moment. Nothing in this rig is in flight when a frame ends, so anything else is a
+	     change folded into the wrong thing. ]]
+	local untrue = 0
+
+	parts.handler = function(subject: any, value: any)
+		got[receiving.who][subject] = value
+
+		if receiving.who == alice and subject == far and value ~= nil then
+			local truth = parted[far]
+
+			if truth == nil or truth.n ~= value.n or truth.m ~= value.m or truth.tag ~= value.tag then
+				untrue += 1
+			end
+		end
+	end
+
+	local partsTick = Tick.new({
+		outbound = serverOut,
+		baselines = serverBaselines,
+		roster = roster,
+		channels = function()
+			return { parts }
+		end,
+	})
+
+	--[[ As Roblox delivers it: nil at the index of what she cannot see, and the entries behind it
+	     where they were written (`WIRE-FORMAT.md` §5, row 5). ]]
+	local function streamed(packed: buffer, instances: { unknown }): (buffer, { unknown })
+		local arrived: { unknown } = {}
+
+		for index, instance in instances do
+			if not hidden[instance] then
+				arrived[index] = instance
+			end
+		end
+
+		return packed, arrived
+	end
+
+	local function turn(): number
+		return turnOf(partsTick, streamed)
+	end
+
+	local function tracks(who: any, part: any): boolean
+		local truth = parted[part]
+		local seen = got[who][part]
+
+		if truth == nil or seen == nil then
+			return truth == seen
+		end
+
+		return truth.n == seen.n and truth.m == seen.m and truth.tag == seen.tag
+	end
+
+	local function holds(part: any): any
+		return peers[alice].baselines.of(nil, parts, part)
+	end
+
+	local step = 0
+
+	--[[ Every part moves its one field. `m` is required and at rest, so each of these is a patch
+	     that is not a whole value. ]]
+	local function move()
+		step += 1
+
+		for _, value in parted do
+			value.n = step % 200
+		end
+	end
+
+	parted[near] = { n = 1, m = 5, tag = nil }
+	parted[far] = { n = 2, m = 5, tag = 7 }
+	parted[other] = { n = 3, m = 5, tag = nil }
+
+	peers[alice].resyncs = 0
+
+	local arrival = turn()
+
+	check(
+		"the client that sees every part is sent all three",
+		got[bob][far] ~= nil and tracks(bob, near) and tracks(bob, far) and tracks(bob, other)
+	)
+	check(
+		"the one that cannot is told the two parts she can see",
+		got[alice][near] ~= nil and tracks(alice, near) and got[alice][other] ~= nil and tracks(alice, other)
+	)
+	equals("and nothing for the part she cannot", got[alice][far], nil)
+	check("she holds a baseline for each of the two", holds(near) ~= nil and holds(other) ~= nil)
+	equals("it is said once", #reasons, 1)
+	equals("at parse", stages[1], "parse")
+	check(
+		"as a missing instance, and as the subject",
+		reasons[1] ~= nil
+			and string.find(reasons[1], "missing instance", 1, true) == 1
+			and string.find(reasons[1], "subject", 1, true) ~= nil
+	)
+	equals("and the channel is not given up for it", peers[alice].resyncs, 0)
+
+	--[[
+		Forty windows with all three moving, which is the measurement. The two she can see take a
+		patch every frame; the third is stepped over every frame; and the only reason to ask is that
+		the part may have arrived since, at the gap D-12 uses — 1, 2, 4, 8 and 16 windows is five
+		asks inside forty.
+	]]
+	local periods = 40
+	local behind = 0
+	local resent = 0
+
+	for _ = 1, periods * window do
+		move()
+		resent += turn()
+
+		if not (tracks(alice, near) and tracks(alice, other)) then
+			behind += 1
+		end
+	end
+
+	local asked = peers[alice].resyncs
+
+	equals(`in {periods * window} frames the two parts she can see are never behind`, behind, 0)
+	equals(`and {periods} windows are five asks, not one a frame`, asked, 5)
+	check(
+		`for {resent} bytes down, where five resends and a patch a frame for two parts is the most it can be`,
+		resent < (periods * window + 5) * arrival
+	)
+	equals("the part she cannot see never reaches her listener", got[alice][far], nil)
+	equals("and is never held", holds(far), nil)
+	check("while the client that sees it was never behind on it", tracks(bob, far))
+	equals(`one refusal a frame, {#reasons} of them`, #reasons, 1 + periods * window)
+	equals("every one saying the same thing", distinct(), 1)
+	equals(
+		"and the console said it as often as it says anything, not once a frame",
+		#lines,
+		Config.limitOf("repeatsPerDiagnostic")
+	)
+
+	--[[ And the gap stops growing, as it does for a subject kept back. ]]
+	for _ = 1, 160 * window do
+		move()
+		turn()
+	end
+
+	equals("a hundred and sixty more windows are three more asks", peers[alice].resyncs - asked, 3)
+
+	--[[
+		The part streams in. Its changes can be read now, and each is a patch against nothing: it
+		meets D-18's rule and is refused, where before the rule a patch moving every required field
+		would have been taken for the part's value. The next ask is what brings it, whole.
+	]]
+	hidden[far] = nil
+
+	local before = peers[alice].resyncs
+	local patched = said("no baseline")
+	local waited = 0
+
+	while got[alice][far] == nil and waited <= widest do
+		move()
+		turn()
+		waited += 1
+	end
+
+	check("a part that arrives later is found by the next ask", got[alice][far] ~= nil and tracks(alice, far))
+	equals(
+		"whole: with the field no patch has carried",
+		if got[alice][far] then got[alice][far].m else nil,
+		5
+	)
+	equals("and the optional", if got[alice][far] then got[alice][far].tag else nil, 7)
+	equals("for one ask", peers[alice].resyncs, before + 1)
+	check(`inside the widest gap: {waited} frames of {widest}`, waited <= widest)
+	check(
+		"the patches that reached her before it were refused for want of a baseline",
+		said("no baseline") > patched
+	)
+	equals("so her listener was never handed a value the server did not hold", untrue, 0)
+
+	suite.passing()
+
+	before = peers[alice].resyncs
+	behind = 0
+
+	for _ = 1, 3 * widest do
+		move()
+		turn()
+
+		if not (tracks(alice, near) and tracks(alice, far) and tracks(alice, other)) then
+			behind += 1
+		end
+	end
+
+	equals("with every part in sight nothing more is asked", peers[alice].resyncs, before)
+	equals("and none of the three is ever behind", behind, 0)
+
+	suite.failing()
+
+	--[[
+		Out of sight again — **from a value she holds**, which the first half of this section cannot
+		reach and which is the half that could go wrong quietly.
+
+		The change she misses moves the server's copy on, and she cannot tell which subject it was
+		for. Left alone, the baseline she holds under that part is now a value the server no longer
+		believes she has, and the first patch after the part streams back in is folded into it: `m`
+		still 5 beside the new `tag`, handed to her listener, with nothing refused. So what she holds
+		under an Instance she no longer has is dropped when a change goes unread (`Inbound`'s
+		`sweep`), and that patch finds nothing to be folded into.
+	]]
+	hidden[far] = true
+	peers[alice].gone[far] = true
+
+	local last = got[alice][far]
+
+	parted[far].m = 9
+	turn()
+
+	equals("a part she held and can no longer see is not held any more", holds(far), nil)
+	check("the two beside it still are", holds(near) ~= nil and holds(other) ~= nil)
+	check("and her listener keeps what it was last handed", got[alice][far] == last)
+
+	for _ = 1, 3 do
+		move()
+		turn()
+	end
+
+	check("the two beside it take their patches meanwhile", tracks(alice, near) and tracks(alice, other))
+
+	hidden[far] = nil
+	peers[alice].gone[far] = nil
+	patched = said("no baseline")
+
+	parted[far].tag = 8
+	turn()
+
+	equals("a patch after it comes back is refused for want of a baseline", said("no baseline"), patched + 1)
+	check("and not folded into the value she had when it left", got[alice][far] == last)
+
+	waited = 0
+
+	while not tracks(alice, far) and waited <= widest do
+		turn()
+		waited += 1
+	end
+
+	check(`the next ask brings it whole, {waited} frames on`, tracks(alice, far))
+	equals(
+		"with the field that moved while it was out of sight",
+		if got[alice][far] then got[alice][far].m else nil,
+		9
+	)
+	equals("and her listener was still never handed a value the server did not hold", untrue, 0)
+
+	stop()
+	parts.handler = nil
+	parted[near] = nil
+	parted[far] = nil
+	parted[other] = nil
+	turn()
+	Config.reset()
+	Observer.reset()
+end
+
+do
+	--[[
+		`PLAN-M6` D-18, the M6 audit's REPL-2: **a value the reader refuses, on one subject of
+		twenty.**
+
+		The audit's was a vector with a NaN in it, which the writer sent and the reader would not
+		take. The client refused the change and gave the channel up; the server resent all twenty;
+		the value was still that value. The nineteen subjects beside it were cleared and re-delivered
+		on every resend, their patches refused in between for want of a baseline — 290 of 300 frames
+		behind and nineteen asks a frame, measured, for every client, for as long as the value stayed.
+
+		Which values a writer still lets through is the codec's half. This is the other half, and it
+		is written not to wait on that one: the value is made unreadable *on its way to alice* — the
+		fourth pattern of an enum with three variants, which no writer emits — so it holds for
+		anything a reader refuses, whatever the reason and whoever is at fault.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local reasons: { string } = {}
+	local stop = Observer.observe(function(rejection)
+		table.insert(reasons, rejection.reason)
+	end)
+
+	local function said(fragment: string): number
+		local count = 0
+
+		for _, reason in reasons do
+			if string.find(reason, fragment, 1, true) then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	local function distinct(): number
+		local seen: { [string]: boolean } = {}
+		local count = 0
+
+		for _, reason in reasons do
+			if not seen[reason] then
+				seen[reason] = true
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	local window = 8
+	local widest = 64 * window
+
+	Config.configure({ limits = { resyncTicks = window } })
+
+	local SUBJECTS = 20
+	local BAD = 7
+
+	--[[ Four bytes nothing else in a batch of these holds. `kind` is two bits of the flag byte in
+	     front of them (`0x30`), so setting both names the variant that does not exist. ]]
+	local SENTINEL = 0xDEADBEEF
+
+	local spoiling = true
+	local spoiled = 0
+
+	local function spoil(packed: buffer, instances: { unknown }): (buffer, { unknown })
+		if not spoiling then
+			return packed, instances
+		end
+
+		local length = buffer.len(packed)
+
+		for at = 1, length - 4 do
+			if buffer.readu32(packed, at) == SENTINEL then
+				local copy = buffer.create(length)
+
+				buffer.copy(copy, 0, packed)
+				buffer.writeu8(copy, at - 1, bit32.bor(buffer.readu8(copy, at - 1), 0x30))
+				spoiled += 1
+				return copy, instances
+			end
+		end
+
+		return packed, instances
+	end
+
+	local got: { [any]: { [number]: any } } = { [alice] = {}, [bob] = {} }
+	local handed = 0
+
+	codes.handler = function(subject: number, value: any)
+		got[receiving.who][subject] = value
+
+		if receiving.who == alice and subject == BAD then
+			handed += 1
+		end
+	end
+
+	local codesTick = Tick.new({
+		outbound = serverOut,
+		baselines = serverBaselines,
+		roster = roster,
+		channels = function()
+			return { codes }
+		end,
+	})
+
+	local function turn(): number
+		return turnOf(codesTick, spoil)
+	end
+
+	local function tracks(who: any, subject: number): boolean
+		local truth = coded[subject]
+		local seen = got[who][subject]
+
+		if truth == nil or seen == nil then
+			return truth == seen
+		end
+
+		return truth.code == seen.code and truth.kind == seen.kind and truth.n == seen.n and truth.k == seen.k
+	end
+
+	--[[ How many of the nineteen alice can read she does not have as the server has them. ]]
+	local function astray(): number
+		local count = 0
+
+		for subject = 1, SUBJECTS do
+			if subject ~= BAD and not (got[alice][subject] ~= nil and tracks(alice, subject)) then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	local function holds(subject: number): any
+		return peers[alice].baselines.of(nil, codes, subject)
+	end
+
+	local step = 0
+
+	--[[ Every subject moves `n`. `k` is required and at rest, so each of these is a patch that is
+	     not a whole value — and none of them carries `code`, so none of them is spoiled. ]]
+	local function move()
+		step += 1
+
+		for _, value in coded do
+			value.n = step % 200
+		end
+	end
+
+	for subject = 1, SUBJECTS do
+		coded[subject] = { code = subject, kind = "a", n = 0, k = 5 }
+	end
+
+	coded[BAD].code = SENTINEL
+
+	peers[alice].resyncs = 0
+
+	local arrival = turn()
+
+	equals("the value was found on its way to her", spoiled, 1)
+	equals("one refusal", #reasons, 1)
+	check("for the value", reasons[1] ~= nil and string.find(reasons[1], "enum", 1, true) ~= nil)
+	equals("the nineteen subjects beside it arrive, in front of it and behind", astray(), 0)
+	equals("the one she cannot read does not", got[alice][BAD], nil)
+	equals("and is not held", holds(BAD), nil)
+	check("while the subjects either side of it are", holds(BAD - 1) ~= nil and holds(BAD + 1) ~= nil)
+	equals("and the channel is not given up for it", peers[alice].resyncs, 0)
+	check("the client whose copy nothing touched has all twenty", got[bob][BAD] ~= nil and tracks(bob, BAD))
+
+	--[[
+		Forty windows with all twenty moving. The nineteen take a patch a frame. The twentieth's
+		patches are readable — they do not carry the field that is spoiled — and are refused for
+		want of a baseline, which costs nothing more. The channel is asked for at the doubling gap,
+		and each answer carries the value she still cannot read.
+	]]
+	local periods = 40
+	local behind = 0
+	local resent = 0
+
+	for _ = 1, periods * window do
+		move()
+		resent += turn()
+		behind += astray()
+	end
+
+	local asked = peers[alice].resyncs
+
+	equals(`in {periods * window} frames none of the nineteen is ever behind`, behind, 0)
+	equals(`and {periods} windows are five asks, not nineteen a frame`, asked, 5)
+	equals("each answered with the value she still cannot read", spoiled, 1 + asked)
+	check(
+		`for {resent} bytes down, where six resends and a patch a frame is the most it can be`,
+		resent < (periods * window + 6) * arrival
+	)
+	equals("which never reaches her listener", handed, 0)
+	equals("or her baselines", holds(BAD), nil)
+	equals("refused every time it was sent whole", said("enum"), 1 + asked)
+	equals(
+		"and every patch to it between, for want of a baseline",
+		said("no baseline"),
+		periods * window - asked
+	)
+	equals("which is two things said, however often", distinct(), 2)
+	check("the client that can read it was never behind", tracks(bob, BAD))
+
+	suite.passing()
+
+	--[[ The value becomes one she can read — the game put a number where the NaN was. Nothing on
+	     the wire says so, and the next ask is what finds it. ]]
+	spoiling = false
+
+	local before = peers[alice].resyncs
+	local waited = 0
+
+	while got[alice][BAD] == nil and waited <= widest do
+		move()
+		turn()
+		waited += 1
+	end
+
+	check(
+		"a value she can read again is found by the next ask",
+		got[alice][BAD] ~= nil and tracks(alice, BAD)
+	)
+	equals("for one ask", peers[alice].resyncs, before + 1)
+	check(`inside the widest gap: {waited} frames of {widest}`, waited <= widest)
+	equals("handed to her listener once, whole", handed, 1)
+	check("and held", holds(BAD) ~= nil)
+
+	behind = 0
+
+	for _ = 1, 2 * widest do
+		move()
+		turn()
+		behind += astray()
+
+		if not tracks(alice, BAD) then
+			behind += 1
+		end
+	end
+
+	equals("after which nothing more is asked", peers[alice].resyncs, before + 1)
+	equals("and all twenty keep up", behind, 0)
+
+	suite.failing()
+
+	--[[
+		The one refused value that still costs the channel: under a subject no table can be keyed by.
+		A float subject can decode to NaN, and marking NaN as lost is an assignment Luau raises on —
+		in the read phase, over a peer's bytes. There is nothing held under such a subject and no
+		way to say which it was, so it is the channel that is asked for, at once, as before D-18.
+
+		The subject's reader is stood in for here rather than a float subject declared, because
+		which kinds a subject may be is `PLAN-M6` D-17's to decide and this is only about what
+		`Inbound` does with one.
+	]]
+	local realSubject = codes.subjectCodec
+	local standIn = table.clone(realSubject)
+
+	standIn.read = function(): (any, string?)
+		realSubject.read()
+		return 0 / 0, nil
+	end
+
+	Buffer.take()
+	Buffer.load(nil)
+	Batch.writeChange(codes, BAD, nil, { code = SENTINEL, kind = "a", n = 1, k = 5 })
+
+	spoiling = true
+
+	local unkeyed = spoil((Buffer.take()), {})
+
+	spoiling = false
+	table.clear(reasons)
+	before = peers[alice].resyncs
+	codes.subjectCodec = standIn
+	receiving = peers[alice]
+	peers[alice].inbound.receive(unkeyed, {}, nil)
+	codes.subjectCodec = realSubject
+
+	equals("a refused value under a subject that is NaN is one refusal", #reasons, 1)
+	check("for the value, not a raise in the read phase", said("enum") == 1 and said("raised") == 0)
+	equals("and costs the channel, there being no subject to pin it on", peers[alice].resyncs, before + 1)
+
+	turn()
+	turn()
+
+	equals("which the answer puts right", astray(), 0)
+
+	suite.passing()
+
+	stop()
+	codes.handler = nil
+
+	for subject = 1, SUBJECTS do
+		coded[subject] = nil
+	end
+
+	turn()
 	Config.reset()
 	Observer.reset()
 end
