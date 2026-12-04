@@ -38,6 +38,85 @@ local Driver = {}
 
 --[=[
 	@within Driver
+	@function opening
+	@param isServer boolean
+	@param outbound Outbound -- where a client's hello is written
+	@return () -> () -- run before every send and every receive
+	@private
+
+	Builds the step that opens the wire: it fixes the numbering, then on the server runs every
+	policy's server stage, and on a client says hello — once for each protocol, whoever sealed it.
+
+	Separate from [Driver.install] because that one needs real remotes and this needs none, which is
+	what lets the handshake's first step be tested without Studio.
+]=]
+function Driver.opening(isServer: boolean, outbound: Outbound.Outbound): () -> ()
+	--[[
+		Ids cannot be assigned until every namespace has been declared, because an id depends on
+		every other channel in the program (`docs/WIRE-FORMAT.md` §3). The first send is the latest
+		moment that can be deferred to, and one call per send is what deferring costs.
+
+		The receive path seals through `Namespace.channelById` for the same reason.
+	]]
+	if isServer then
+		--[[
+			After the seal, and on the server only: every policy's server stage, once. Asked on
+			every send and receive because `Namespace.protocol()` seals too, from a game that prints
+			its hash before its first packet, and a seal that ran there must not leave the stages
+			unrun; the second and every later call is one boolean (`PLAN-M5` D-5).
+
+			The server does not announce unprompted, because at install there is nobody to announce
+			to. It answers on a mismatch instead (`src/api/Protocol.luau`).
+		]]
+		return function()
+			Namespace.seal()
+			Namespace.runStages()
+		end
+	end
+
+	--[[
+		The protocol this client has said hello for. A hello is owed whenever that is not the
+		current one, and it is asked of the protocol itself rather than of who sealed it.
+
+		~~The hello went out in the branch that found the numbering unsealed and sealed it.~~ That
+		tied it to the seal, and this function is not the only thing that seals: `nw.protocol()` and
+		`nw.signature()` do, so a client that printed its hash before its first packet was found
+		sealed here and never said hello. The server then had nothing to compare, refused nothing,
+		and read a stale client's payloads as its own schemas said — with one field `t.u8` on the
+		server and `t.i8` on the client, every packet of the first batch refused at `protocol` when
+		the client was left alone, and after a single `nw.protocol()` none refused and -1, -2, -3
+		delivered as 127, 126, 125 (issue #10; `tests/protocol_runtime.luau` runs both).
+
+		The table and not a flag, compared by identity: `Namespace.reset()` drops the protocol and
+		the next seal builds another, so what is remembered here cannot outlive what it was true of.
+		A flag of this driver's own did exactly that once — a "sealed" that stayed true across a
+		reset left every namespace declared after it unnumbered, found writing the Studio half of
+		the suite (`PLAN-M4-BUG` phase 6). Not the hash either: the same declarations after a reset
+		are a new protocol to a peer that was told nothing about the old one going away.
+	]]
+	local greeted: Namespace.Protocol? = nil
+
+	return function()
+		local protocol = Namespace.seal()
+
+		if greeted == protocol then
+			return
+		end
+
+		greeted = protocol
+
+		--[[
+			Here, before anything else this peer will send for this protocol. Being first in the
+			buffer is what makes the hash the first packet of the first batch — so a server that
+			disagrees can refuse the rest of that same batch rather than accepting one batch of
+			payloads that decode as the wrong channels.
+		]]
+		outbound.hello(Outbound.SERVER, protocol.hash, protocol.namespaces)
+	end
+end
+
+--[=[
+	@within Driver
 	@function install
 
 	Builds the transport and installs it. Called once, from `src/netweave.luau`, and only inside a
@@ -141,56 +220,9 @@ function Driver.install()
 		})
 		else nil
 
-	--[[
-		Ids cannot be assigned until every namespace has been declared, because an id depends on
-		every other channel in the program (`docs/WIRE-FORMAT.md` §3). The first send is the latest
-		moment that can be deferred to, and one branch per send is what deferring costs.
-
-		The receive path seals through `Namespace.channelById` for the same reason.
-	]]
-	--[[
-		Asked of `Namespace` rather than remembered here. A flag of this driver's own stayed true
-		across `Namespace.reset()`, so a suite that had sent one packet through the real transport
-		left every namespace declared after it unsealed and unnumbered — found writing the Studio
-		half of the suite, where the benchmark declares its channels after the tests have run
-		(`PLAN-M4-BUG` phase 6).
-	]]
-	local function ensure()
-		--[[ After the seal, and on the server only: every policy's server stage, once. Asked on
-		     every send and receive because `Namespace.protocol()` seals too, from a game that
-		     prints its hash before its first packet, and a seal that ran there must not leave the
-		     stages unrun; the second and every later call is one boolean (`PLAN-M5` D-5). ]]
-		if Namespace.sealed() then
-			if isServer then
-				Namespace.runStages()
-			end
-
-			return
-		end
-
-		Namespace.seal()
-
-		if isServer then
-			Namespace.runStages()
-		end
-
-		--[[
-			The client's hello goes out here, the moment the protocol is real and before anything
-			else this peer will ever send.
-
-			`ensure` is the only place that knows when the numbering is fixed, and being first in the
-			buffer is what makes the hash the first packet of the first batch — so a server that
-			disagrees can refuse the rest of that same batch rather than accepting one batch of
-			payloads that decode as the wrong channels.
-
-			The server does not announce unprompted, because at install there is nobody to announce
-			to. It answers on a mismatch instead (`src/api/Protocol.luau`).
-		]]
-		if not isServer then
-			local protocol = Namespace.protocol()
-			outbound.hello(Outbound.SERVER, protocol.hash, protocol.namespaces)
-		end
-	end
+	--[[ Built by a function of its own so that the one decision in it, when a client says hello,
+	     runs under lune, where `install` cannot (`tests/protocol_runtime.luau`). ]]
+	local ensure = Driver.opening(isServer, outbound)
 
 	--[[ Sealing on the way in as well as on the way out. A client that only listens never sends, so
 	     `ensure` would never run and its hello would never leave — and a listen-only client on a

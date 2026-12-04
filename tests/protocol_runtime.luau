@@ -14,11 +14,15 @@
 
 local Batch = require("../src/transport/Batch")
 local Buffer = require("../src/codec/Buffer")
+local Driver = require("../src/transport/Driver")
 local Inbound = require("../src/transport/Inbound")
 local Ir = require("../src/codec/Ir")
+local Link = require("../src/transport/Link")
 local Namespace = require("../src/api/Namespace")
 local Observer = require("../src/api/Observer")
+local Outbound = require("../src/transport/Outbound")
 local Protocol = require("../src/api/Protocol")
+local Recipients = require("../src/transport/Recipients")
 local nw = require("../src/netweave")
 local t = require("../src/types")
 
@@ -1172,6 +1176,462 @@ do
 
 	Ping.handler = nil
 	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- The client's hello is owed to the protocol, not to whoever sealed it (issue #10)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	`Driver.opening` is the step the real driver runs before every send and every receive, built
+	here over a real `Outbound` and a link that keeps what it is handed — so what is asserted is the
+	first batch's bytes, read back the way a server reads them.
+
+	The defect: the hello went out from the call that *sealed*, and `nw.protocol()` and
+	`nw.signature()` seal too. A client that printed its hash before its first packet was found
+	sealed and never said hello, so a server on another build had nothing to refuse it by.
+
+	Confirmed to fail against the pre-fix code by putting the old body back inside `Driver.opening`
+	— return when `Namespace.sealed()`, greet only in the call that sealed — and running this file:
+	fourteen assertions, every one of them in a case where something other than the step sealed.
+	The first batch read `deliver` where `hello digest deliver` was expected, a sealed listen-only
+	client sent nothing at all, and end to end the server reported nothing and handed its handler
+	127, 126, 125 where the client had sent -1, -2, -3. The controls — an untouched client, the
+	second batch, the server — passed before and after, which is what makes them controls.
+]]
+
+type Frame = { reliable: boolean, packed: buffer }
+
+local function wireInto(frames: { Frame }): Link.Link
+	return {
+		send = function(reliable, _destination, packed, _instances)
+			table.insert(frames, { reliable = reliable, packed = packed })
+		end,
+
+		sendAll = function(reliable, packed, _instances)
+			table.insert(frames, { reliable = reliable, packed = packed })
+		end,
+
+		receive = function() end,
+	}
+end
+
+local nobody: Recipients.Roster = {
+	all = function()
+		return {}
+	end,
+
+	owner = function(subject: any): any?
+		return subject
+	end,
+
+	within = function(_subject: any, _studs: number, _out: { any }): number
+		return 0
+	end,
+}
+
+--[[ One endpoint of the real driver, as far as its first step: the outbound, what it put on the
+     wire, and the step. A send is `open()` and then a push, which is what `Driver.install` does. ]]
+local function endpointOf(isServer: boolean): ({ Frame }, Outbound.Outbound, () -> ())
+	local frames: { Frame } = {}
+	local outbound = Outbound.new(wireInto(frames), nobody)
+
+	return frames, outbound, Driver.opening(isServer, outbound)
+end
+
+--[[ A batch, as the packets a reader finds in it, in order. The digest is recorded rather than
+     decoded: it rides beside every hello, and here it only has to be seen to be there. ]]
+local function packetsOf(packed: buffer): { Record }
+	local record: { Record } = {}
+	local sink = sinkOf(record)
+
+	sink.resolve = Namespace.channelById
+	sink.digest = function()
+		table.insert(record, { kind = "digest", value = 0 })
+	end
+
+	Batch.read(packed, nil, sink)
+
+	return record
+end
+
+local function kindsOf(packed: buffer): string
+	local kinds: { string } = {}
+
+	for _, packet in packetsOf(packed) do
+		table.insert(kinds, packet.kind)
+	end
+
+	return table.concat(kinds, " ")
+end
+
+local function declareShot(name: string): any
+	return Namespace.declare(name, {
+		shot = nw.signal({ data = t.struct({ seq = t.u8 }), rate = 100 }),
+	}).channels.shot
+end
+
+do
+	--[[ The control: a client nothing sealed before its first send. This passed before the fix and
+	     is what every case below has to look like. ]]
+	Namespace.reset()
+
+	local shot = declareShot("greet")
+	local frames, outbound, open = endpointOf(false)
+
+	open()
+	outbound.push(shot, Outbound.SERVER, { seq = 1 })
+	outbound.flush()
+
+	equals("an untouched client's first send is one batch", #frames, 1)
+	check("on the reliable remote", frames[1].reliable)
+	equals("opening with its hello and digest", kindsOf(frames[1].packed), "hello digest deliver")
+	equals("carrying this build's hash", packetsOf(frames[1].packed)[1].value, Namespace.protocol().hash)
+end
+
+do
+	--[[ The regression, both ways in: each public call seals, and the first batch behind either
+	     still has to open with the hello. ]]
+	local sealers: { [string]: () -> () } = {
+		["nw.protocol()"] = function()
+			nw.protocol()
+		end,
+
+		["nw.signature()"] = function()
+			nw.signature()
+		end,
+	}
+
+	for name, sealFirst in sealers do
+		Namespace.reset()
+
+		local shot = declareShot("greet")
+		local frames, outbound, open = endpointOf(false)
+
+		sealFirst()
+		check(`{name} seals`, Namespace.sealed())
+
+		open()
+		outbound.push(shot, Outbound.SERVER, { seq = 2 })
+		outbound.flush()
+
+		equals(`a client that called {name} first still sends one batch`, #frames, 1)
+		check(`{name} first: on the reliable remote`, #frames >= 1 and frames[1].reliable)
+		equals(
+			`{name} first: the first reliable batch opens with the hello`,
+			if frames[1] then kindsOf(frames[1].packed) else "",
+			"hello digest deliver"
+		)
+		equals(
+			`{name} first: and the hello carries the hash that call returned`,
+			if frames[1] then packetsOf(frames[1].packed)[1].value else nil,
+			Namespace.protocol().hash
+		)
+	end
+end
+
+do
+	--[[ A client that only listens. Its hello leaves on the first batch to *arrive*, where the driver
+	     runs the same step, and a `nw.protocol()` before that must not have spent it. ]]
+	Namespace.reset()
+	declareShot("greet")
+
+	local frames, outbound, open = endpointOf(false)
+
+	nw.protocol()
+	open()
+	outbound.flush()
+
+	equals("a sealed listen-only client greets on its first receive", #frames, 1)
+	equals(
+		"with the hello and nothing else",
+		if frames[1] then kindsOf(frames[1].packed) else "",
+		"hello digest"
+	)
+end
+
+do
+	--[[ Once per protocol, and again for the next one: a reset is a new protocol to greet for,
+	     whether the declarations behind it are the same or not, and whoever seals it. ]]
+	Namespace.reset()
+
+	local shot = declareShot("greet")
+	local frames, outbound, open = endpointOf(false)
+
+	nw.protocol()
+
+	open()
+	outbound.push(shot, Outbound.SERVER, { seq = 1 })
+	outbound.flush()
+
+	local first = Namespace.protocol().hash
+
+	equals("the first batch greets", kindsOf(frames[1].packed), "hello digest deliver")
+
+	--[[ Every later send and receive, and a game asking for its hash again in between. ]]
+	for seq = 2, 4 do
+		nw.protocol()
+		nw.signature()
+		open()
+		open()
+		outbound.push(shot, Outbound.SERVER, { seq = seq })
+		outbound.flush()
+	end
+
+	equals("three more sends are three more batches", #frames, 4)
+
+	for index = 2, 4 do
+		equals(`batch {index} does not greet a second time`, kindsOf(frames[index].packed), "deliver")
+	end
+
+	--[[ The same declarations again. Sealed by the step itself this time. ]]
+	Namespace.reset()
+	shot = declareShot("greet")
+
+	open()
+	outbound.push(shot, Outbound.SERVER, { seq = 5 })
+	outbound.flush()
+
+	equals("after a reset the next protocol greets again", kindsOf(frames[5].packed), "hello digest deliver")
+	equals("with the same hash for the same declarations", packetsOf(frames[5].packed)[1].value, first)
+
+	open()
+	outbound.push(shot, Outbound.SERVER, { seq = 6 })
+	outbound.flush()
+
+	equals("and once for that one too", kindsOf(frames[6].packed), "deliver")
+
+	--[[ Other declarations, sealed by `nw.protocol()` before the step sees them: the two things the
+	     old driver could not do at once. ]]
+	Namespace.reset()
+
+	local wider = Namespace.declare("greet", {
+		shot = nw.signal({ data = t.struct({ seq = t.u16 }), rate = 100 }),
+	}).channels.shot
+
+	local second = nw.protocol().hash
+
+	differs("the second protocol is another one", second, first)
+
+	open()
+	outbound.push(wider, Outbound.SERVER, { seq = 7 })
+	outbound.flush()
+
+	equals(
+		"a protocol sealed by nw.protocol() after a reset greets",
+		kindsOf(frames[7].packed),
+		"hello digest deliver"
+	)
+	equals("with its own hash, not the last one's", packetsOf(frames[7].packed)[1].value, second)
+
+	open()
+	outbound.flush()
+
+	equals("and a step with nothing to say sends nothing", #frames, 7)
+end
+
+do
+	--[[
+		The server's half, which this fix must not move: it never greets — at install there is nobody
+		to greet, and it answers a mismatch instead — and its step is still the seal and then every
+		policy's server stage, once, whoever sealed (`PLAN-M5` D-5).
+	]]
+	Namespace.reset()
+
+	local staged = 0
+	local stagedPolicy = nw.policy(function()
+		return function()
+			return nw.allow()
+		end, function()
+			staged += 1
+		end
+	end)
+
+	local declared = Namespace.declare("greet", {
+		buy = nw.command({ data = t.struct({ seq = t.u8 }), rate = 1, authorize = stagedPolicy }),
+		tell = nw.event({ data = t.struct({ seq = t.u8 }), audience = nw.audience.owner }),
+	})
+
+	local alice = { name = "alice" }
+	local frames, outbound, open = endpointOf(true)
+
+	nw.protocol()
+	equals("nw.protocol() seals without running a server stage", staged, 0)
+
+	open()
+	equals("the server's step runs the stage behind a seal it did not make", staged, 1)
+
+	open()
+	open()
+	equals("once", staged, 1)
+
+	outbound.flush()
+	equals("and puts nothing on the wire: a server does not greet", #frames, 0)
+
+	outbound.push(declared.channels.tell, alice, { seq = 3 })
+	outbound.flush()
+
+	equals("its first batch to a player is one batch", #frames, 1)
+	equals("holding the packet and no hello", if frames[1] then kindsOf(frames[1].packed) else "", "deliver")
+
+	--[[ And across a reset, sealed here rather than by the game: the next protocol's stages run, and
+	     the server still has nothing to say. ]]
+	Namespace.reset()
+
+	local restaged = 0
+
+	local later = Namespace.declare("greet", {
+		buy = nw.command({
+			data = t.struct({ seq = t.u8 }),
+			rate = 1,
+			authorize = nw.policy(function()
+				return function()
+					return nw.allow()
+				end, function()
+					restaged += 1
+				end
+			end),
+		}),
+		tell = nw.event({ data = t.struct({ seq = t.u8 }), audience = nw.audience.owner }),
+	})
+
+	check("a reset leaves the numbering open", not Namespace.sealed())
+
+	open()
+	check("the server's step seals it", Namespace.sealed())
+	equals("and runs the new protocol's stage", restaged, 1)
+	equals("not the old one's again", staged, 1)
+
+	outbound.push(later.channels.tell, alice, { seq = 4 })
+	outbound.flush()
+
+	equals("one more batch", #frames, 2)
+	equals("still without a hello", if frames[2] then kindsOf(frames[2].packed) else "", "deliver")
+end
+
+do
+	--[[
+		End to end, and the effect the issue measured: one channel's schema differs on the client
+		only, and the server has to refuse that client at `protocol` whether or not it asked for its
+		hash first.
+
+		One process holds one set of declarations, so the client's batch is written under its own,
+		kept as bytes, and read after a reset under the server's.
+
+		The change is `t.u8` to `t.i8` because that pair is the failure the handshake exists for at
+		its plainest: one byte either way, so nothing about the framing moves and the server's own
+		validation has nothing to object to. Without the hello the three packets are not refused at
+		all — they arrive, well formed, as numbers the client never sent.
+	]]
+	local function batchFrom(sealFirst: boolean): buffer
+		Namespace.reset()
+
+		local shot = Namespace.declare("skew", {
+			shot = nw.signal({ data = t.struct({ seq = t.i8 }), rate = 100 }),
+		}).channels.shot
+
+		local frames, outbound, open = endpointOf(false)
+
+		if sealFirst then
+			nw.protocol()
+		end
+
+		for seq = 1, 3 do
+			open()
+			outbound.push(shot, Outbound.SERVER, { seq = -seq })
+		end
+
+		outbound.flush()
+		Namespace.reset()
+
+		return frames[1].packed
+	end
+
+	local untouched = batchFrom(false)
+	local sealedFirst = batchFrom(true)
+
+	Namespace.reset()
+
+	local shot = Namespace.declare("skew", {
+		shot = nw.signal({ data = t.struct({ seq = t.u8 }), rate = 100 }),
+	}).channels.shot
+
+	local stages: { string } = {}
+	local delivered: { number } = {}
+
+	Observer.reset()
+	Observer.observe(function(rejection)
+		table.insert(stages, rejection.stage)
+	end)
+
+	shot.handler = function(_ctx, value)
+		table.insert(delivered, value.seq)
+	end
+
+	local announced = 0
+
+	local agreement = Protocol.new({
+		hash = function(): number
+			return Namespace.protocol().hash
+		end,
+
+		announce = function()
+			announced += 1
+		end,
+
+		namespaces = function()
+			return Namespace.protocol().namespaces
+		end,
+
+		isServer = true,
+	})
+
+	local inbound = Inbound.new({
+		resolve = Namespace.channelById,
+
+		admit = function(): string?
+			return nil
+		end,
+
+		isServer = true,
+		agreement = agreement,
+	})
+
+	local function refusedAtProtocol(name: string, packed: buffer)
+		local player = { name = name }
+
+		table.clear(stages)
+		table.clear(delivered)
+		announced = 0
+
+		local survived = pcall(inbound.receive, packed, nil, player)
+
+		check(`{name}: the batch does not raise`, survived)
+		equals(`{name}: nothing it sent reaches the handler`, table.concat(delivered, ","), "")
+		--[[ The hello, the digest naming the namespace, and the three packets behind them. ]]
+		equals(
+			`{name}: every packet is refused at protocol`,
+			table.concat(stages, " "),
+			"protocol protocol protocol protocol protocol"
+		)
+		equals(`{name}: and the server answers once, so the client's console says so too`, announced, 1)
+		check(
+			`{name}: the verdict names the namespace`,
+			string.find(agreement.verdict(player) or "", '"skew"', 1, true) ~= nil
+		)
+	end
+
+	refusedAtProtocol("a client left alone", untouched)
+	refusedAtProtocol("a client that called nw.protocol() first", sealedFirst)
+
+	check(
+		"and the two clients put the same bytes on the wire",
+		buffer.tostring(sealedFirst) == buffer.tostring(untouched)
+	)
+
+	shot.handler = nil
+	Observer.reset()
+	Namespace.reset()
 end
 
 -- ---------------------------------------------------------------------------------------------

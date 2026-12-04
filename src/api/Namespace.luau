@@ -511,9 +511,14 @@ end
 	@return boolean
 	@private
 
-	Whether the numbering is fixed. The transport asks this rather than keeping its own flag,
-	because [Namespace.reset] would otherwise leave the driver believing a protocol that no longer
-	exists is still agreed.
+	Whether the numbering is fixed.
+
+	~~The transport asks this rather than keeping its own flag, because [Namespace.reset] would
+	otherwise leave the driver believing a protocol that no longer exists is still agreed.~~ The
+	transport no longer asks. "Sealed" could not tell it *who* sealed, and a client sealed by its own
+	`nw.protocol()` was taken for one that had already said hello (issue #10), so `Driver.opening`
+	compares the protocol [Namespace.seal] returns instead — which a reset replaces, for the reason
+	the old sentence gives. Kept for the suite, which asserts on it.
 ]=]
 function Namespace.sealed(): boolean
 	return sealed
