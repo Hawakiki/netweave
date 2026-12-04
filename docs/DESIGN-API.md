@@ -322,7 +322,10 @@ at `rate = 20` turns that into 40,960 bytes per second.
 Every class that declares a `rate` may also declare a **`burst`**, the depth of its token bucket.
 It defaults to `rate` — one second's worth, the safe reading of silence — and it cannot be
 declared below `rate`, because tokens accrue at the rate and a shallower bucket would throw the
-difference away every second, leaving the declared rate unreachable and therefore fiction.
+difference away every second, leaving the declared rate unreachable and therefore fiction. Above
+10,000 it is linted as a rate is (`rateUnbounded`, below): a sender's bucket opens full, so
+`rate = 1, burst = 2^53` admitted a million packets in one instant with `rate = 1` as the line a
+reviewer reads (M6 audit API-4, M6-45).
 
 `rate` is a *sustained* rate, enforced by a bucket rather than a window. A window that resets on a
 boundary admits a full allowance on each side of it: a channel declared `rate = 20` measured ~~**39
@@ -675,8 +678,12 @@ run on one.** A declaration file is required by the client too, so a factory tha
 they made (`docs/tutorial/mistakes.md`). The factory may return a second function, the **server
 stage**: netweave runs it once on the server when the protocol is sealed, before any packet
 decodes, and discards it on the client. A policy attached to two channels runs its stage once; a
-composed policy's stages are its members'; a stage that raises or yields fails the seal with the
-channel named, because a check that ran before its stage did would be a policy deciding on nothing.
+composed policy's stages are its members'; ~~a stage that raises or yields fails the seal with the
+channel named~~ a stage that raises or yields closes every channel whose policy carries it — each
+request refused at `authorize` with the channel and the failure in the reason, the failure reported
+once at `handler` — because a check that ran before its stage did would be a policy deciding on
+nothing. It raised until `PLAN-M6` phase 2, and the raise lost the batch in hand unreported, skipped
+the stages behind it, and left every channel served from the next batch on (M6-31).
 The structural idea is still Flamework's two-stage middleware (`RESEARCH §3.5-S3`); what is added is
 a stage that knows which side it is on, which Flamework gets from `createServer` and a shared
 declaration file cannot (D-5 of that plan).
@@ -1182,6 +1189,11 @@ Two smaller things follow from the thread:
 
 - `debug.traceback()` called inside an observer shows the observer and not the code that was
   refused. The rejection's own fields are what say where it came from.
+- An observer that **raises** is caught, as it always was, and stays attached: a raise hurts only the
+  observer. ~~What it raised went nowhere.~~ Its first raise is reported the way a yield is —
+  channel `"?"`, stage `handler`, zero bytes, a constant front naming the fix and then the error —
+  and later raises by the same function are not, because they are the same bug at a rate a peer
+  chooses (M6 audit DOC-12, M6-41).
 - An observer that itself does something netweave refuses — a send over a limit, from inside the
   callback — reports from inside a report. That inner report reaches every observer, and then the
   outer one carries on with its own record. It did not until the same fix: there is one record, the
@@ -1266,7 +1278,9 @@ removes the only notice a game gets that it is dropping traffic.
 
 **`rateUnbounded` is the only lint here**, in the ESLint sense of the word: a declaration that is
 legal and probably a mistake. A `rate` above 10,000 packets per second is past anything a client can
-reach, so the channel is effectively unlimited and G2 has been satisfied on paper only.
+reach, so the channel is effectively unlimited and G2 has been satisfied on paper only. ~~It looks at
+`rate` only.~~ A `burst` above 10,000 is the same declaration spelled with the other field, and
+the same rule reports it, at the same severity (M6-45).
 `bench/src/shared/Modes/netweave.luau` declares `1e6` and turns the rule off immediately above the
 declaration — a considered exception, written down, which is the shape the rule exists to produce.
 
@@ -1315,6 +1329,14 @@ limit or section at the call site with the same message the runtime would have g
 `nw.config.snapshot()` returns what is in force, frozen at every level, so a diagnostic screen
 cannot become a way to reconfigure the library by accident. `nw.config.describe()` lists every rule
 with its default, whether it is a wire rule, and one line on what it reports.
+
+Those two are all `nw.config` is: a frozen table of them. ~~`nw.config` is the `Config` module.~~ It
+was, unfrozen, so the public typed table also carried `reset` and the functions the library reads
+its rules through — `nw.config.severityOf = function() return "off" end` silenced every rule with
+no cast — and `nw.internal`, the test suite's seam, was typed in full and needed none either (M4
+report finding 9; M6 audit API-8, M6-47). Since `PLAN-M6` phase 2 `nw.config` is `snapshot` and
+`describe`, `nw.internal` is typed `unknown` so reaching it takes a cast, and the modules behind it
+are frozen.
 
 ## 11. Open
 

@@ -15,11 +15,13 @@
 local nw = require("../src/netweave")
 local t = require("../src/types")
 
-local Namespace = nw.internal.namespaces
-local Observer = nw.internal.observer
+--[[ `nw.internal` is typed `unknown` (M6-47), so reaching it takes the cast a game would need. ]]
+local internal = nw.internal :: any
+local Namespace = internal.namespaces
+local Observer = internal.observer
 local Policy = require("../src/api/Policy")
-local Context = nw.internal.context
-local Transport = nw.internal.transport
+local Context = internal.context
+local Transport = internal.transport
 
 local failures = 0
 
@@ -283,7 +285,23 @@ do
 	equals("a reset lets the next declaration's seal run it again", ran, 2)
 	Namespace.reset()
 
-	--[[ A stage that raises, and one that yields, are startup errors that name the channel. ]]
+	--[[
+		A stage that raises, or yields, closes the channels whose policy carries it, and nothing
+		else (M6-31). It used to raise out of the opening step: the batch in hand was lost with no
+		report, the stages behind it never ran, and from the next batch on every channel was served
+		— the broken one and the never-attempted ones. Against the pre-fix code this block printed
+		"a failed stage does not raise out of the seal", "the stages of other policies still run:
+		expected 1, got 0" and "the channel whose stage raised is refused: expected false, got true".
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local reports: { string } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(reports, `{rejection.channel}|{rejection.stage}|{rejection.reason}`)
+	end)
+
 	local broken = nw.policy(function()
 		return function()
 			return nw.allow()
@@ -291,10 +309,6 @@ do
 			error("the wallet module is missing")
 		end
 	end)
-
-	nw.namespace("broken", { buy = nw.command({ data = t.u8, rate = 1, authorize = broken }) })
-	refuses("a stage that raises fails the seal naming the channel", Namespace.runStages, "broken.buy")
-	Namespace.reset()
 
 	local parked = nw.policy(function()
 		return function()
@@ -304,8 +318,61 @@ do
 		end
 	end)
 
-	nw.namespace("parked", { buy = nw.command({ data = t.u8, rate = 1, authorize = parked }) })
-	refuses("a stage that yields is refused rather than waited on", Namespace.runStages, "yielded")
+	local behindRan = 0
+
+	local behind = nw.policy(function()
+		return function()
+			return nw.allow()
+		end, function(): ()
+			behindRan += 1
+		end
+	end)
+
+	nw.namespace("broken", {
+		aBuy = nw.command({ data = t.u8, rate = 1, authorize = broken }),
+		bWait = nw.command({ data = t.u8, rate = 1, authorize = parked }),
+		cSell = nw.command({ data = t.u8, rate = 1, authorize = behind }),
+		dBoth = nw.command({ data = t.u8, rate = 1, authorize = nw.all(behind, broken) }),
+	})
+
+	local sealed = pcall(Namespace.runStages)
+	check("a failed stage does not raise out of the seal", sealed)
+	equals("the stages of other policies still run", behindRan, 1)
+
+	local function verdictOn(key: string): any
+		local channel = Namespace.get("broken").channels[key]
+		return channel.authorize(nil, 1)
+	end
+
+	local refusedBuy = verdictOn("aBuy")
+	equals("the channel whose stage raised is refused", refusedBuy.ok, false)
+	check(
+		"with a reason naming the channel and the failure",
+		string.find(refusedBuy.reason, "broken.aBuy raised", 1, true) ~= nil
+			and string.find(refusedBuy.reason, "the wallet module is missing", 1, true) ~= nil
+	)
+
+	local refusedWait = verdictOn("bWait")
+	equals("the channel whose stage yielded is refused", refusedWait.ok, false)
+	check("saying it yielded", string.find(refusedWait.reason, "broken.bWait yielded", 1, true) ~= nil)
+
+	equals("a channel whose stage finished is served", verdictOn("cSell").ok, true)
+	equals("a composition carrying the failed stage is refused", verdictOn("dBoth").ok, false)
+
+	local said = 0
+
+	for _, line in reports do
+		if string.find(line, "|handler|the server stage of a policy on broken.", 1, true) then
+			said += 1
+		end
+	end
+
+	equals("each closed channel is reported once, at handler", said, 3)
+
+	Namespace.runStages()
+	equals("a second call runs nothing and reports nothing", #reports, said)
+
+	Observer.reset()
 	Namespace.reset()
 end
 
@@ -337,6 +404,45 @@ do
 
 	local threaded = nw.all(double, double, double)
 	equals("all threads the allowed value onward", (threaded :: any).__nwCheck(nil, 1).value, 8)
+
+	--[[
+		One rule for "this verdict allows": `ok == true` off a table, as `Inbound.decide` reads the
+		verdict a bare policy returns (`PLAN-M3` D-2). A composition read its members' verdicts
+		truthy, so `{ ok = "false" }` was refused bare and admitted through `nw.all`, and a member
+		returning nothing raised in the VM's words (M6-30). Built through an `any` because the type
+		of a check already refuses each of these; a game writing its verdict by hand does not.
+	]]
+	local malformed: { { name: string, value: any } } = {
+		{ name = 'ok = "yes"', value = { ok = "yes" } },
+		{ name = 'ok = "false"', value = { ok = "false" } },
+		{ name = "ok = 1", value = { ok = 1 } },
+		{ name = "ok = {}", value = { ok = {} } },
+		{ name = "no ok", value = {} },
+		{ name = "nil", value = nil },
+		{ name = "true", value = true },
+		{ name = '"yes"', value = "yes" },
+	}
+
+	for _, shape in malformed do
+		local hand = nw.policy(function()
+			return (function()
+				return shape.value
+			end) :: any
+		end)
+
+		local alone = nw.all(hand)
+		local answered, given = pcall((alone :: any).__nwCheck, nil, 1)
+
+		check(`all over a member returning {shape.name} does not raise`, answered)
+		check(
+			`all over a member returning {shape.name} is a denial, as the member alone is`,
+			answered and type(given) == "table" and given.ok == false
+		)
+
+		--[[ Behind an allowing member too: the value it threads onward is not what decides. ]]
+		local behind = (nw.all(double, hand) :: any).__nwCheck(nil, 1)
+		equals(`all over an allow then {shape.name} denies`, behind.ok, false)
+	end
 
 	refuses("all with no policies", function()
 		(nw.all :: any)()
@@ -548,10 +654,16 @@ do
 	equals("the observer saw the rejection", seen[1], "combat.fireWeapon/authorize/origin detached")
 	equals("a throwing observer does not stop the next one", tail[1], 12)
 
+	--[[ And its first throw is said, once, as a rejection of its own (M6-41). ]]
+	check(
+		"a throwing observer's first throw is reported",
+		seen[2] ~= nil and string.find(seen[2], "?/handler/an nw.observe callback raised", 1, true) == 1
+	)
+
 	stop()
 	Observer.emit("combat.fireWeapon", nil, "parse", "truncated", 3)
-	equals("a stopped observer sees nothing more", #seen, 1)
-	equals("but the others still do", #tail, 2)
+	equals("a stopped observer sees nothing more", #seen, 2)
+	equals("but the others still do, and its second throw is not reported", #tail, 3)
 
 	Observer.reset()
 end
@@ -756,6 +868,205 @@ do
 	refuses("a namespace declared after sealing", function()
 		nw.namespace("late", { one = nw.signal({ data = t.u8, rate = 1 }) })
 	end, "sealed")
+
+	--[[ A server is sealed by its first frame, not by a packet, and the message named only the
+	     client's cause (M6-40). ]]
+	refuses("naming the server's cause too", function()
+		nw.namespace("later", { one = nw.signal({ data = t.u8, rate = 1 }) })
+	end, "on a server the first frame after netweave is required seals the protocol")
+end
+
+--[[
+	A declaration that fails claims nothing (M6-48). The walk wrote each record's name as it went,
+	so a failure on a later entry left the earlier ones belonging to a namespace that was never
+	registered, and the corrected declaration was refused as "already declared as" itself. Which
+	entry comes first is the hash order of the keys, so it is tried over twenty spellings; the
+	verifier's measurement before the fix was "the real channel was left tagged in 20, untouched in
+	0". The bad entry is a table shaped like a record, which also reached `View.build` and raised
+	there in the VM's words.
+]]
+do
+	Namespace.reset()
+
+	local claimed = 0
+
+	for index = 1, 20 do
+		local good = nw.signal({ data = t.u8, rate = 1 })
+		local key = `good{index}`
+
+		local ok = pcall(function()
+			(nw.namespace :: any)(`half{index}`, { [key] = good, bad = { primitive = "x", qualified = "" } })
+		end)
+
+		check(`a look-alike record is refused ({key})`, not ok)
+
+		if good.qualified ~= "" then
+			claimed += 1
+		end
+
+		local again = pcall(function()
+			nw.namespace(`half{index}`, { [key] = good })
+		end)
+
+		check(`the corrected declaration is accepted ({key})`, again)
+	end
+
+	equals("a refused declaration claimed no channel", claimed, 0)
+
+	--[[ Behind a channel another namespace already holds: the same, through the other refusal. ]]
+	local held = nw.signal({ data = t.u8, rate = 1 })
+	nw.namespace("holder", { one = held })
+
+	local fresh = nw.signal({ data = t.u8, rate = 1 })
+
+	refuses("a declaration naming a held channel", function()
+		nw.namespace("taker", { aFresh = fresh, zHeld = held })
+	end, "already declared as")
+
+	equals("leaves the fresh one unclaimed", fresh.qualified, "")
+
+	--[[ One record under two keys would be claimed twice and keep the last name. ]]
+	local twice = nw.signal({ data = t.u8, rate = 1 })
+
+	refuses("one record under two keys", function()
+		nw.namespace("doubled", { a = twice, b = twice })
+	end, "same channel record")
+
+	equals("and that is not claimed either", twice.qualified, "")
+
+	Namespace.reset()
+end
+
+--[[
+	The names and the count a digest can carry are the names and the count a declaration accepts
+	(M6-46): `Batch.readDigest` refuses a name over 255 bytes and more than 1,024 entries, so an
+	honest digest past either was refused as malformed and a mismatch in it was never named.
+]]
+do
+	Namespace.reset()
+
+	local function one()
+		return { ping = nw.signal({ data = t.u8, rate = 1 }) }
+	end
+
+	check("a 255-byte name is accepted", (pcall(nw.namespace, string.rep("n", 255), one())))
+
+	refuses("a 256-byte name", function()
+		nw.namespace(string.rep("m", 256), one())
+	end, "256 bytes")
+
+	Namespace.reset()
+
+	for index = 1, 1024 do
+		nw.namespace(`n{index}`, one())
+	end
+
+	refuses("a 1,025th namespace", function()
+		nw.namespace("oneTooMany", one())
+	end, "number 1025")
+
+	Namespace.reset()
+end
+
+--[[
+	Every constructor given something that is not a table names the fix, where it raised the VM's
+	"attempt to index nil with 'audience'" from inside `src/` (M6-53).
+]]
+do
+	--[[ Each through `any`: the constructors' type functions refuse a non-table at analysis, and
+	     what is under test is the guard a build without the solver still has. ]]
+	local constructors: { [string]: (any) -> any } = {
+		command = nw.command :: any,
+		intent = nw.intent :: any,
+		signal = nw.signal :: any,
+		query = nw.query :: any,
+		state = nw.state :: any,
+		event = nw.event :: any,
+		replicate = nw.replicate :: any,
+	}
+
+	for class, constructor in constructors do
+		refuses(`nw.{class}(nil)`, function()
+			constructor(nil)
+		end, `nw.{class} takes one table`)
+
+		refuses(`nw.{class}(5)`, function()
+			constructor(5)
+		end, "was given number")
+	end
+end
+
+--[[
+	A declaration error names the game's line, not one in `src/` and not the caller's (M6-54). The
+	`nw.namespace` and `nw.configure` wrappers were a frame the inner level did not count, and
+	`Channel`'s small helpers, inlined under `--!optimize 2`, named one frame too far: no position
+	at a module's top level, the caller's line inside a function. Each case raises on a line of
+	this file inside a function called from another line, which is the case that was wrong.
+]]
+do
+	Namespace.reset()
+
+	local function lineOf(fn: () -> ()): (string, number?)
+		local ok, err = pcall(fn)
+		local text = if ok then "" else tostring(err)
+		local at = string.match(text, "api_runtime:(%d+): ")
+
+		return text, if at then tonumber(at) else nil
+	end
+
+	local cases: { { name: string, fn: () -> () } } = {
+		{
+			name = "a namespace name",
+			fn = function()
+				nw.namespace("a.b", { one = nw.signal({ data = t.u8, rate = 1 }) })
+			end,
+		},
+		{
+			name = "a namespace entry",
+			fn = function()
+				(nw.namespace :: any)("entry", { one = t.u8 })
+			end,
+		},
+		{
+			name = "a configure rule",
+			fn = function()
+				(nw.configure :: any)({ rules = { parse = "loud" } })
+			end,
+		},
+		{
+			name = "a rate",
+			fn = function()
+				nw.signal({ data = t.u8, rate = -1 })
+			end,
+		},
+		{
+			name = "data",
+			fn = function()
+				(nw.signal :: any)({ data = 5, rate = 1 })
+			end,
+		},
+		{
+			name = "authorize",
+			fn = function()
+				(nw.command :: any)({ data = t.u8, rate = 1 })
+			end,
+		},
+	}
+
+	for _, case in cases do
+		local text, at = lineOf(function()
+			case.fn()
+		end)
+
+		local where = debug.info(case.fn, "l") :: number
+
+		check(`{case.name}: the error names this file`, at ~= nil)
+		--[[ The line inside the case's function, one below its `function` line. ]]
+		equals(`{case.name}: and the line the mistake is on`, at, where + 1)
+		check(`{case.name}: not a line in src/`, not string.find(text, "src[/\\.]netweave"))
+	end
+
+	Namespace.reset()
 end
 
 -- ---------------------------------------------------------------------------------------------

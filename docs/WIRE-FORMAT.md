@@ -452,7 +452,9 @@ yet named; every other digest is stepped over at the cost of a table read, which
 flood of them.~~ A reader decodes **one digest per peer, for as long as that peer is connected**, and
 only while the peer is refused; every other digest is stepped over at the cost of a table read, which
 is what bounds a flood of them. A body claiming more than 1,024 namespaces or a name past 255 bytes
-is refused as malformed, and is still the one that peer gets. Kind 3 is steppable by a v1 reader that
+is refused as malformed, and is still the one that peer gets. They are the bounds `nw.namespace`
+holds a declaration to, so an honest digest never meets them; until `PLAN-M6` phase 2 it did not,
+and a 256-byte name made an honest digest malformed (M6-46). Kind 3 is steppable by a v1 reader that
 predates it, which is what the length is for; the whole-program hash in the hello is still what
 decides agreement, and the digest only names.
 

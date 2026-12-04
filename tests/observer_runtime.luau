@@ -252,9 +252,79 @@ do
 	end)
 
 	check("an observer that throws does not reach the caller", survived == true)
-	equals("and the refusal was still counted", Observer.diagnostics().total, 1)
+	equals("and the refusal was still counted", Observer.diagnostics().channels["game.move"].budget.count, 1)
 
 	stop()
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- An observer that throws is said once, and stays attached (M6-41)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	The `xpcall` that keeps the batch safe dropped the error, so a game whose monitoring failed on
+	every refusal heard nothing at all: no line, no report, no count (M6 audit DOC-12). Said the way
+	a yield is, once per observer — a raise hurts nothing but the observer, so it is not detached,
+	and its second raise is the same bug at a rate a peer chooses.
+]]
+do
+	Observer.reset()
+
+	local lines: { string } = {}
+
+	Observer.setSink(function(line)
+		table.insert(lines, line)
+	end)
+
+	local reasons: { string } = {}
+	local raised = 0
+	local behind = 0
+
+	Observer.observe(function()
+		raised += 1
+		error("the observer blew up")
+	end)
+
+	Observer.observe(function(rejection)
+		behind += 1
+
+		if rejection.channel == "?" then
+			table.insert(reasons, rejection.reason)
+		end
+	end)
+
+	for _ = 1, 5 do
+		Observer.emit("game.move", nil, "parse", "truncated", 4)
+	end
+
+	local unattributed = Observer.diagnostics().channels["?"]
+	local tallied = if unattributed then unattributed.handler else nil
+
+	equals("a raising observer is reported once", if tallied then tallied.count else 0, 1)
+	equals("as zero bytes", if tallied then tallied.bytes else -1, 0)
+	equals("and the observer behind it hears the report", #reasons, 1)
+	check(
+		"which says it raised and carries the error",
+		reasons[1] ~= nil
+			and string.find(reasons[1], "nw.observe callback raised", 1, true) ~= nil
+			and string.find(reasons[1], "the observer blew up", 1, true) ~= nil
+	)
+	--[[ Five refusals, and the report of the raise: the raising observer is still attached and is
+	     handed its own report too, which it raises on again without a second report. ]]
+	equals("the raising observer is still called", raised, 6)
+	equals("and so is the one behind it", behind, 6)
+
+	local said = 0
+
+	for _, line in lines do
+		if string.find(line, "nw.observe callback raised", 1, true) then
+			said += 1
+		end
+	end
+
+	equals("the console says so once", said, 1)
+
 	Observer.reset()
 end
 

@@ -93,6 +93,10 @@ nw.configure(declared)
 local limits: nw.Settings = { limits = { pendingPerBatch = 128, baselinesPerClient = 512 } }
 nw.configure(limits)
 
-nw.config.reset()
+--[[ `nw.config` is `snapshot` and `describe` since M6-47; the reset is the suite's, through the
+     private seam and the cast it takes. ]]
+local _snapshot: nw.Snapshot = nw.config.snapshot()
+local internal: any = nw.internal
+internal.config.reset()
 
 return true

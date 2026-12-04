@@ -38,7 +38,10 @@
 	packet forever to save one sort at startup.
 ]]
 
+local Blame = require("./Blame")
 local Channel = require("./Channel")
+local Observer = require("./Observer")
+local Policy = require("./Policy")
 local Protocol = require("./Protocol")
 local View = require("./View")
 
@@ -64,12 +67,28 @@ local order: { string } = {}
 local sealed = false
 
 --[[
-	Does: refuses a namespace name that cannot be one: not a string, empty, holding a dot, or
-	      already declared. Returns nothing when the name is usable.
+	What a digest can carry, and so what a declaration may be.
+
+	A namespace's name and hash travel in the digest beside every hello, so a refusal at `protocol`
+	can name the namespace two builds disagree in (`PLAN-M5` D-7). The reader bounds what a peer's
+	digest may claim — `DIGEST_MAX_NAME` and `DIGEST_MAX_NAMESPACES` in `src/transport/Batch.luau` —
+	and a declaration past either was accepted here, so an honest digest was refused as malformed
+	and the mismatch was reported as two hashes and never named: measured, one report naming the
+	namespace at 255 bytes and none at 256 (M6 audit API-7, M6-46). The two sets are made one by
+	refusing here, at the same numbers, rather than by widening the reader: its bound caps what a
+	*peer* can make the server allocate, and no game needs a longer name.
+]]
+local MAX_NAME_BYTES = 255
+local MAX_NAMESPACES = 1024
+
+--[[
+	Does: refuses a namespace name that cannot be one: not a string, empty, holding a dot, longer
+	      than a digest carries, already declared, or one namespace past what a digest carries.
+	      Returns nothing when the name is usable.
 	Effects: none. Reads the module-level `namespaces` table.
-	On error: raises at level 3 with the fix in the message. The name is the game's own argument
-	          to `nw.namespace`, never wire data.
-	Requires: called directly from `Namespace.declare`, which is what level 3 is counted from.
+	On error: raises with the fix in the message, naming the game's line (`Blame.level`). The name is
+	          the game's own argument to `nw.namespace`, never wire data.
+	Requires: called directly from `Namespace.declare`, which the fallback level 3 is counted from.
 ]]
 local function checkName(name: string)
 	if type(name) ~= "string" or name == "" then
@@ -77,7 +96,7 @@ local function checkName(name: string)
 			`nw.namespace takes the name first and the channels second, got {typeof(name)}. Write it `
 				.. `as nw.namespace("combat", \{ fireWeapon = nw.command(\{ ... }) }) — the name is half `
 				.. `of every channel id on the wire, so it cannot be left out.`,
-			3
+			Blame.level(3)
 		)
 	end
 
@@ -89,7 +108,17 @@ local function checkName(name: string)
 				.. `Rename it without one — nw.namespace("combatRanged", ...) rather than `
 				.. `"combat.ranged" — or "combat.ranged.fire" would be ambiguous about where the `
 				.. `namespace ends.`,
-			3
+			Blame.level(3)
+		)
+	end
+
+	if #name > MAX_NAME_BYTES then
+		error(
+			`the namespace name "{string.sub(name, 1, 40)}…" is {#name} bytes, and a name travels in the `
+				.. `protocol digest, which carries at most {MAX_NAME_BYTES}. Shorten it to {MAX_NAME_BYTES} `
+				.. `bytes or fewer — nw.namespace("combat", ...) — or a mismatch in it could never be `
+				.. `named.`,
+			Blame.level(3)
 		)
 	end
 
@@ -99,7 +128,16 @@ local function checkName(name: string)
 				.. `on the wire, because a channel id is derived from namespace .. "." .. key. Give `
 				.. `this one a different name, or require the existing module instead of declaring a `
 				.. `second copy — nw.namespace is called once per namespace, at load.`,
-			3
+			Blame.level(3)
+		)
+	end
+
+	if #order >= MAX_NAMESPACES then
+		error(
+			`the namespace {name} would be number {#order + 1}, and the protocol digest carries at most `
+				.. `{MAX_NAMESPACES}. Merge related namespaces into one — nw.namespace("{name}", \{ ... }) `
+				.. `holds as many channels as a game needs.`,
+			Blame.level(3)
 		)
 	end
 end
@@ -131,15 +169,28 @@ end
 	:::
 
 	:::caution
+	**On a server it is the first frame**, with no packet sent or received. The replication tick
+	asks for the `replicate` channels once a frame ([Namespace.replicated]), which seals, so the
+	first `PostSimulation` after `require(netweave)` fixes the numbering — whether or not the game
+	declares a replicated channel. A yield between requiring netweave and the last namespace module
+	makes the next declaration raise. The same fix: require every namespace in one unbroken run (M6
+	audit DOC-11, M6-40). Deferring it to the first client would make the failure depend on when a
+	player joins rather than happen on every start.
+	:::
+
+	:::caution
 	It writes onto the channel records it is given: each one's `key` and `qualified` name, which is
 	what makes a record belong to one namespace for good. It keeps a frozen copy of `channels`, not
 	the caller's table, and registers the namespace in this module's tables until [Namespace.reset].
-	A call that raises on one channel has already named the channels walked before it, and has
-	registered nothing.
+	~~A call that raises on one channel has already named the channels walked before it, and has
+	registered nothing.~~ A call that raises has claimed no channel and registered nothing: every
+	entry is checked before any record is written (M6-48).
 	:::
 
 	@error "nw.namespace takes the name first and the channels second, got ..." -- `name` is not a string, or is empty
 	@error "the namespace name ... contains a dot ..." -- `name` holds a `.`
+	@error "the namespace name ... is ... bytes ..." -- `name` is longer than 255 bytes, which the protocol digest cannot carry
+	@error "the namespace ... would be number ..." -- a 1025th namespace, which the protocol digest cannot carry
 	@error "the namespace ... is already declared ..." -- a second namespace with the same name
 	@error "nw.namespace needs a table of channels, got ..." -- `channels` is not a table
 	@error "the namespace ... is declared in ..., which the client cannot require ..." -- `source` starts with `ServerScriptService.` or `ServerStorage.`
@@ -147,13 +198,14 @@ end
 	@error "... has a non-string channel key ..." -- `channels` was written as an array
 	@error "... is not a channel ..." -- a field that was not made by one of the channel constructors
 	@error "... is already declared as ..." -- a channel record that already belongs to a namespace
+	@error "... are the same channel record ..." -- one record under two keys of `channels`
 	@error "the namespace ... declares no channels ..." -- `channels` is empty
 ]=]
 function Namespace.declare(name: string, channels: { [string]: any }, source: string?): Namespace
 	checkName(name)
 
 	if type(channels) ~= "table" then
-		error(`nw.namespace needs a table of channels, got {typeof(channels)}`, 2)
+		error(`nw.namespace needs a table of channels, got {typeof(channels)}`, Blame.level(2))
 	end
 
 	--[[
@@ -184,26 +236,37 @@ function Namespace.declare(name: string, channels: { [string]: any }, source: st
 				.. `first batch. Declare it in a module under ReplicatedStorage, required by both sides; `
 				.. `what is server-only is a policy's dependency, reached from inside the check, not the `
 				.. `declaration (docs/tutorial/step3-policies.md).`,
-			3
+			Blame.level(3)
 		)
 	end
 
 	if sealed then
-		--[[ The cause this names last is the one that is hardest to find: on a client, a *received*
-		     packet seals, so a `WaitForChild` between requiring netweave and requiring this module
-		     is enough. Found by an external review (M3 phase 9); it cannot be fixed by sealing
-		     later, because decoding the packet that sealed it needs the numbering. ]]
+		--[[ The causes this names last are the ones that are hardest to find: on a client, a
+		     *received* packet seals, so a `WaitForChild` between requiring netweave and requiring
+		     this module is enough. Found by an external review (M3 phase 9); it cannot be fixed by
+		     sealing later, because decoding the packet that sealed it needs the numbering. On a
+		     server, the first frame seals — the replication tick asks for the channel list — and the
+		     message named only the client's cause until M6 audit DOC-11 (M6-40). ]]
 		error(
 			`the namespace {name} was declared after the protocol was sealed. Every channel id `
 				.. `depends on every other, so a late declaration renumbers ids the other peer has `
-				.. `already agreed to. Require all namespaces at startup, in one run — on a client `
-				.. `the first packet to arrive seals the protocol, so a yield before this line is `
-				.. `enough to lose the race.`,
-			2
+				.. `already agreed to. Require all namespaces at startup, in one run — on a server `
+				.. `the first frame after netweave is required seals the protocol, and on a client `
+				.. `the first packet to arrive does, so a yield before this line is enough to lose `
+				.. `the race.`,
+			Blame.level(2)
 		)
 	end
 
+	--[[
+		Every entry is checked before any is claimed. The walk used to write each record's `key` and
+		`qualified` as it went, so a declaration that failed on a later entry left the earlier ones
+		belonging to a namespace that was never registered: declaring the corrected table again
+		answered "first.good is already declared as first.good" (M4 report finding 16; M6 audit
+		API-10, M6-48). A test or a hot reload in one VM is where that is met.
+	]]
 	local count = 0
+	local keyOf: { [any]: string } = {}
 
 	for key, channel in channels do
 		if type(key) ~= "string" then
@@ -212,7 +275,7 @@ function Namespace.declare(name: string, channels: { [string]: any }, source: st
 					.. `as named fields — \{ fireWeapon = nw.command(\{ ... }) } — rather than as an `
 					.. `array, because a positional list would renumber the wire every time one is `
 					.. `inserted.`,
-				2
+				Blame.level(2)
 			)
 		end
 
@@ -220,7 +283,7 @@ function Namespace.declare(name: string, channels: { [string]: any }, source: st
 			error(
 				`{name}.{key} is not a channel. Declare it with nw.command, nw.intent, nw.signal, `
 					.. `nw.query, nw.state or nw.event.`,
-				2
+				Blame.level(2)
 			)
 		end
 
@@ -230,12 +293,25 @@ function Namespace.declare(name: string, channels: { [string]: any }, source: st
 					.. `namespace; sharing the record would give it two ids and two budgets. Declare a `
 					.. `second one with its own nw.command(\{...}), or move the shared *schema* into `
 					.. `a local and build both from it — a schema is reusable, a channel is not.`,
-				2
+				Blame.level(2)
 			)
 		end
 
-		channel.key = key
-		channel.qualified = `{name}.{key}`
+		--[[ One record under two keys would be claimed twice by the writes below, and only the
+		     last key would keep it. ]]
+		local other = keyOf[channel]
+
+		if other then
+			error(
+				`{name}.{key} and {name}.{other} are the same channel record. A channel belongs to one `
+					.. `key, because each key is an id and a budget of its own. Build a second one with `
+					.. `its own nw.command(\{...}), sharing the schema through a local if they carry the `
+					.. `same data.`,
+				Blame.level(2)
+			)
+		end
+
+		keyOf[channel] = key
 		count += 1
 	end
 
@@ -244,8 +320,13 @@ function Namespace.declare(name: string, channels: { [string]: any }, source: st
 			`the namespace {name} declares no channels, so nothing about it can reach the wire. Add `
 				.. `the ones it is for — nw.namespace("{name}", \{ fireWeapon = nw.command(\{ ... }) }) `
 				.. `— or delete the declaration.`,
-			2
+			Blame.level(2)
 		)
+	end
+
+	for channel, key in keyOf do
+		channel.key = key
+		channel.qualified = `{name}.{key}`
 	end
 
 	--[[
@@ -471,6 +552,55 @@ end
 
 local stagesRan = false
 
+--[[
+	Does: runs one server stage on a coroutine of its own and says how it went.
+	Effects: game code runs (the stage). A stage that yields is left suspended, never resumed.
+	On error: none raised. Returns false when the stage finished, or a sentence saying what went
+	          wrong — "raised: <its error>" or "yielded" — for the channel's reason to carry.
+	Requires: none.
+
+	On a thread of its own so a yield is seen rather than parked on: a stage that does not finish
+	synchronously has not filled what the check will read.
+]]
+local function runStage(stage: () -> ()): string | false
+	local thread = coroutine.create(stage)
+	local ok, failure = coroutine.resume(thread)
+
+	if not ok then
+		return `raised: {tostring(failure)}`
+	end
+
+	if coroutine.status(thread) ~= "dead" then
+		return "yielded, and a stage has to finish before the first packet decodes. Remove the yield — "
+			.. "read what is already loaded, or require the module rather than waiting for it"
+	end
+
+	return false
+end
+
+--[[
+	Does: closes one channel whose policy's stage failed: every request on it is refused from now
+	      on, with one reason naming the channel and the failure, and the failure is reported now.
+	Effects: replaces `channel.authorize` with a check that returns `nw.deny(reason)`, so the
+	         transport refuses each request at `authorize` and reports it there; allocates that
+	         check and the reason once. Emits one report through `Observer`: this channel, stage
+	         `handler`, zero bytes — game code failed, which is what that stage says.
+	On error: none.
+	Requires: `channel` carries a policy, which every channel with stages does; on the server.
+]]
+local function close(channel: any, failure: string)
+	local reason = `the server stage of a policy on {channel.qualified} {failure}. Its check is not `
+		.. `run and every request on the channel is refused, because a check that runs before its `
+		.. `stage did decides on nothing. Fix the stage — it runs once, when the server's protocol `
+		.. `is sealed — and restart.`
+
+	channel.authorize = function()
+		return Policy.deny(reason)
+	end
+
+	Observer.emit(channel.qualified, nil, "handler", reason, 0)
+end
+
 --[=[
 	@within Namespace
 	@function runStages
@@ -481,29 +611,39 @@ local stagesRan = false
 	on the server after the seal and before the first packet decodes, never on a client, and a
 	second call is one boolean.
 
-	A stage that raises or yields is a startup error and is raised as one, with the channel named:
-	a check that ran before its stage did would be a policy deciding on nothing, and a seal parked
-	on a yield would be a server that never opens (`PLAN-M5` D-5).
+	~~A stage that raises or yields is a startup error and is raised as one, with the channel named.~~
+	A stage that raises or yields **closes every channel whose policy carries it**: each request on
+	such a channel is refused at `authorize`, with a reason naming the channel and the failure, and
+	the failure is reported once at `handler` for each of them. A check that ran before its stage did
+	would be a policy deciding on nothing, and a seal parked on a yield would be a server that never
+	opens (`PLAN-M5` D-5).
+
+	It raised until `PLAN-M6` phase 2, and the raise cost more than the startup error it was for (M6
+	audit API-3, M6-31): it left the transport's opening step on whichever send or receive came
+	first, so that client's batch was never read and nothing reported it; the stages behind the one
+	that raised never ran; and since the call was already marked done, from the second batch on the
+	server served every channel — the one whose stage failed and the ones never attempted. Measured
+	before the fix: "batch 2: handlers run a=1 b=1 c=1", "stage calls: a=1 b=1 c=0". Now nothing
+	leaves this call, the batch in hand is read, and the channels whose stages finished are served.
 
 	:::caution
 	Each stage is game code, run on a coroutine of its own. A stage that yields is left suspended
-	and never resumed. After a raise the stages that had not run yet never run: the call is marked
-	done before the first one starts, so the next call returns at once.
+	and never resumed, and its channels stay closed even if it later finishes. A failed stage is not
+	retried: its channels are closed until [Namespace.reset].
 	:::
-
-	@error "the server stage of a policy on ... raised: ..." -- a stage raised; level 0, so no position is added
-	@error "the server stage of a policy on ... yielded ..." -- a stage did not finish synchronously
 ]=]
 function Namespace.runStages()
 	if stagesRan then
 		return
 	end
 
-	--[[ Marked before running, so a stage that raises is raised once — loud at startup — rather
-	     than on every batch that follows. ]]
+	--[[ Marked before running, so each stage runs once whatever it does — a stage is game code
+	     with effects of its own, and the next batch must not run it again. ]]
 	stagesRan = true
 
-	local seen: { [() -> ()]: boolean } = {}
+	--[[ What each distinct stage came to: false for finished, the failure otherwise. A channel is
+	     closed if any of its stages failed, here or on a channel walked earlier. ]]
+	local outcome: { [() -> ()]: string | false } = {}
 
 	for _, name in order do
 		for _, channel in namespaces[name].channels do
@@ -513,36 +653,23 @@ function Namespace.runStages()
 				continue
 			end
 
+			local failed: string | false = false
+
 			for _, stage in stages do
-				if seen[stage] then
-					continue
+				local result = outcome[stage]
+
+				if result == nil then
+					result = runStage(stage)
+					outcome[stage] = result
 				end
 
-				seen[stage] = true
-
-				--[[ On a thread of its own so a yield is seen rather than parked on: a stage that
-				     does not finish synchronously has not filled what the check will read. ]]
-				local thread = coroutine.create(stage)
-				local ok, failure = coroutine.resume(thread)
-
-				if not ok then
-					error(
-						`the server stage of a policy on {channel.qualified} raised: {tostring(failure)}. `
-							.. `It runs once at seal, before any packet decodes, so this is a startup error; `
-							.. `fix it there instead of letting the check run over nothing.`,
-						0
-					)
+				if result and not failed then
+					failed = result
 				end
+			end
 
-				if coroutine.status(thread) ~= "dead" then
-					error(
-						`the server stage of a policy on {channel.qualified} yielded, and a stage has to `
-							.. `finish before the first packet decodes. Remove the yield — read what is `
-							.. `already loaded, or require the module rather than waiting for it — so the `
-							.. `check never runs over a value the stage has not filled.`,
-						0
-					)
-				end
+			if failed then
+				close(channel, failed)
 			end
 		end
 	end

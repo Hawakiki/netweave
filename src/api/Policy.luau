@@ -352,9 +352,12 @@ end
 	end)
 	```
 
-	A policy attached to two channels runs its stage once. A stage that raises or yields fails the
-	seal with the policy's channel in the message — a startup error, loud — because a check that runs
-	before its stage did would be a policy deciding on nothing.
+	A policy attached to two channels runs its stage once. ~~A stage that raises or yields fails the
+	seal with the policy's channel in the message.~~ A stage that raises or yields **closes the
+	channels this policy is attached to**: every request on them is refused, with a reason naming the
+	channel and the failure, and the failure is reported once at `handler` — because a check that runs
+	before its stage did would be a policy deciding on nothing. The other channels are served, and no
+	batch is lost to it (`PLAN-M6` phase 2, M6-31).
 
 	:::caution
 	The inner function must not yield. It runs inside the receive loop, holding a `ctx` that is
@@ -387,6 +390,11 @@ function Policy.policy<T>(factory: Factory<T>): Policy<T>
 	return callable(check, factory, stages)
 end
 
+--[[ The reason a composition gives for a member that returned something other than a verdict.
+     Constant, because the check runs per request, and it says what to write instead. ]]
+local NOT_A_VERDICT = "a policy in nw.all returned something other than a verdict; return nw.allow() "
+	.. "or nw.deny(reason) from every check"
+
 --[=[
 	@within Policy
 	@function all
@@ -401,6 +409,11 @@ end
 
 	A value passed to [Policy.allow] is threaded onward, so policies compose as a narrowing
 	pipeline: the second sees what the first approved, not what arrived.
+
+	A member allows only with a verdict whose `ok` is exactly `true` — what [Policy.allow] returns —
+	the same rule a bare policy is held to. Anything else a member returns, `{ ok = "yes" }` or
+	nothing at all, is a denial. ~~A member's `ok` was read as truthy~~, so until `PLAN-M6` phase 2 a
+	verdict refused bare was admitted once wrapped (M6-30).
 
 	:::caution
 	The composition takes no configuration: configure the members, not the result.
@@ -465,19 +478,30 @@ function Policy.all<T>(...: Configured<T>): Configured<T>
 		      last value.
 		Effects: runs every member up to the first denial, each of which is game code, and overwrites
 		         the shared verdict record through `Policy.allow` or `Policy.deny`. Allocates nothing.
-		On error: a denial is the verdict returned. What a member raises goes through unchanged, to
-		          the transport that called the check.
-		Requires: each member returns the verdict from `nw.allow` or `nw.deny`. It is read before the
-		          next member runs, because that member overwrites it.
+		On error: a denial is the verdict returned, and so is a member's verdict that is not one —
+		          not a table, or a table whose `ok` is not `true`. What a member raises goes
+		          through unchanged, to the transport that called the check.
+		Requires: none of the members' verdicts. Each is read before the next member runs, because
+		          that member overwrites the shared record.
+
+		`ok == true`, not truthy, and only off a table: the rule `Inbound.decide` applies to the
+		verdict this function returns (`PLAN-M3` D-2). The member's verdict was read here with `not
+		verdict.ok`, so a member returning `{ ok = "false" }` — refused when attached bare — was
+		rewritten into `nw.allow` and admitted once wrapped, and a member returning nothing raised
+		in the VM's words (M6 audit API-2, M6-30).
 	]]
 	local function composed(ctx: Context.Ctx, payload: T): Verdict
 		local current: any = payload
 
 		for index = 1, count do
-			local verdict = checks[index](ctx, current)
+			local verdict: any = checks[index](ctx, current)
+
+			if type(verdict) ~= "table" then
+				return Policy.deny(NOT_A_VERDICT)
+			end
 
 			--[[ Read out of the shared record before the next policy overwrites it. ]]
-			if not verdict.ok then
+			if verdict.ok ~= true then
 				return Policy.deny(verdict.reason or "denied")
 			end
 

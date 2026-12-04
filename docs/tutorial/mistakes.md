@@ -77,8 +77,9 @@ ServerStorage`.
 **The fix.** ~~The seam: the shared file exports an empty `server` table, the server fills it before
 any traffic, and the check reads it and denies when it is empty.~~ Since `PLAN-M5` phase 7 the
 factory returns a second function, the **server stage**, and does the `require` there: netweave runs
-it once on the server at seal, before any packet decodes, and never on the client, and a stage that
-raises fails the seal loudly. The seam still works for a library older than that. A `require`
+it once on the server at seal, before any packet decodes, and never on the client, and ~~a stage
+that raises fails the seal loudly~~ a stage that raises closes its channels: every request on them is
+refused, and the failure is reported once at `handler`. The seam still works for a library older than that. A `require`
 inside the check also works and is cached, but its first call runs the module body inside the
 receive loop, and a check must not yield.
 

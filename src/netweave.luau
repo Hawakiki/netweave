@@ -319,13 +319,25 @@ end
 
 --[=[
 	@within netweave
-	@prop config Config
+	@prop config { snapshot: () -> Snapshot, describe: () -> { Described } }
 	@within netweave
 
 	The settings themselves: `nw.config.snapshot()` for what is in force, `nw.config.describe()`
-	for every rule with its default and one line on what it reports.
+	for every rule with its default and one line on what it reports. [netweave.configure] is how
+	they change.
+
+	:::note
+	~~`nw.config` is the `Config` module.~~ Since `PLAN-M6` phase 2 it is a frozen table of those two
+	functions and nothing else. It was the module itself, unfrozen, so one assignment through the
+	public, typed table — `nw.config.severityOf = function() return "off" end` — silenced every rule
+	with no cast, and `nw.config.reset()` threw a game's configuration away (M4 report finding 9; M6
+	audit API-8, M6-47).
+	:::
 ]=]
-nw.config = Config
+nw.config = table.freeze({
+	snapshot = Config.snapshot,
+	describe = Config.describe,
+})
 
 --[=[
 	@within netweave
@@ -561,22 +573,46 @@ export type Rules = Config.Rules
 ]=]
 export type Limits = Config.Limits
 
+--[[
+	The modules behind `nw.internal` are frozen here, where the package is assembled, so that a
+	reach into them can call and cannot replace: until `PLAN-M6` phase 2 `nw.internal.config` was
+	the live `Config` table, and `nw.internal.observer.setSink`'s neighbours could be overwritten as
+	easily as called (M4 report finding 9; M6 audit API-8, M6-47). Here and not at each module's
+	return, because a module required on its own by a test is the same table either way, and this is
+	the one place that knows which modules the package exposes. No module writes its own fields
+	after load — measured by grep, and by the suite running against frozen tables.
+]]
+for _, module: any in { Config, Transport, Context, Observer, Namespace, View } do
+	if not table.isfrozen(module) then
+		table.freeze(module)
+	end
+end
+
 --[=[
-	@prop internal table
+	@prop internal unknown
 	@within netweave
 	@private
 
 	The seams M2 attaches to, and the resets the test suite needs. Not part of the public surface:
 	everything here either belongs to a milestone that has not landed or exists to undo state that
 	a game has no reason to undo.
+
+	:::note
+	Typed `unknown`, so reaching in takes a cast — `(nw.internal :: any).observer` — and the cast is
+	the line a reviewer sees. It was typed in full and needed none, so a game could switch off its own
+	library with no mark in its source but a name that says internal (M6 audit API-8, M6-47). The
+	modules behind it are frozen: they can be called, not changed.
+	:::
 ]=]
-nw.internal = table.freeze({
-	config = Config,
-	transport = Transport,
-	context = Context,
-	observer = Observer,
-	namespaces = Namespace,
-	view = View,
-})
+nw.internal = (
+	table.freeze({
+		config = Config,
+		transport = Transport,
+		context = Context,
+		observer = Observer,
+		namespaces = Namespace,
+		view = View,
+	}) :: any
+) :: unknown
 
 return table.freeze(nw)

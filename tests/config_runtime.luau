@@ -430,6 +430,34 @@ do
 	refuses("an infinite rate is refused even with the lint off", declare(math.huge), "G2")
 	refuses("so is zero", declare(0), "G2")
 
+	--[[
+		The depth of the bucket is the same declaration spelled with the other field (M6-45). A
+		sender's bucket opens full, so `rate = 1, burst = 2^53` admitted a million packets in one
+		instant and the lint, which looked at `rate` only, said nothing. Before the fix:
+		"FAIL  an unreachable burst at "error": expected a refusal, got none".
+	]]
+	local function deep(burst: number)
+		return function()
+			nw.signal({ data = t.u8, rate = 1, burst = burst })
+		end
+	end
+
+	Config.configure({ rules = { rateUnbounded = "error" } })
+
+	refuses('an unreachable burst at "error"', deep(2 ^ 53), "burst = ")
+	refuses("one past the threshold", deep(10001), "effectively unlimited")
+
+	ok = attempt(deep(10000))
+	check("the threshold itself is a burst that binds", ok == true)
+
+	ok = attempt(deep(60))
+	check("and an ordinary burst declares cleanly", ok == true)
+
+	Config.configure({ rules = { rateUnbounded = "off" } })
+
+	ok = attempt(deep(2 ^ 53))
+	check('"off" lets a burst past it through, as it does a rate', ok == true)
+
 	Config.reset()
 end
 -- ---------------------------------------------------------------------------------------------

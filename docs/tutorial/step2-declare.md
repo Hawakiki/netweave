@@ -117,4 +117,13 @@ first packet" is one that *arrives*, so require every namespace before anything 
 `WaitForChild` between requiring netweave and requiring this module is enough to lose the race
 (`docs/WIRE-FORMAT.md` §3).
 
+~~The same rule on a server waits for a packet too.~~ **On a server it does not wait for a packet
+at all: the first frame seals.** Once a frame the server's replication tick asks for the list of
+replicated channels, and that list is the numbering, so the first `PostSimulation` after netweave
+is required seals the protocol with nothing sent or received — even in a game with no replicated
+channel. A server script that yields once between requiring netweave and its last `nw.namespace`
+raises on the next declaration, and one that yields before declaring anything has sealed an empty
+protocol. It is loud and happens on every start, so a game meets it at once; the fix is the client's
+— require every namespace module in one unbroken run, at the top of the script.
+
 **Next:** [Step 3 — Write a policy](step3-policies.md)

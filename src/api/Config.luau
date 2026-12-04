@@ -51,6 +51,8 @@
 	`RESEARCH §3.8-R` is what it costs to get wrong.
 ]]
 
+local Blame = require("./Blame")
+
 local Config = {}
 
 --[=[
@@ -83,14 +85,14 @@ export type Severity = "off" | "warn" | "error"
 	.parse Severity? -- bytes that did not decode against the channel's schema
 	.budget Severity? -- a sender over the channel's declared `rate`
 	.authorize Severity? -- a policy said no
-	.handler Severity? -- the game's own handler threw
+	.handler Severity? -- the game's own handler threw, or an observer yielded or first raised
 	.queue Severity? -- a channel with no listener overflowed its queue, or a query arrived with no handler
 	.send Severity? -- an outgoing payload was refused before it left
 	.protocol Severity? -- a peer joined on a different set of channel definitions
 	.query Severity? -- a call came back without an answer; on a server, a repeated call id or a player at `callsInFlight`
 	.direction Severity? -- a peer sent on a channel it is the receiver of
 	.replicate Severity? -- a replicated channel is holding more baselines than its limit allows
-	.rateUnbounded Severity? -- a `rate` so large it cannot bind, declared as if it were a limit
+	.rateUnbounded Severity? -- a `rate` or `burst` so large it cannot bind, declared as if it were a limit
 
 	Ten of the eleven are the stages of [Observer.Stage], because a rejection already carries the
 	stage it happened at and inventing a second vocabulary for the same things would only make them
@@ -553,7 +555,7 @@ local RULES: { [string]: Rule } = {
 		default = "error",
 		floor = "off",
 		wire = true,
-		summary = "the game's own handler threw",
+		summary = "the game's own handler threw, or an nw.observe callback yielded or first raised",
 	},
 	queue = {
 		default = "warn",
@@ -617,7 +619,7 @@ local RULES: { [string]: Rule } = {
 		default = "warn",
 		floor = "off",
 		wire = false,
-		summary = "a rate large enough that it cannot bind",
+		summary = "a rate or burst large enough that it cannot bind",
 	},
 }
 table.freeze(RULES)
@@ -695,8 +697,8 @@ end
 	Does: raises the "no such setting, rule or limit" error for `name`, listing the names in `set`
 	      in alphabetical order. Never returns.
 	Effects: none.
-	On error: always raises, at level 3. The value is the game's own argument to `nw.configure`,
-	          never wire data.
+	On error: always raises, naming the game's line (`Blame.level`). The value is the game's own
+	          argument to `nw.configure`, never wire data.
 	Requires: called while `Config.configure` is running, before it has written anything.
 
 	An unknown key is an error rather than a shrug, and that is the one place this module is
@@ -705,7 +707,7 @@ end
 	a support thread. `handler` versus `handlers` should not be a debugging session.
 ]]
 local function reject(field: string, name: string, set: { [string]: any }): never
-	error(`nw.configure: no such {field} \`{name}\`. Known {field}s: {known(set)}`, 3)
+	error(`nw.configure: no such {field} \`{name}\`. Known {field}s: {known(set)}`, Blame.level(3))
 end
 
 --[[
@@ -713,9 +715,9 @@ end
 	      rule, `value` one of "off", "warn" and "error", and not below the rule's `floor`.
 	Effects: none. It does not write the `severity` table; `Config.configure` does, once every
 	         entry has passed.
-	On error: raises at level 3, naming the rule and what was given: no such rule (through
-	          `reject`), not a severity, or below the floor. Game source, never wire data.
-	Requires: called directly from `Config.configure`, which is what level 3 is counted from.
+	On error: raises, naming the game's line (`Blame.level`), the rule and what was given: no such
+	          rule (through `reject`), not a severity, or below the floor. Game source, never wire data.
+	Requires: called directly from `Config.configure`, which the fallback level 3 is counted from.
 ]]
 local function readSeverity(name: string, value: any): Severity
 	local rule = RULES[name]
@@ -729,12 +731,15 @@ local function readSeverity(name: string, value: any): Severity
 			`nw.configure: rule \`{name}\` takes "off", "warn" or "error", got {typeof(value) == "string" and `"{value}"` or typeof(
 				value
 			)}`,
-			3
+			Blame.level(3)
 		)
 	end
 
 	if RANK[value] < RANK[rule.floor] then
-		error(`nw.configure: rule \`{name}\` cannot go below "{rule.floor}" — {rule.summary}`, 3)
+		error(
+			`nw.configure: rule \`{name}\` cannot go below "{rule.floor}" — {rule.summary}`,
+			Blame.level(3)
+		)
 	end
 
 	return value
@@ -745,9 +750,9 @@ end
 	      limit, and `value` a whole number inside that limit's `min` and `max`.
 	Effects: none. It does not write the `limit` table; `Config.configure` does, once every entry
 	         has passed.
-	On error: raises at level 3, naming the limit and what was given: no such limit (through
-	          `reject`), not a whole number, or out of range. Game source, never wire data.
-	Requires: called directly from `Config.configure`, which is what level 3 is counted from.
+	On error: raises, naming the game's line (`Blame.level`), the limit and what was given: no such
+	          limit (through `reject`), not a whole number, or out of range. Game source, never wire data.
+	Requires: called directly from `Config.configure`, which the fallback level 3 is counted from.
 ]]
 local function readLimit(name: string, value: any): number
 	local bounds = LIMITS[name]
@@ -757,11 +762,11 @@ local function readLimit(name: string, value: any): number
 	end
 
 	if type(value) ~= "number" or value ~= value or value % 1 ~= 0 then
-		error(`nw.configure: limit \`{name}\` takes a whole number, got {tostring(value)}`, 3)
+		error(`nw.configure: limit \`{name}\` takes a whole number, got {tostring(value)}`, Blame.level(3))
 	end
 
 	if value < bounds.min or value > bounds.max then
-		error(`nw.configure: limit \`{name}\` is {value}, outside {bounds.min}..{bounds.max}`, 3)
+		error(`nw.configure: limit \`{name}\` is {value}, outside {bounds.min}..{bounds.max}`, Blame.level(3))
 	end
 
 	return value
@@ -807,7 +812,7 @@ end
 ]=]
 function Config.configure(settings: Settings)
 	if type(settings) ~= "table" then
-		error(`nw.configure takes a table of settings, got {typeof(settings)}`, 2)
+		error(`nw.configure takes a table of settings, got {typeof(settings)}`, Blame.level(2))
 	end
 
 	local given = settings :: { [string]: any }
@@ -828,7 +833,10 @@ function Config.configure(settings: Settings)
 
 	if given.rules ~= nil then
 		if type(given.rules) ~= "table" then
-			error(`nw.configure: \`rules\` is a table of rule names, got {typeof(given.rules)}`, 2)
+			error(
+				`nw.configure: \`rules\` is a table of rule names, got {typeof(given.rules)}`,
+				Blame.level(2)
+			)
 		end
 
 		for name, value in given.rules :: { [string]: any } do
@@ -838,7 +846,10 @@ function Config.configure(settings: Settings)
 
 	if given.limits ~= nil then
 		if type(given.limits) ~= "table" then
-			error(`nw.configure: \`limits\` is a table of limit names, got {typeof(given.limits)}`, 2)
+			error(
+				`nw.configure: \`limits\` is a table of limit names, got {typeof(given.limits)}`,
+				Blame.level(2)
+			)
 		end
 
 		for name, value in given.limits :: { [string]: any } do
@@ -847,7 +858,7 @@ function Config.configure(settings: Settings)
 	end
 
 	if given.contextGuard ~= nil and type(given.contextGuard) ~= "boolean" then
-		error(`nw.configure: \`contextGuard\` is a boolean, got {typeof(given.contextGuard)}`, 2)
+		error(`nw.configure: \`contextGuard\` is a boolean, got {typeof(given.contextGuard)}`, Blame.level(2))
 	end
 
 	for name, value in rules do

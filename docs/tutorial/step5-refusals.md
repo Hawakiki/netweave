@@ -48,7 +48,7 @@ stopped, and most of them can only be reached by a peer that is broken or hostil
   decode as the wrong channel, so the whole peer is refused.
 - `authorize` — a policy said `nw.deny`.
 - `handler` — the game's own handler raised. The packet cost nothing else. Also, with channel `?`
-  and no player: an observer of yours yielded (below).
+  and no player: an observer of yours yielded, or raised for the first time (below).
 - `queue` — nothing is listening on that channel yet and the backlog is full. A query keeps no
   backlog, so a request that arrives with no `:handle` attached is reported here at once, on the
   server, and declined.
@@ -83,7 +83,8 @@ used to hold the read open while the next player's batch arrived — which let o
 read as another's. So the callback runs on a thread of netweave's own, and one that yields is
 **detached and not called again**; the yield is reported once, at stage `handler` on channel `?`,
 with a console line carrying the stack of the callback that waited. Copy what you need and let the
-slow work wait somewhere else:
+slow work wait somewhere else. An observer that *raises* stays attached, and its first raise is
+reported the same way, with its error in the reason; later raises by the same callback are not:
 
 ```lua
 nw.observe(function(rejection)

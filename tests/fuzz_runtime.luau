@@ -1205,7 +1205,9 @@ end
 
 Namespace.reset()
 Observer.reset()
-nw.internal.config.reset()
+
+local internal: any = nw.internal
+internal.config.reset()
 
 suite.finish()
 

@@ -132,8 +132,11 @@ end)
 ```
 
 The check can cast `wallet` without a guard, because the stage has run before the first packet
-that could reach the check: a stage that raises or yields fails the seal with the channel named,
-loudly, at startup, rather than letting a check run over nothing. A policy attached to two
+that could reach the check: ~~a stage that raises or yields fails the seal with the channel named,
+loudly, at startup~~ a stage that raises or yields closes the channels its policy is on — every
+request refused, with the channel and the failure in the reason, and the failure reported once at
+`handler` — rather than letting a check run over nothing. Until M6 it raised instead, and from the
+second batch on the check ran over nothing after all. A policy attached to two
 channels — or a member of two `nw.all` compositions — runs its stage once. A `require` inside the
 stage is fine, because the stage runs synchronously at seal and never inside the receive loop.
 

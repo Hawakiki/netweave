@@ -187,14 +187,42 @@ local record: Rejection = {
 	bytes = 0,
 }
 
+--[[ What the last observer to raise raised, left by `report` for `run` to read: `xpcall`'s own
+     second result cannot be named under the analyzer, because an observer returns nothing. ]]
+local raisedMessage: any = nil
+
 --[[
 	An observer is game code and can therefore throw. If it did so straight into the receive loop
 	it would abort the batch — the exact failure G4 exists to prevent, reintroduced by the
 	mechanism meant to report it. `xpcall` with a shared handler allocates no closure per call.
 ]]
-local function report(message: string): string
+local function report(message: any): any
+	raisedMessage = message
 	return message
 end
+
+--[[
+	And when one does raise, that is said once, per observer (M6 audit DOC-12, M6-41).
+
+	The `xpcall` above kept the batch safe and dropped the error on the floor, so a game whose
+	monitoring failed on every refusal heard nothing — no line, no report, no count. Said the way a
+	yield is (D-16): a report of its own at stage `handler`, channel "?", after the walk. Unlike a
+	yield, a raise does not detach the observer — it hurt nothing but itself — so it is called again,
+	and only its first raise is reported: the next refusal's raise is the same bug, at a rate a peer
+	chooses. Keyed weakly by the function, so an observer that is removed is not kept alive by
+	having raised once.
+]]
+local raisedBefore: { [Observer]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
+--[[ The message of an observer's first raise, handed from the runner to `deliver`, which takes it
+     after each resume. At most one is ever waiting: a runner runs one observer per resume. ]]
+local pendingRaise: string? = nil
+
+--[[ The front of that report's reason, constant, naming the fix; the raise's own message follows. ]]
+local OBSERVER_RAISED = "an nw.observe callback raised, and it is still attached; this is said once "
+	.. "for each callback. netweave caught it, so the batch and the other callbacks were not "
+	.. "affected, but the callback did not finish its work for this or any rejection where it raises "
+	.. "again. Fix the callback, or guard the part that can fail with pcall. It raised: "
 
 --[[
 	An observer is game code and can therefore **yield**, and that was the worse half (`PLAN-M6`
@@ -244,7 +272,9 @@ local OBSERVER_YIELDED = "an nw.observe callback yielded, so it was detached and
 	         did yield, `deliver` has taken this thread out of `runners` by the time it is resumed,
 	         and the function then returns instead of parking: a thread nothing will resume again
 	         ends, rather than waiting for ever.
-	On error: none. An observer that raises is caught and its error discarded.
+	On error: none. An observer that raises is caught; the first time a given observer does, its
+	          message is left in `pendingRaise` for `deliver` to report, and later raises are
+	          discarded.
 	Requires: started by `deliver` with `coroutine.resume(thread, observer, depth)`, and stored at
 	          `runners[depth]` before that first resume.
 ]]
@@ -252,7 +282,14 @@ local function run(observer: Observer, depth: number)
 	local me = coroutine.running()
 
 	while true do
-		xpcall(observer, report, record)
+		local ok = xpcall(observer, report, record)
+
+		if not ok and not raisedBefore[observer] then
+			raisedBefore[observer] = true
+			pendingRaise = tostring(raisedMessage)
+		end
+
+		raisedMessage = nil
 
 		if runners[depth] ~= me then
 			return
@@ -431,14 +468,18 @@ end
 	      registration order — each on the runner of this depth, never on the calling thread —
 	      then writes the console line. An observer that yields is detached, and once every other
 	      observer has been called, reported in turn: channel "?", stage `handler`, zero bytes,
-	      the one constant reason.
+	      the one constant reason. An observer that raises for the first time is reported the same
+	      way after those, its message behind a constant front; it stays attached.
 	Effects: `tally` and `announce`, as they say. Fills the record, and when the report was made
 	         from inside an observer puts back what the record held, so that observer and the ones
 	         behind it go on reading their own rejection. Raises `emitting` for the walk, so a
 	         removal made meanwhile is a tombstone. Game code runs (the observers). On a yield: the
 	         runner is taken out of `runners`, the observer's slot becomes a tombstone, and one
-	         table is allocated to remember the parked thread until it is reported.
-	On error: none, and it does not yield. An observer that raises is caught on the runner; a runner
+	         table is allocated to remember the parked thread until it is reported. On an
+	         observer's first raise: it is marked in `raisedBefore`, and one table and one string
+	         are allocated to carry the report.
+	On error: none, and it does not yield. An observer that raises is caught on the runner, and
+	          reported on its first raise only; a runner
 	          that could not be resumed, or ended, is dropped and replaced on the next call.
 	Requires: none. Reached for every packet a hostile peer has refused, from inside the read phase,
 	          which is why it may not yield and why it allocates nothing unless an observer yields.
@@ -481,6 +522,7 @@ local function deliver(
 	     once, because it is also the index of the runner this walk uses throughout. ]]
 	local depth = emitting
 	local lost: { thread }? = nil
+	local raises: { string }? = nil
 
 	for index = 1, count do
 		local observer = observers[index]
@@ -496,6 +538,19 @@ local function deliver(
 			--[[ The depth rides along on every resume and is read on the first: it is the second
 			     parameter of `run`, and a parked runner takes the observer and drops the rest. ]]
 			local resumed, signal = coroutine.resume(runner, observer, depth)
+
+			--[[ Taken at once, before the next observer can run and leave one of its own. Allocates
+			     only on an observer's first raise. ]]
+			local raised = pendingRaise
+
+			if raised ~= nil then
+				pendingRaise = nil
+
+				local messages = raises or {}
+
+				raises = messages
+				table.insert(messages, OBSERVER_RAISED .. raised)
+			end
 
 			if signal ~= PARKED then
 				--[[ Not parked, so not reusable — whether it yielded, ended, or could not be
@@ -540,6 +595,14 @@ local function deliver(
 		end
 	end
 
+	--[[ The same, for a first raise. It ends for the same reason: an observer that raises again on
+	     this report has raised before, and is not reported twice. ]]
+	if raises then
+		for _, raised in raises do
+			deliver("?", nil, "handler", raised, 0, nil)
+		end
+	end
+
 	--[[ Still inside somebody's walk, so this was a report from an observer: it gets its record
 	     back. Last, after the yield reports above, which are reports made from here too. ]]
 	if emitting > 0 then
@@ -559,6 +622,11 @@ end
 
 	Registers a rejection observer. Several may be registered; each is called in registration
 	order, and one that throws does not stop the others or the batch.
+
+	An observer that throws stays attached, and its **first** throw is reported once as a rejection
+	of its own — channel `"?"`, stage `handler`, zero bytes, a reason that ends with the error — so a
+	game's monitoring failing on every refusal is not silent. Later throws by the same function are
+	not reported again.
 
 	```lua
 	local stop = nw.observe(function(rejection)
@@ -635,8 +703,9 @@ end
 	shared [Observer.Rejection] record, counts the refusal for [Observer.diagnostics], runs every
 	observer — game code, each on a thread that is not the caller's — and then writes to the console
 	sink, subject to the stage's severity and the `repeatsPerDiagnostic` limit, both read from
-	`Config` on each call. An observer that raises is caught and its error is discarded: nothing
-	reports it. An observer that yields is detached, and that is reported as a rejection of its own:
+	`Config` on each call. An observer that raises is caught; its first raise is reported as a
+	rejection of its own — channel `"?"`, stage `handler`, zero bytes — and later ones are not. An
+	observer that yields is detached, and that is reported as a rejection of its own:
 	channel `"?"`, stage `handler`, zero bytes.
 	:::
 ]=]
@@ -758,7 +827,8 @@ end
 	:::caution
 	It clears more than the observers: the refusal counters and their `since`, the paced counts, the
 	repeat suppression (so every channel and stage prints again), a sink set with
-	[Observer.setSink], and the threads observers are called on — the next report makes a new one.
+	[Observer.setSink], the threads observers are called on — the next report makes a new one — and
+	which observers have already had a raise reported.
 	:::
 ]=]
 function Observer.reset()
@@ -767,6 +837,8 @@ function Observer.reset()
 	table.clear(tallies)
 	table.clear(paced)
 	table.clear(runners)
+	table.clear(raisedBefore)
+	pendingRaise = nil
 	count = 0
 	emitting = 0
 	tombstones = false

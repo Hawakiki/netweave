@@ -1,5 +1,5 @@
 --!strict
--- netweave:expect 53
+-- netweave:expect 55
 
 --[[
 	The negative controls for the declaration surface. Every statement below **must** fail
@@ -511,6 +511,14 @@ forwarded.server.annotated:listen(
 		giveItem(...)
 	end
 )
+
+--[[
+	The public surface is what the documents say it is (M6-47). `nw.internal` is typed `unknown`, so
+	reaching into it takes a cast; `nw.config` is `snapshot` and `describe`, so the reset and the
+	rule table the module carried are not on it. Each was reachable with no cast and no diagnostic.
+]]
+local _reached = nw.internal.observer -- netweave:reject unknown
+nw.config.reset() -- netweave:reject reset
 
 --[[ Should error, and does not: the whole parameter list as a pack. ]]
 forwarded.server.whole:listen(function(...)
