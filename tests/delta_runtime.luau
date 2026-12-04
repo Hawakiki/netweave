@@ -603,6 +603,14 @@ do
 		The reader was the side that was wrong, so **the bytes are pinned here as well as the value**:
 		a later repair that set the bit instead would change what a v1 writer produces, and this is
 		the assertion that says so.
+
+		~~It said so.~~ The owner chose that change under `PLAN-M6` D-2, for a different defect: a
+		snapshot folded into a value the receiver still held kept the optionals it did not carry. A
+		change against nothing now sets every bit — the nested struct's, and the optional's as
+		"changed, not there now" — in the same two bytes. So the pin below is the new flag byte, and
+		the bytes a writer sent before it are read by hand underneath: the reader's blank path, which
+		no v1 writer reaches any more, is what still reads them, and a patch against a baseline this
+		endpoint has lost is the same bytes.
 	]]
 	local optional = t.optional(t.u8)
 
@@ -634,7 +642,23 @@ do
 	equals("and nothing in it", if arrived then next(arrived.extra) else 0, nil)
 
 	equals("it is the two bytes it always was", buffer.len(packed), 2)
-	equals("the root's bit and the scalar's, and not the nested struct's", buffer.readu8(packed, 0), 0x11)
+	equals(
+		"~~the root's bit and the scalar's, and not the nested struct's~~ every bit, since D-2",
+		buffer.readu8(packed, 0),
+		0x17
+	)
+
+	local before = buffer.create(2)
+	buffer.writeu8(before, 0, 0x11)
+	buffer.writeu8(before, 1, 1)
+	Buffer.beginRead(before, nil)
+
+	local fromBefore, refusedBefore = Delta.build(Ir.lower(schema)).apply(nil)
+
+	check("the bytes a writer sent before D-2 are read to their end", Buffer.remaining() == 0)
+	Buffer.load(nil)
+	equals("and are not a reason to refuse the subject", refusedBefore, nil)
+	check("arriving as the same value", deepEquals(fromBefore, { n = 1, extra = {} }))
 
 	--[[ What was built is a baseline like any other: the next change folds into it, in both
 	     directions. ]]
@@ -846,6 +870,147 @@ do
 	check("as that struct with nothing in it", hollow ~= nil and next(hollow.extra) == nil)
 
 	Buffer.load(nil)
+end
+
+do
+	--[[
+		**A change against nothing is the whole value, whatever it is folded into.**
+
+		"Against nothing" is what the *sender* believes, and the receiver does not always agree: a
+		resync honoured a window late lands on a client the first answer already refilled, and a
+		client past `baselinesPerClient` is written whole every tick while holding the last one
+		(`tests/replication_runtime.luau` runs both through the real tick). The differ, asked whether
+		an absent optional had moved from nil, said no — so the snapshot left the bit clear, the
+		reader took clear for *unchanged*, and the optional the server had cleared stayed on the
+		client. `{ n = 2 }` over `{ n = 1, tag = 9 }` was `{ n = 2, tag = 9 }`, with nothing said
+		(`PLAN-M6`, found with the resync fix).
+
+		Every assertion that folds into a held value here fails against that writer.
+	]]
+	local schema = t.struct({ n = t.u8, tag = t.optional(t.u8) })
+	local delta = Delta.build(Ir.lower(schema))
+
+	local function take(old: any, new: any): buffer
+		Buffer.take()
+		Buffer.load(nil)
+		delta.write(old, new)
+		return (Buffer.take())
+	end
+
+	local whole = take(nil, { n = 2, tag = nil })
+
+	Buffer.beginRead(whole, nil)
+	local folded, refused = delta.apply({ n = 1, tag = 9 })
+
+	equals("a change against nothing folds into a value that is there", refused, nil)
+	equals("with the field it carries", folded.n, 2)
+	equals("and without the optional the sender does not have", folded.tag, nil)
+
+	--[[ The claim that this is nothing new on the wire, as bytes: the snapshot of a value with an
+	     absent optional is the packet a patch clearing that optional and moving everything else
+	     always was. Same bits, same length, read by the same reader. ]]
+	local patch = take({ n = 1, tag = 9 }, { n = 2, tag = nil })
+
+	equals(
+		"it is byte for byte the patch that clears the optional",
+		buffer.readstring(whole, 0, buffer.len(whole)),
+		buffer.readstring(patch, 0, buffer.len(patch))
+	)
+
+	Buffer.load(nil)
+	Serdes.fromSchema(schema).write({ n = 2, tag = nil })
+
+	equals("and still costs what the whole value would have", buffer.len(whole), buffer.len((Buffer.take())))
+
+	--[[ An optional with a default is the same hole with a different word for absent: the differ
+	     compares nil and the default as one value, so a snapshot carrying either said "unchanged"
+	     over a client holding neither. ]]
+	local preset = Delta.build(Ir.lower(t.struct({ n = t.u8, mode = t.optional(t.u8, 5) })))
+
+	local sends: { { n: number, mode: number? } } = { { n = 2 }, { n = 2, mode = 5 } }
+
+	for _, sent in sends do
+		Buffer.load(nil)
+		preset.write(nil, sent)
+
+		local packed = Buffer.take()
+		Buffer.beginRead(packed, nil)
+
+		local landed: any = preset.apply({ n = 1, mode = 7 })
+
+		check(
+			`a default {if sent.mode then "written out" else "left out"} replaces what was held`,
+			landed ~= nil and landed.mode ~= 7
+		)
+	end
+
+	--[[
+		And one level down: a nested struct whose fields are all absent optionals. Against nothing
+		the differ found nothing under it and left its bit clear, which a receiver holding the
+		subject reads as "nothing under here moved" — so `extra = {}` over a held `extra = { a = 4 }`
+		kept `a = 4`. (Against no baseline at all the same clear bit was a refusal, which is the
+		second standing loop `PLAN-M6` lists and is the reader's to answer; with the bit set there is
+		nothing for the reader to decide.)
+	]]
+	local nested = Delta.build(Ir.lower(t.struct({ n = t.u8, extra = t.struct({ a = t.optional(t.u8) }) })))
+
+	Buffer.load(nil)
+	nested.write(nil, { n = 1, extra = {} })
+
+	local hollow = Buffer.take()
+	Buffer.beginRead(hollow, nil)
+
+	local over: any = nested.apply({ n = 1, extra = { a = 4 } })
+
+	equals(
+		"a nested struct with nothing set empties the one a held value has",
+		if over then over.extra.a else 0,
+		nil
+	)
+
+	Buffer.beginRead(hollow, nil)
+
+	local arrived: any, lost = nested.apply(nil)
+
+	equals("and arrives against nothing", lost, nil)
+	check("as a struct that is there", arrived ~= nil and type(arrived.extra) == "table")
+	equals("with nothing in it", if arrived then next(arrived.extra) else 0, nil)
+
+	--[[
+		What the differ's "nil has not moved from nil" also let through: a value missing a field the
+		schema requires. It was written without the field, the receiver refused it for want of a
+		baseline and asked again, and the answer was the same packet. The writer raises on it now, as
+		it always has for the same value in a patch, and `Outbound.change` reports that at the sender.
+	]]
+	suite.failing()
+
+	Buffer.load(nil)
+
+	local wrote, said = pcall(delta.write, nil, { tag = 1 })
+
+	check("a value missing a required field is refused by the writer against nothing", not wrote)
+	check(
+		"in the words a signal uses for it, naming the field",
+		string.find(tostring(said), '[netweave] field "n" is missing', 1, true) ~= nil
+	)
+
+	Buffer.take()
+	Buffer.load(nil)
+
+	--[[ A nested struct the game left out reaches the leaves as nil, so the name is the path. ]]
+	local required = Delta.build(Ir.lower(t.struct({ n = t.u8, e = t.struct({ a = t.u8 }) })))
+	local wroteNested, saidNested = pcall(required.write, nil, { n = 1 })
+
+	check("one level down too", not wroteNested)
+	check(
+		"naming the field by its path",
+		string.find(tostring(saidNested), '[netweave] field "e.a" is missing', 1, true) ~= nil
+	)
+
+	Buffer.take()
+	Buffer.load(nil)
+
+	suite.passing()
 end
 
 do

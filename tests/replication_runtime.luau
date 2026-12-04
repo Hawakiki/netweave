@@ -2231,6 +2231,362 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- Around a resync: what the answer is folded into, and what is gone by the time it is written
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		`PLAN-M6`, "found while fixing, not fixed" — two defects, both silent, both about the gap
+		between a client giving a channel up and the server's answer landing on it.
+
+		`frame` cannot open that gap: it delivers everything the moment it is written and never runs
+		the server's inbound tick, which is what counts the resync window. So the steps are taken
+		apart here, in the order `Driver` runs them, and a packet is held where a network would be
+		holding it.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local reasons: { string } = {}
+	local stop = Observer.observe(function(rejection)
+		table.insert(reasons, rejection.reason)
+	end)
+
+	local function said(fragment: string): number
+		local count = 0
+
+		for _, reason in reasons do
+			if string.find(reason, fragment, 1, true) then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
+	local window = 6
+
+	Config.configure({ limits = { resyncTicks = window } })
+
+	local leftovers: { number } = {}
+
+	for subject in world do
+		table.insert(leftovers, subject)
+	end
+
+	for _, subject in leftovers do
+		world[subject] = nil
+		visible[subject] = nil
+	end
+
+	--[[ Whatever window an earlier section left shut is open again, so the first ask below is the
+	     one that is honoured at once. ]]
+	for _ = 1, 31 do
+		serverIn.tick()
+	end
+
+	frame()
+
+	--[[ The server's frame, and what it wrote for the clients — taken, not delivered. ]]
+	local function serverTurn(): { Frame }
+		serverIn.tick()
+		tick()
+		serverOut.flush()
+
+		local written = table.clone(toClient)
+		table.clear(toClient)
+		return written
+	end
+
+	--[[ Those packets arriving, one byte short for alice when `damaged`, and what she sent back —
+	     again taken rather than delivered. ]]
+	local function down(written: { Frame }, damaged: boolean?): { Frame }
+		for _, sent in written do
+			local peer = peers[sent.to]
+
+			if peer then
+				local packed = sent.packed
+
+				if damaged and peer.who == alice then
+					packed = buffer.create(buffer.len(sent.packed) - 1)
+					buffer.copy(packed, 0, sent.packed, 0, buffer.len(packed))
+				end
+
+				receiving = peer
+				peer.inbound.receive(packed, sent.instances, nil)
+				peer.inbound.tick()
+			end
+		end
+
+		clientOut.flush()
+
+		local asked = table.clone(toServer)
+		table.clear(toServer)
+		return asked
+	end
+
+	local function up(asked: { Frame })
+		for _, sent in asked do
+			serverIn.receive(sent.packed, sent.instances, alice)
+		end
+	end
+
+	local function whole()
+		up(down(serverTurn()))
+	end
+
+	local function make(subject: number, tag: number?)
+		world[subject] = { hp = 1, gold = 1, pos = { x = 1, y = 1 }, tag = tag }
+		sees(subject, alice, bob)
+	end
+
+	suite.failing()
+
+	-- A subject gone, and an audience left, between the ask and the answer ---------------------
+
+	--[[
+		The server answered a resync by clearing what it believed the client had, and the tick's two
+		removal passes both ask that record who to tell. So a subject destroyed after the ask and
+		before the tick was told to nobody: the server had forgotten the client was told of it, the
+		client had cleared its own baselines in order to ask, and the listener's copy stayed for the
+		session. The same for a client that left a subject's audience in that gap.
+
+		Bob is the control: he asked for nothing, so his removals always arrived.
+	]]
+	make(1001)
+	make(1002)
+	make(1003)
+	whole()
+
+	check(
+		"three subjects arrive",
+		agrees(alice, 1001) and agrees(alice, 1002) and agrees(alice, 1003) and agrees(bob, 1002)
+	)
+
+	peers[alice].resyncs = 0
+	world[1001].hp = 2
+	up(down(serverTurn(), true))
+
+	equals("a change that does not arrive whole is asked for again", peers[alice].resyncs, 1)
+	equals("and the client holds nothing meanwhile", peers[alice].baselines.of(nil, channel, 1002), nil)
+	check("while its listener still has what it was told", mirrorOf(alice)[1002] ~= nil)
+
+	world[1002] = nil
+	sees(1003, bob)
+	whole()
+
+	equals(
+		"a subject destroyed before the answer is taken off the client that asked",
+		mirrorOf(alice)[1002],
+		nil
+	)
+	equals("as it is off the one that did not", mirrorOf(bob)[1002], nil)
+	equals("an audience left before the answer is taken off her too", mirrorOf(alice)[1003], nil)
+	check("while the client still in it keeps the subject", agrees(bob, 1003))
+	check("and the subject still there is put right", agrees(alice, 1001))
+	equals("the server forgets the one that is gone", serverBaselines.of(alice, channel, 1002), nil)
+	equals("and the one she left", serverBaselines.of(alice, channel, 1003), nil)
+	check(
+		"and holds a value, not the marker, for the one it answered",
+		serverBaselines.of(alice, channel, 1001) ~= Baseline.STALE
+	)
+	check(
+		"the same table the other client's baseline is",
+		serverBaselines.of(alice, channel, 1001) == serverBaselines.of(bob, channel, 1001)
+	)
+
+	attempts = 0
+
+	local quiet = 0
+
+	for _, sent in serverTurn() do
+		quiet += buffer.len(sent.packed)
+	end
+
+	equals("none of it is said twice", quiet, 0)
+	equals("or asked about", attempts, 0)
+
+	--[[ And an ask that was deferred, honoured by the server's own tick a window later, with a subject
+	     destroyed in that frame. The second ask is sent by hand: a client that asks twice inside a
+	     window is the next block, where it is honest. ]]
+	make(1004)
+	whole()
+	check("another subject arrives", agrees(alice, 1004))
+
+	clientOut.resync(channel)
+	up(down({}))
+
+	equals("an ask inside the window is deferred", said("inside the window"), 1)
+	check("and marks nothing yet", serverBaselines.of(alice, channel, 1004) ~= Baseline.STALE)
+
+	local closed = 0
+
+	repeat
+		serverIn.tick()
+		closed += 1
+	until serverBaselines.of(alice, channel, 1004) == Baseline.STALE or closed > 4 * window
+
+	check(`the window closes and the ask is honoured, {closed} ticks on`, closed <= window)
+
+	world[1004] = nil
+	tick()
+	serverOut.flush()
+
+	local late = table.clone(toClient)
+
+	table.clear(toClient)
+	up(down(late))
+
+	equals(
+		"a subject destroyed in the frame a deferred ask is honoured is taken off too",
+		mirrorOf(alice)[1004],
+		nil
+	)
+	check("with everything else as the server has it", agrees(alice, 1001))
+
+	-- An optional cleared in the frame the answer is written ----------------------------------
+
+	--[[
+		The answer is a change written against nothing, and "nothing" is the server's belief. It is
+		wrong whenever a second ask is honoured after the first answer has landed — and a second ask
+		needs no dishonesty, only a network: the change the server wrote in the frame before the
+		first ask reached it arrives at a client that has just cleared its baselines, is refused for
+		want of one, and is asked about.
+
+		The differ, run against nil, called an absent optional unmoved and left its bit clear. Folded
+		into a client that held `tag = 9`, clear is "unchanged", and the tag stayed for as long as
+		the server left it absent. Nothing was refused and nothing was reported.
+	]]
+	for _ = 1, window do
+		whole()
+	end
+
+	table.clear(reasons)
+	peers[alice].resyncs = 0
+
+	make(1010, 9)
+	whole()
+
+	equals("a subject with its optional set arrives", mirrorOf(alice)[1010].tag, 9)
+
+	--[[ The change that is lost, and the ask for it — still on its way up. ]]
+	world[1010].hp = 2
+
+	local first = down(serverTurn(), true)
+
+	equals("the first ask", peers[alice].resyncs, 1)
+
+	--[[ The server's next frame is written before that ask arrives, against the baseline it still
+	     believes in; then the ask lands and is honoured; then the change reaches a client that holds
+	     nothing. ]]
+	world[1010].gold = 2
+
+	local flying = serverTurn()
+
+	up(first)
+	up(down(flying))
+
+	equals("a change in flight when the client gave up is refused, and asked about", peers[alice].resyncs, 2)
+	equals("for want of a baseline", said("no baseline"), 1)
+	equals("and the second ask is deferred", said("inside the window"), 1)
+
+	whole()
+
+	check("the first answer puts her right", agrees(alice, 1010))
+	equals("with the optional", mirrorOf(alice)[1010].tag, 9)
+
+	closed = 0
+
+	repeat
+		serverIn.tick()
+		closed += 1
+	until serverBaselines.of(alice, channel, 1010) == Baseline.STALE or closed > 4 * window
+
+	check("the second ask is honoured when its window closes", closed <= window)
+
+	--[[ And in that frame the game clears the optional. ]]
+	world[1010].tag = nil
+	tick()
+	serverOut.flush()
+	late = table.clone(toClient)
+	table.clear(toClient)
+	up(down(late))
+
+	equals(
+		"an optional cleared in the frame the answer is written is cleared on the client",
+		mirrorOf(alice)[1010].tag,
+		nil
+	)
+	check("which is the value the server has", agrees(alice, 1010))
+	check("on the client that never asked as well", agrees(bob, 1010))
+	equals("with no third ask", peers[alice].resyncs, 2)
+
+	-- The same, with no resync anywhere: a client past `baselinesPerClient` ---------------------
+
+	--[[
+		Past the limit the server keeps no record of a subject for that client and writes it against
+		nothing on **every** tick, while the client holds what the last tick sent. So this is the
+		defect above without the timing: an optional cleared at any moment stayed on the client, on
+		honest traffic, at a limit a game reaches by having many subjects.
+	]]
+	for _ = 1, window do
+		whole()
+	end
+
+	Config.configure({ limits = { baselinesPerClient = 1 } })
+
+	make(1020, 9)
+	make(1021, 9)
+	whole()
+	whole()
+
+	check("subjects past the limit arrive", agrees(alice, 1020) and agrees(alice, 1021))
+	check(
+		"and the server has no record of at least one of them",
+		serverBaselines.of(alice, channel, 1020) == nil or serverBaselines.of(alice, channel, 1021) == nil
+	)
+
+	world[1020].tag = nil
+	world[1021].tag = nil
+	whole()
+
+	equals("an optional cleared past the limit is cleared on the client", mirrorOf(alice)[1020].tag, nil)
+	equals("whichever of them had no record", mirrorOf(alice)[1021].tag, nil)
+	check("and both are what the server has", agrees(alice, 1020) and agrees(alice, 1021))
+
+	--[[ Back under the limit before they are taken away, so the removals below have a record to be
+	     written from. A subject removed while it has none is not told to that client, which is a
+	     different defect and not this section's (reported with this change, not fixed by it). ]]
+	Config.configure({ limits = { baselinesPerClient = 1024, resyncTicks = window } })
+	whole()
+
+	suite.passing()
+
+	for _, subject in { 1001, 1003, 1010, 1020, 1021 } do
+		world[subject] = nil
+		visible[subject] = nil
+	end
+
+	whole()
+
+	--[[ Named one by one: an earlier section's `personal` channel left a subject of its own in her
+	     mirror, and that is not this section's to count. ]]
+	local remaining = 0
+
+	for _, subject in { 1001, 1002, 1003, 1004, 1010, 1020, 1021 } do
+		if mirrorOf(alice)[subject] ~= nil or mirrorOf(bob)[subject] ~= nil then
+			remaining += 1
+		end
+	end
+
+	equals("and every subject this section made leaves both clients", remaining, 0)
+
+	stop()
+	Config.reset()
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
 
 channel.handler = nil
 shared.handler = nil

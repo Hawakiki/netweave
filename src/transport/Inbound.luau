@@ -1144,9 +1144,16 @@ function Inbound.new(config: Config): Inbound
 		--[[
 			A peer asking for a replicated channel in full.
 
-			Clearing what this endpoint believes that peer has is the whole answer: the next tick
-			finds no baseline and writes a change against nothing, which is every field. There is no
+			~~Clearing what this endpoint believes that peer has is the whole answer: the next tick
+			finds no baseline and writes a change against nothing, which is every field.~~ Marking
+			what this endpoint believes that peer has as stale is the whole answer: the next tick
+			finds nothing to write a change against and writes every field. There is no
 			separate snapshot path to invoke because there is no separate snapshot.
+
+			Marked rather than cleared (`Baseline.stale`), because the peer giving up its baselines
+			did not make its listener forget the subjects. The tick has to know which ones the peer
+			was told of in order to take away the ones that are gone by the time it answers, and a
+			cleared record said none.
 
 			Refused rather than assumed when the id names nothing, or names something that is not
 			replicated — a peer that can ask about an id it made up could otherwise make the server
@@ -1192,8 +1199,9 @@ function Inbound.new(config: Config): Inbound
 			--[[
 				**Coalesced, not refused**, and the difference is the whole design.
 
-				What a resync costs is not the clear — that is a table drop — it is the tick after it,
-				which finds no baseline and writes every subject that peer can see. One five-byte
+				What a resync costs is not ~~the clear — that is a table drop~~ the marking — one
+				assignment per subject the peer holds, and only for an ask that is acted on — it is
+				the tick after it, which writes every subject that peer can see. One five-byte
 				packet a frame therefore bought a full state re-encode a frame, measured at 601 bytes
 				a frame downstream for a hundred subjects against a steady state of zero, outside
 				every budget netweave has: a replicated channel declares no `rate`, so `Budget.admit`
@@ -1228,7 +1236,7 @@ function Inbound.new(config: Config): Inbound
 			end
 
 			seen[channel] = ticks
-			store.desync(sender, channel)
+			store.stale(sender, channel)
 		end,
 
 		deliver = function(channel: any, value: any, bytes: number, id: number?)
@@ -1633,7 +1641,7 @@ function Inbound.new(config: Config): Inbound
 								seen[channel] = ticks
 							end
 
-							store.desync(who, channel)
+							store.stale(who, channel)
 						end
 					end
 				end

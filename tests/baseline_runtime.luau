@@ -125,6 +125,86 @@ end
 
 do
 	--[[
+		The fourth, which is not a way to stop existing and is here for that reason: **a client that
+		asks for a channel again is still a client that was told of its subjects.**
+
+		The server used to answer a resync with `desync`, and the record going away took with it the
+		only thing that says which subjects to take off that client. One destroyed before the tick
+		that answered was never removed (`PLAN-M6`; `tests/replication_runtime.luau` runs it through
+		the real tick). `stale` keeps the slot and replaces what is in it.
+	]]
+	local store = Baseline.new()
+
+	store.keep(alice, combat, "sword", { hp = 1 })
+	store.keep(alice, combat, "shield", { hp = 2 })
+	store.keep(alice, inventory, "gold", { n = 3 })
+	store.keep(bob, combat, "sword", { hp = 1 })
+
+	store.stale(alice, combat)
+
+	equals(
+		"a subject on a channel asked for again answers the marker",
+		store.of(alice, combat, "sword"),
+		Baseline.STALE
+	)
+	equals("every one of them", store.of(alice, combat, "shield"), Baseline.STALE)
+	check("which is not nil, so the tick still knows to take it away", Baseline.STALE ~= nil)
+	equals("the other channel is untouched", store.of(alice, inventory, "gold").n, 3)
+	equals("and so is the other client", store.of(bob, combat, "sword").hp, 1)
+	equals("nothing was released", store.held(alice), 3)
+
+	--[[ The tick's answer is `keep` over the marker, which is a replacement and counts nothing. ]]
+	check("a value kept over the marker is kept", store.keep(alice, combat, "sword", { hp = 9 }))
+	equals("and read back", store.of(alice, combat, "sword").hp, 9)
+	equals("as the slot it already was", store.held(alice), 3)
+
+	--[[ And a removal is `drop`, which releases it like any other. ]]
+	store.drop(alice, combat, "shield")
+	equals("a marked subject that is dropped is gone", store.of(alice, combat, "shield"), nil)
+	equals("and uncounted", store.held(alice), 2)
+
+	store.stale(alice, combat)
+	store.stale(alice, combat)
+	equals("asking twice marks what is there and adds nothing", store.held(alice), 2)
+
+	store.stale(bob, inventory)
+	equals("a channel with nothing on it stays that way", store.of(bob, inventory, "gold"), nil)
+	equals("for a client that is counted as before", store.held(bob), 1)
+end
+
+suite.failing()
+
+do
+	--[[
+		The bound, which the marker does not move in either direction: asking again neither frees a
+		slot nor takes one, so a client at the limit is refused the same subject before and after.
+		Refusal case, so tagged as one.
+	]]
+	watch()
+	Config.configure({ limits = { baselinesPerClient = 2 } })
+
+	local store = Baseline.new()
+
+	store.keep(alice, combat, "sword", { hp = 1 })
+	store.keep(alice, combat, "shield", { hp = 2 })
+	store.stale(alice, combat)
+
+	check(
+		"a client at the limit is still at it after asking",
+		not store.keep(alice, combat, "bow", { hp = 3 })
+	)
+	equals("and is told so", #reported, 1)
+	check("while what it held can still be answered", store.keep(alice, combat, "sword", { hp = 1 }))
+	equals("inside the same two slots", store.held(alice), 2)
+
+	Config.reset()
+	Observer.reset()
+end
+
+suite.passing()
+
+do
+	--[[
 		A client left, tested the way `PLAN-M3` tested the queued packets it forgot: interleaved
 		subjects, one departure, assert nothing of theirs survives and nothing of anyone else's
 		went with it. It is the same defect in a different table — state that outlives the

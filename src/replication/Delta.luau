@@ -285,15 +285,20 @@ local buildDiffer, buildMerger
 	What a nested struct is when **nothing below it moved and there is nothing to fall back on**, or
 	nil where there is no such value.
 
-	A change against nothing sets a nested struct's bit only if something inside it was written, and
-	a struct whose fields are all absent optionals writes nothing — so `{ n = 1, extra = {} }` goes
-	out with `extra`'s bit clear. That is the right packet: it carries every field the schema
-	requires, which is the rule `WIRE-FORMAT.md` gives for what an endpoint with no baseline accepts,
-	and setting the bit would say nothing the clear one does not. The merger read the clear bit as
-	the hole `NO_BASELINE` describes and refused it, the client gave the channel up, the server wrote
-	the same packet, and round it went: one full channel resend per `resyncTicks`, on honest data
+	A change against nothing set a nested struct's bit only if something inside it was written, and
+	a struct whose fields are all absent optionals writes nothing — so `{ n = 1, extra = {} }` went
+	out with `extra`'s bit clear. That is a packet the reader has to take: it carries every field the
+	schema requires, which is the rule `WIRE-FORMAT.md` gives for what an endpoint with no baseline
+	accepts. ~~and setting the bit would say nothing the clear one does not.~~ It did say something:
+	`PLAN-M6` D-2 has the writer set every bit against nothing (`buildWhole`), so that a snapshot
+	empties what a receiver still holding a value has there. The merger read the clear bit as the
+	hole `NO_BASELINE` describes and refused it, the client gave the channel up, the server wrote the
+	same packet, and round it went: one full channel resend per `resyncTicks`, on honest data
 	(`PLAN-M6`, found while fixing the resync loop). The root has had this case since M4 — see the
 	struct merger below — and one level down did not.
+
+	No v1 writer reaches this any more. It stays for the bytes an earlier one sends, and for a patch
+	written against a baseline this endpoint has lost that left such a struct alone — the same bytes.
 
 	Decided from the schema, at build, and not by sending the inner merger through the bits under a
 	clear one: nothing below a clear bit is read against a baseline, so nothing below it is read
@@ -415,6 +420,96 @@ function buildDiffer(node: Node): Differ
 		     its own bit for a nil, so the pair reads as "changed, and it is not there now". ]]
 		writeInner(new, flags)
 		return true
+	end
+end
+
+--[[
+	The change written against **nothing**, which has to be the whole value and was not.
+
+	It used to be the differ run with `old = nil`, and the differ's question is "did this move". An
+	optional that is absent has not moved from nil, so its bit stayed clear, and a clear bit reads as
+	*unchanged* — true only for a receiver that holds nothing. The sender cannot know that it does.
+	Three ways it holds something, each run through the real tick (`tests/replication_runtime.luau`):
+
+	  * a resync answered late. The server honours a second ask when its window closes, by which time
+	    the answer to the first has refilled the client;
+	  * a change still in flight when the client gave the channel up, folded into nothing a frame
+	    before the answer arrives;
+	  * a client past `baselinesPerClient`, which is sent every subject whole on every tick and holds
+	    the last one each time. This one needs no resync at all.
+
+	In each, `{ n = 2 }` folded into `{ n = 1, tag = 9 }` left `tag = 9` on the client for as long as
+	the server left it absent, with nothing said on either side (`PLAN-M6`, found with the resync
+	fix).
+
+	So every bit is set here and nothing is compared. An absent optional is written as *changed, and
+	not there now*: the outer bit set, and `Serdes`' optional writer clearing its own. The bits were
+	already in the layout and the reader already knew the pair, so this is the same number of bytes,
+	the same format and the same protocol hash — a snapshot now says what a patch clearing the field
+	always said.
+
+	A nested struct's bit is set whether or not anything under it is present, and for the same
+	reason: clear, `extra = {}` folded into a held `extra = { a = 5 }` left `a = 5` there.
+
+	A walk of its own rather than a flag the differ reads, so the differ's per-field path — once per
+	moved subject per recipient per frame — does not pay a branch for the one time a recipient
+	arrives.
+]]
+type Whole = (new: any, flags: Flags) -> ()
+
+local function buildWhole(node: Node, path: string?): Whole
+	if node.kind == "struct" then
+		local fields = node.fields :: { Field }
+		local count = #fields
+		local names: { string } = sized(count)
+		local wholes: { Whole } = sized(count)
+
+		for index, field in fields do
+			names[index] = field.name
+			wholes[index] = buildWhole(field.node, if path then `{path}.{field.name}` else field.name)
+		end
+
+		return function(new: any, flags: Flags)
+			for index = 1, count do
+				wholes[index](if new == nil then nil else new[names[index]], flags)
+			end
+		end
+	end
+
+	local chunk = node.chunkIndex :: number
+	local mask = node.mask :: number
+	local inner = node.inner :: Node
+
+	if inner.kind == "struct" then
+		local innerWhole = buildWhole(inner, path)
+
+		return function(new: any, flags: Flags)
+			flags[chunk] = bor(flags[chunk], mask)
+			innerWhole(new, flags)
+		end
+	end
+
+	local writeInner = Serdes.nodeCodec(inner)
+	local required = inner.kind ~= "optional"
+
+	--[[ Built once, so the refusal below costs nothing until it happens. The path, not the leaf's
+	     own name, because a nested struct the game left out arrives here as each of its leaves. ]]
+	local missing = `[netweave] field "{path or "value"}" is missing`
+
+	return function(new: any, flags: Flags)
+		flags[chunk] = bor(flags[chunk], mask)
+
+		--[[ A required field the game left out reaches the writer as nil and is refused there, at
+		     the sender, where the differ's "nil has not moved from nil" sent a value the receiver
+		     could only refuse and ask for again. Asked here rather than left to the leaf writer,
+		     whose own words for nil were the VM's ("attempt to compare number <= nil"); these are
+		     `Serdes`' words for the same refusal on a signal, so a schema says one thing whichever
+		     class refused the value. ]]
+		if required and new == nil then
+			error(missing)
+		end
+
+		writeInner(new, flags)
 	end
 end
 
@@ -585,6 +680,7 @@ function Delta.build(state: Ir.Layout): Delta
 
 	local differ = buildDiffer(inner)
 	local merger = buildMerger(inner)
+	local whole = buildWhole(inner)
 
 	--[[ There is always a scope now: the root's own bit guarantees at least one, so the schema with
 	     no fields that used to need a degenerate branch has one too. ]]
@@ -646,12 +742,13 @@ function Delta.build(state: Ir.Layout): Delta
 				return commit()
 			end
 
-			local changed = differ(old, new, accumulator)
-
-			--[[ `old == nil` is a subject this client has never seen, and it is sent even when the
-			     differ found nothing — a struct of optionals that are all absent still has to
-			     *arrive*, or the client never learns the subject exists. ]]
-			if old ~= nil and not changed then
+			if old == nil then
+				--[[ A subject this recipient is not known to hold: every field, compared against
+				     nothing, so that it is the whole value whatever the recipient does hold. It is
+				     always sent — a struct of optionals that are all absent still has to *arrive*,
+				     or the client never learns the subject exists. ]]
+				whole(new, accumulator)
+			elseif not differ(old, new, accumulator) then
 				Buffer.rollback(used, instances)
 				return false
 			end

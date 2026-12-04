@@ -225,6 +225,19 @@ is no body at all, because the subject has left that client's audience or stoppe
 So a join, a resync, an audience entry, a change and a removal are five things a game can do and one
 thing on the wire. There is no discriminator byte, because there is nothing to discriminate.
 
+**"Every field" includes an optional that is not there.** Until `PLAN-M6` the writer ran its differ
+against nil, and an absent optional has not moved from nil — so a change against nothing left that
+field's bit clear, which reads as *unchanged*. That is the whole value only for a receiver holding
+nothing, and "nothing" is the sender's belief: a resync answered a window late lands on a client an
+earlier answer refilled, and a client past `baselinesPerClient` is written whole every tick while
+holding the last one. There the optional the server had cleared stayed on the client, with nothing
+said. A change against nothing now sets every bit — an absent optional as *changed, and not there
+now*, a nested struct's bit whether or not anything under it is present — so it is the whole value
+whatever it is folded into. **No bit, byte or length was added**: it is byte for byte the packet a
+patch clearing that optional and moving everything else has always been, the reader is the one v1
+has, and the protocol hash does not move. What changed is which of two existing packets a writer
+chooses for a subject it believes the receiver does not hold.
+
 **The subject is inside the frame.** A length that did not cover it could be stepped over into the
 middle of one, and stepping over a refused packet is the guarantee the length prefix is paid for.
 
@@ -246,15 +259,19 @@ baseline for a subject therefore accepts only a change that carries every field 
 which is exactly the change written against nothing above. Anything else is a refusal, at `parse`,
 and the recovery is the packet below. Found by fuzzing the client side in M4 phase 6.
 
-**A nested struct is not itself such a field.** Its bit says something below it moved, and a change
-against nothing sets it only when something below was written — so a struct whose fields are all
-optional, with none of them there, goes out with its bit clear. A receiver with no baseline reads
-that clear bit as the struct with every optional absent (or at its default), and refuses it only
-where a field below is required. No byte changed to say this: it is what a v1 writer has always
-sent, and the reader that refused it was the defect — the client gave the channel up, asked again
-and was sent the same bytes, once per `resyncTicks` (`PLAN-M6`). What the format cannot do is tell
-that packet from a patch, written against a baseline the receiver has lost, that left such a struct
-alone; the two are the same bytes, as they already were for an optional at the top level.
+**A nested struct is not itself such a field.** Its bit says something below it moved, and
+~~a change against nothing sets it only when something below was written — so a struct whose fields
+are all optional, with none of them there, goes out with its bit clear.~~ a writer before `PLAN-M6`
+D-2 set it against nothing only when something below was written, so a struct whose fields are all
+optional, with none of them there, went out with its bit clear; since D-2 ("every field", above) the
+bit is set. A receiver with no baseline reads that clear bit as the struct with every optional absent
+(or at its default), and refuses it only where a field below is required. ~~No byte changed to say
+this: it is what a v1 writer has always sent, and the reader that refused it was the defect~~ That
+reader was a defect first: it refused what a writer then sent — the client gave the channel up,
+asked again and was sent the same bytes, once per `resyncTicks` (`PLAN-M6`). It is kept for the bytes
+an earlier writer sends and for the case the format cannot tell apart: a patch, written against a
+baseline the receiver has lost, that left such a struct alone, which is the same bytes as the
+clear-bit snapshot was, as it already was for an optional at the top level.
 
 The peer that *refused* the packet is the one that knows, so it says so, on the reserved control id:
 
@@ -262,9 +279,19 @@ The peer that *refused* the packet is the one that knows, so it says so, on the 
 resync := 0  kind:u8 = 2  length:varint  channel:varint
 ```
 
-The server's answer is to forget what it believed that peer had. The next tick then finds no
-baseline and writes a change against nothing, which is everything — there is no separate snapshot
-path to invoke, because there is no separate snapshot.
+~~The server's answer is to forget what it believed that peer had. The next tick then finds no
+baseline and writes a change against nothing~~ The server's answer is to stop believing the peer can
+read a change against what it was sent. The next tick then writes each subject as a change against
+nothing, which is everything — there is no separate snapshot path to invoke, because there is no
+separate snapshot.
+
+**What it does not forget is which subjects that peer was told of.** The peer cleared its baselines
+in order to ask, and its listener kept every subject. Until `PLAN-M6` the server cleared its record
+too, and that record is the only thing the tick has to say who is owed a removal — so a subject
+destroyed between an ask and the tick that answered it, or an audience the peer left in that gap, was
+never taken off that client. The server now marks the record instead of dropping it: the value goes
+whole, and the removal — the root bit clear, the same packet it always was — goes to a peer that is
+known to have been told. No byte changed for this.
 
 **There is no sequence number**, which is what a break detector usually needs. Roblox delivers a
 reliable `RemoteEvent` reliably and in order, so a change netweave hands to the engine arrives; ~~the

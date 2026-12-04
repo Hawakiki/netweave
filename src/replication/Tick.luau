@@ -40,6 +40,8 @@ local Recipients = require("../transport/Recipients")
 
 local Tick = {}
 
+local STALE = Baseline.STALE
+
 type Slot = {
 	--[[ Which subjects the store listed last time. A subject that was there and is not any more has
 	     to be taken off every client that has it, and nothing else would notice — it is absent from
@@ -392,6 +394,21 @@ function Tick.new(config: Config): () -> ()
 		shape: any
 	): (any, boolean)
 		local base = baselines.of(who, channel, subject)
+
+		--[[
+			A recipient that asked for the channel again holds nothing to write a change against, so
+			its value is written against nothing — and is still a recipient that was told of this
+			subject, so a removal is written against *something*: `Delta.write` sends nothing for a
+			subject that was never there, and the marker is what says this one was.
+
+			Until `Baseline.stale` existed the record was cleared when the ask arrived, and both
+			removal passes below read "no record" as "nothing to take away". A subject destroyed, or
+			a recipient leaving its audience, between an ask and the tick that answered it was never
+			taken off that client (`PLAN-M6`, found with the resync fix).
+		]]
+		if base == STALE and current ~= nil then
+			base = nil
+		end
 
 		--[[ `change` answers false when this recipient is already up to date, which is the common
 		     case and costs nothing on the wire. The baseline is only advanced when something was

@@ -1818,6 +1818,11 @@ do
 		It is bounded rather than refused: clearing a baseline already cleared costs a table lookup,
 		and however many arrive in one tick provoke one resend in the tick that follows. The most a
 		peer can extract is a whole state per tick, which is what `nw.state` sends unconditionally.
+
+		~~Cleared.~~ An honoured ask marks the peer's baselines stale and leaves them counted
+		(`Baseline.stale`): the tick writes each one whole, exactly as it did for a record that was
+		gone, and still knows which subjects the peer was told of. So "honoured" is read below as the
+		marker, and the count is asserted not to move — a peer cannot free a slot by asking either.
 	]]
 	local held = Baseline.new(true)
 
@@ -1840,7 +1845,8 @@ do
 	local survived = pcall(replicated.receive, packed, nil, mallory)
 
 	check("three hundred resync requests do not raise", survived)
-	equals("the baseline is cleared once and stays cleared", held.held(mallory), 0)
+	check("the baseline is marked to be sent whole", held.of(mallory, Replicated, 1) == Baseline.STALE)
+	equals("and is still the one slot it was", held.held(mallory), 1)
 
 	reset()
 
@@ -1927,10 +1933,25 @@ do
 		held.keep(mallory, Replicated, 2, { n = 2 })
 	end
 
+	--[[ How many of the two an ask has reached: marked stale, which is what makes the next tick write
+	     them whole. It was `held.held(mallory) == 0` while an honoured ask cleared the record. ]]
+	local function marked(): number
+		local count = 0
+
+		for subject = 1, 2 do
+			if held.of(mallory, Replicated, subject) == Baseline.STALE then
+				count += 1
+			end
+		end
+
+		return count
+	end
+
 	--[[ The first ask is honoured immediately: a client that just lost a change waits for nothing. ]]
 	repopulate()
 	ask()
-	equals("the first ask clears at once", held.held(mallory), 0)
+	equals("the first ask is honoured at once", marked(), 2)
+	equals("without releasing what the peer is counted for", held.held(mallory), 2)
 
 	--[[ Then the window is shut. Sixty more asks, each on a freshly repopulated set, the way a tick
 	     would leave it — and none of them lands. ]]
@@ -1940,7 +1961,7 @@ do
 		repopulate()
 		ask()
 
-		if held.held(mallory) == 0 then
+		if marked() > 0 then
 			cleared += 1
 		end
 	end
@@ -1956,7 +1977,7 @@ do
 		replicated.tick()
 	end
 
-	equals("what was asked for inside the window is honoured after it", held.held(mallory), 0)
+	equals("what was asked for inside the window is honoured after it", marked(), 2)
 
 	--[[ The window is a limit, not a constant: a game with a large replicated state shrinks what a
 	     peer can extract by widening it, and a test shortens it to see the edge. Two ticks. ]]
@@ -1968,15 +1989,15 @@ do
 
 	repopulate()
 	ask()
-	equals("an ask after a widened window is honoured", held.held(mallory), 0)
+	equals("an ask after a widened window is honoured", marked(), 2)
 
 	repopulate()
 	ask()
-	equals("the next one inside two ticks is not", held.held(mallory), 2)
+	equals("the next one inside two ticks is not", marked(), 0)
 
 	replicated.tick()
 	replicated.tick()
-	equals("and is honoured two ticks later", held.held(mallory), 0)
+	equals("and is honoured two ticks later", marked(), 2)
 
 	Config.reset()
 
@@ -2013,7 +2034,7 @@ do
 	local ignored = pcall(guarded.receive, (Buffer.take()), nil, mallory)
 
 	check("a resync from a peer on another protocol does not raise", ignored)
-	equals("and does not clear a thing", held.held(mallory), 2)
+	equals("and does not mark a thing", marked(), 0)
 	check("while saying so", reportedAt("protocol") > 0)
 end
 

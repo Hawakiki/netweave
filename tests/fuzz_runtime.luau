@@ -349,16 +349,17 @@ agreement.wants = function(who: any?): boolean
 	return wantsOf(who)
 end
 
---[[ A resync is the third thing a batch can do besides deliver and report: an honoured one clears a
-     baseline and says nothing, like a hello. Counted through the store it clears, so the corpus can
-     carry resyncs without invariant 3 calling every honoured one a silence. ]]
+--[[ A resync is the third thing a batch can do besides deliver and report: an honoured one ~~clears a
+     baseline~~ marks the peer's baselines stale and says nothing, like a hello. Counted through the
+     store it marks, so the corpus can carry resyncs without invariant 3 calling every honoured one a
+     silence. ]]
 local resynced = 0
 local serverBaselines = Baseline.new(true)
 
 local countingBaselines: any = setmetatable({
-	desync = function(who: any, channel: any)
+	stale = function(who: any, channel: any)
 		resynced += 1
-		return serverBaselines.desync(who, channel)
+		return serverBaselines.stale(who, channel)
 	end,
 }, { __index = serverBaselines })
 

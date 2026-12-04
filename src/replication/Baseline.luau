@@ -56,16 +56,44 @@ local function keyOf(who: any?): any
 	return if who == nil then SERVER else who
 end
 
+--[=[
+	@prop STALE any
+	@within Baseline
+
+	What [Baseline.of] answers for a subject a client was sent and has since asked for again.
+
+	Not nil, and not a value: the client holds nothing a change can be written against, and its
+	listener was still told the subject exists. Only a server's store ever holds one.
+]=]
+--[[
+	Those are two facts, and clearing the record on a resync kept neither.
+
+	"Has this client been told of this subject" is what the tick asks before it sends a removal, and
+	a record that is gone answers no. So a subject destroyed between the ask and the tick that
+	answered it — or a client that left its audience in that gap — was never taken off the client:
+	the server had forgotten it was there, the client had cleared its own baselines to ask, and the
+	game's mirror kept the subject for the session with nothing on either side to notice (`PLAN-M6`,
+	found with the resync fix; `tests/replication_runtime.luau` runs both through the real tick).
+
+	The slot is kept and its value replaced, so a resync neither takes nor releases anything
+	`baselinesPerClient` counts, and one shared table stands in for every such value: marking a
+	channel allocates nothing.
+]]
+local STALE: any = table.freeze({})
+
+Baseline.STALE = STALE
+
 type Subjects = { [any]: any }
 type Channels = { [any]: Subjects }
 
 --[=[
 	@interface Baseline
 	@within Baseline
-	.of (who: any, channel: Named, subject: any) -> any -- what they have, or nil
+	.of (who: any, channel: Named, subject: any) -> any -- what they have, nil, or `Baseline.STALE`
 	.keep (who: any, channel: Named, subject: any, value: any) -> boolean -- false when the limit refused it
 	.drop (who: any, channel: Named, subject: any) -> ()
 	.desync (who: any, channel: Named) -> () -- everything this client had on this channel is gone
+	.stale (who: any, channel: Named) -> () -- they asked for this channel again: every subject they hold on it answers `Baseline.STALE`
 	.forget (who: any) -> () -- they left
 	.held (who: any) -> number
 	.each (who: any, channel: any, visit: (subject: any, value: any) -> ()) -> () -- every subject they hold on this channel
@@ -89,6 +117,7 @@ export type Baseline = {
 	keep: (who: any, channel: Named, subject: any, value: any) -> boolean,
 	drop: (who: any, channel: Named, subject: any) -> (),
 	desync: (who: any, channel: Named) -> (),
+	stale: (who: any, channel: Named) -> (),
 	forget: (who: any) -> (),
 	held: (who: any) -> number,
 	each: (who: any, channel: any, visit: (subject: any, value: any) -> ()) -> (),
@@ -244,9 +273,11 @@ function Baseline.new(bounded: boolean?): Baseline
 			rearm(key)
 		end,
 
-		--[[ Everything this client had on this channel, gone. The next tick therefore sends
+		--[[ Everything this client had on this channel, gone. ~~The next tick therefore sends
 		     snapshots, which is the resnapshot path D-2's break detector and D-4's audience entry
-		     both end in — one mechanism, reached three ways. ]]
+		     both end in — one mechanism, reached three ways.~~ That is what a **client** does to its
+		     own record when it gives a channel up. The server answering it calls `stale` below
+		     instead: the tick still sends snapshots, and still knows what to take away. ]]
 		desync = function(who: any, channel: any)
 			local key = keyOf(who)
 			local channels = records[key]
@@ -270,6 +301,23 @@ function Baseline.new(bounded: boolean?): Baseline
 			channels[channel] = nil
 			counts[key] = counts[key] - held
 			rearm(key)
+		end,
+
+		--[[ This client asked for the channel again. Every subject it holds stays held and answers
+		     `STALE`, so the next tick writes each one whole and the removal passes still find the
+		     ones to take away. Nothing is released, so there is nothing to count or re-arm; a
+		     subject already stale is assigned the same value again. ]]
+		stale = function(who: any, channel: any)
+			local channels = records[keyOf(who)]
+			local subjects = if channels then channels[channel] else nil
+
+			if not subjects then
+				return
+			end
+
+			for subject in subjects do
+				subjects[subject] = STALE
+			end
 		end,
 
 		--[[ They left. Tested the way `PLAN-M3` tested the queue drop, because it is the same
