@@ -178,11 +178,14 @@ Native codegen has a compile-time cost and is not free on every module.
 
 ### Comments
 
-Two kinds, with different jobs. Do not blur them.
+~~Two kinds, with different jobs.~~ Three kinds, with different jobs. Do not blur them.
 
 **`--[=[ ]=]` — moonwave, the public contract.** Every exported value, function and type gets
-one. This is the only place where describing *what* something does is correct, because the
-reader has not seen the code. Write for someone deciding whether to use it: what it is, a short
+one. ~~This is the only place where describing *what* something does is correct, because the
+reader has not seen the code.~~ It describes *what* for a reader who has not seen the code; the
+contract header below does the same for a function only this repository calls. Since `PLAN-M6`, a
+public function's moonwave also says what the contract header would: `@error` for what raises, and a
+`:::caution` for a precondition the caller has to meet or a side effect it would not expect. Write for someone deciding whether to use it: what it is, a short
 example, and the one caveat that will bite them. Tag with ``, ``, ``,
 ``, ``, ``, ``, ``, ``. Use `:::note` / `:::caution`
 for the caveats.
@@ -198,8 +201,36 @@ mistake being avoided — with the section that documents it:
 ]]
 ```
 
+**The contract header — what an internal function promises, for someone reading without an IDE.**
+Added in `PLAN-M6` at the owner's request, after reading the source in a plain editor: the names were
+clear, and what a call *does to the world* was not — the "why" comments say why a shape was chosen,
+and nothing said what a function changes, what it raises, or what has to be true before it is called.
+Every non-exported function that has a side effect, a precondition, or an error behaviour beyond the
+obvious gets one, as the first lines of the `--[[ ]]` block directly above it, in this order:
+
+```lua
+--[[
+	Does: what it does, in more detail than its name — for a builder, what the closure it
+	      returns does when called
+	Effects: what it changes or hands over — module state, the read cursor, a claim, the
+	         `Buffer.reject` slot, a frozen table, a table it keeps — or "none"
+	On error: raises (and whether that can be wire data — it must not, G4), returns a refusal
+	          as a value, sets the reject slot and returns nil — or "none"
+	Requires: what must be true before the call — inside `beginRead`, after a `claim`, on the
+	          server, a scope open — or "none"
+
+	Why it is shaped this way, if there is a reason, as before.
+]]
+```
+
+All four lines, with "none" where it applies: an absent line and "nothing to say" must look different.
+A helper of a few lines with no side effect and no precondition gets none of this. Each line is
+established from the code and its callers, never from the function's name: a contract that is wrong is
+worse than one that is missing, because the reader who needed it trusts it.
+
 A rule of thumb: if deleting the comment would make a future reader repeat a mistake, it is a
-`--[[ ]]`. If deleting it would make a user unable to call the function, it is a `--[=[ ]=]`.
+`--[[ ]]`. If deleting it would make a user unable to call the function, it is a `--[=[ ]=]`. If
+deleting it would make a reader call the function wrong, it is a contract header.
 
 ---
 

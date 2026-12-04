@@ -233,6 +233,19 @@ Beside it, with no byte changed: the server marks a resyncing client's baselines
 (`Baseline.stale`) rather than clearing them, so a subject destroyed or an audience left between an ask
 and its answer is still taken off that client.
 
+### D-15 — a contract header on every internal function that needs one
+
+The owner read `src/` in a plain editor, without an IDE, and found it hard going where the comments
+were present and plentiful: most files carry more comment lines than code, but those comments say why
+a shape was chosen, and `CLAUDE.md` §4 kept *what* for moonwave, which only public functions get. Of 347
+named functions, 102 had no comment above them and 88 a "why" alone. So a third kind of comment, at the
+owner's request and in the shape of a Linux kernel-doc: what the function does, its effects, what
+happens on error, and what the caller must have made true — all four, "none" where it applies, each
+read off the code and its callers (`CLAUDE.md` §4). Public functions gain `@error` and a `:::caution`
+where moonwave left those out. Written while the M6 audit runs against `audit/m6-snapshot`
+(`88e0252`), which it does not move; it lands before any finding is fixed, so the fixes are made on
+commented code.
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -252,6 +265,9 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
 - [x] the standing resync loop below, for a *value* naming an unseen Instance — `b8fc21c` (D-12)
 - [x] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed; `PLAN-M3` phase 9's
       cap struck
+- [ ] Contract headers (D-15): codec and types, transport, replication and api — three workers
+- [ ] The security audit against `audit/m6-snapshot` (`88e0252`): six auditors, three verifiers that see
+      only the claims, then `docs/SECURITY-REPORT-M6.md` and its tracker here
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
