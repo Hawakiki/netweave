@@ -5,7 +5,8 @@
 
 	`tests/run.server.luau` runs on the server, so anything a section wants to know about the other
 	end of a remote — did the packet arrive, how many bytes, how many instances survived the sidecar,
-	does Roblox really drop an unreliable payload at 908 — has nothing to ask. This script is that
+	where in a table does an Instance this client cannot see leave its nil, does Roblox really drop an
+	unreliable payload at 908 — has nothing to ask. This script is that
 	something: it does nothing until the server creates `NETWEAVE_PUPPET`, then obeys it and echoes
 	what it sees. `tests/roblox_runtime.luau` is the only file that talks to it.
 
@@ -107,7 +108,51 @@ local function junk()
 	reply("junked", true)
 end
 
-puppet.OnClientEvent:Connect(function(command: any)
+--[[
+	What one remote argument looks like from this side, as text the server can assert on.
+
+	An Instance is its name and nil is `nil`. A table is its positions from 1 to the largest numeric
+	key it holds — so a hole shows as `nil` between two names, and entries that moved down show as no
+	hole at all — followed by its other keys in order. `#` is reported beside it rather than inside,
+	because for a table with a hole in it `#` is any border and the server only prints it.
+]]
+local function describe(value: any): string
+	if value == nil then
+		return "nil"
+	end
+
+	if typeof(value) == "Instance" then
+		return value.Name
+	end
+
+	if type(value) ~= "table" then
+		return typeof(value)
+	end
+
+	local parts: { string } = {}
+
+	for index = 1, table.maxn(value) do
+		table.insert(parts, describe(value[index]))
+	end
+
+	local keys: { string } = {}
+
+	for key in value do
+		if type(key) ~= "number" then
+			table.insert(keys, tostring(key))
+		end
+	end
+
+	table.sort(keys)
+
+	for _, key in keys do
+		table.insert(parts, `{key}={describe(value[key])}`)
+	end
+
+	return table.concat(parts, ",")
+end
+
+puppet.OnClientEvent:Connect(function(command: any, label: any, first: any, second: any)
 	if command == "arm" then
 		arm()
 	elseif command == "disarm" then
@@ -116,6 +161,16 @@ puppet.OnClientEvent:Connect(function(command: any)
 		junk()
 	elseif command == "ping" then
 		reply("pong")
+	elseif command == "shape" then
+		--[[ Two arguments, so a hidden Instance passed bare can be followed by a visible one and the
+		     answer says whether the second kept its place. ]]
+		reply(
+			"shape",
+			label,
+			describe(first),
+			if type(first) == "table" then #first else -1,
+			describe(second)
+		)
 	end
 end)
 

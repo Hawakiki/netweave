@@ -66,6 +66,24 @@ local TWO_BYTE_MAX = 16383
 local UNCONSUMED = "the payload does not end where its declared length says it does"
 
 --[[
+	The two ways a packet's instance count can disagree with its own payload, and why either one
+	ends the batch rather than the packet.
+
+	A packet's sidecar entries are the `instances` after the cursor, and the packet behind it starts
+	where that count says. So a count that is wrong in either direction shifts every later packet
+	onto entries written for a different one, and a shifted packet decodes cleanly: the handler is
+	given a real Instance, of the declared class, that the sender wrote for something else. No writer
+	here produces either shape, so there is no honest batch to protect past that point.
+
+	Neither is what an Instance the receiver cannot see looks like. That one arrives as a nil *inside*
+	the count, the payload stops there, and only that packet is refused (GitHub #5).
+]]
+local INSTANCES_PAST_COUNT =
+	"the payload reads more instances than its packet counted, so the sidecar behind it cannot be attributed"
+local INSTANCES_SHORT_OF_COUNT =
+	"the payload reads fewer instances than its packet counted, so the sidecar behind it cannot be attributed"
+
+--[[
 	One reason per ceiling, built on the first refusal and kept. The claim is the peer's to choose,
 	so a reason that quoted it was a distinct string per packet — past the observer's repeat
 	suppression, which keys on the reason, and onto the heap at a rate the peer controls, on the
@@ -637,7 +655,6 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 
 	Buffer.beginRead(packed, instances)
 
-	local sidecar = if instances then #instances else 0
 	local answers = sink.answers
 	local version = Buffer.readU8()
 
@@ -851,24 +868,30 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 		end
 
 		local instanceStart = Buffer.instanceCursor()
+		local instanceEnd = instanceStart + instanceCount
 
 		--[[
-			The sidecar's version of the same check, and it is a security one rather than a
-			robustness one.
+			~~A count running past `#instances` stops the batch, because the sidecar's length is
+			known and the claim is provably a lie.~~ **Neither half was true, and the check is gone
+			(GitHub #5).**
 
-			A packet is stepped over by advancing the instance cursor past what it claimed, so a
-			sender who overstates the claim moves the cursor past entries that belong to the packets
-			behind it — and those packets then decode successfully while holding **another packet's
-			instances**. Handing a handler the wrong Instance is worse than handing it nothing, and
-			it would not look like a failure from either side.
+			Roblox delivers nil in place of an Instance the receiver cannot see — one in
+			`ServerStorage`, one a client made locally and, by the same rule, one streamed out
+			(`WIRE-FORMAT.md` §5 says which of those is documented, measured or inferred). So the
+			sidecar an honest peer wrote arrives with a nil in it, and `#` of such a table is any
+			border: one hidden Part alone in the sidecar measures 0. The check then read an honest
+			packet as an overstated claim and stopped the batch, taking every packet behind it.
 
-			An overstated claim is provably a lie, because the sidecar's length is known. There is
-			no way to recover the association from that point, so the batch stops.
+			What it was for is kept by bounding the read instead of measuring the table. The payload
+			may take the entries from `instanceStart + 1` to `instanceEnd` and no others
+			(`Buffer.limitInstances`), and a decode that used a different number is the lie the old
+			check was after — caught for an understated count as well, which it never was, and for an
+			overstated one that stays inside the sidecar, where it used to pass.
+
+			Nothing here loops over the count or sizes anything by it, so a claim of four billion
+			costs what a claim of four does.
 		]]
-		if instanceStart + instanceCount > sidecar then
-			sink.refuse(channel, "parse", "instance count runs past the sidecar", size - packetStart)
-			return
-		end
+		Buffer.limitInstances(instanceEnd)
 		local bytes = payloadEnd - packetStart
 
 		if status ~= OK then
@@ -934,8 +957,34 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 					else
 						sink.change(channel, subject, bytes)
 					end
+
+					--[[
+						Only the half a change can show. Whether the sink read the change to its end
+						is the sink's knowledge — it refuses one with no baseline under it without
+						reading a byte — so "fewer than counted" is not a lie this branch can prove.
+						"More than counted" is, and the packet has been reported by the sink already,
+						so what is refused here is everything behind it.
+					]]
+					if Buffer.instanceCursor() > instanceEnd then
+						if payloadEnd < size then
+							sink.refuse(channel, "parse", INSTANCES_PAST_COUNT, size - payloadEnd)
+						end
+
+						return
+					end
 				else
 					local value, failure = codec.read()
+					local instancesRead = Buffer.instanceCursor()
+
+					if instancesRead > instanceEnd then
+						sink.refuse(channel, "parse", INSTANCES_PAST_COUNT, size - packetStart, call)
+						return
+					end
+
+					if not failure and instancesRead < instanceEnd then
+						sink.refuse(channel, "parse", INSTANCES_SHORT_OF_COUNT, size - packetStart, call)
+						return
+					end
 
 					--[[ The payload has to end where its length said it would. A reader that stopped
 					     short leaves bytes the sender declared and nobody read — padding a peer can
@@ -970,7 +1019,7 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 		]]
 		Buffer.setLimit(size)
 		Buffer.seek(payloadEnd)
-		Buffer.seekInstances(instanceStart + instanceCount)
+		Buffer.seekInstances(instanceEnd)
 		Buffer.clearRejection()
 	end
 end

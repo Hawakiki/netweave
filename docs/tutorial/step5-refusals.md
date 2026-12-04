@@ -37,7 +37,9 @@ Each report names the stage that refused. Reading them tells you where in the pi
 stopped, and most of them can only be reached by a peer that is broken or hostile:
 
 - `parse` — the bytes did not decode against the channel's schema: a value out of range, a length
-  that runs past the batch, an instance of the wrong class in the sidecar.
+  that runs past the batch, an instance of the wrong class in the sidecar. One of these an honest
+  peer does reach: `missing instance` is an Instance the sender named and this peer cannot see — in
+  `ServerStorage`, or streamed out — and it costs that one packet.
 - `budget` — over the declared `rate`, or a payload claiming more bytes than the schema can produce,
   or a batch holding more packets than the server admits per batch.
 - `direction` — a packet on a channel this peer is the sender of. A client wrote a server-only id.

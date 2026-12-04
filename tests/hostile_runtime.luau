@@ -95,6 +95,9 @@ local declared = Namespace.declare("h", {
 	--[[ The same field with no class declared, which is the worse half of the sidecar defect: with
 	     nothing to test against there was nothing to fail on. ]]
 	bare = nw.signal({ data = t.struct({ who = t.instance, n = t.u8 }), rate = 1000 }),
+	--[[ An optional instance, so the packet counts its instances in the frame — the one number about
+	     the sidecar a peer writes, and so the one it can lie with. ]]
+	maybe = nw.signal({ data = t.struct({ who = t.optional(t.instance), n = t.u8 }), rate = 1000 }),
 	trickle = nw.signal({ data = t.struct({ n = t.u8 }), rate = 2, burst = 2 }),
 	guarded = nw.command({
 		data = t.struct({ n = t.u8 }),
@@ -133,6 +136,7 @@ local Bounded = declared.channels.bounded
 local Choice = declared.channels.choice
 local Listed = declared.channels.listed
 local Carried = declared.channels.carried
+local Maybe = declared.channels.maybe
 local Trickle = declared.channels.trickle
 local Guarded = declared.channels.guarded
 local Asked = declared.channels.asked
@@ -428,30 +432,106 @@ end
 
 do
 	reset()
-	Batch.writePacket(Carried, { who = harness.instance("a", "Part"), n = 1 })
-
-	local afterGood = Buffer.used()
 
 	--[[
-		A packet claiming more instances than the sidecar holds.
+		An Instance the receiver cannot see (GitHub #5), which is not hostile at all and was treated
+		as if it were.
 
-		This one is a security failure rather than a robustness one. A packet is stepped over by
-		advancing the instance cursor past what it claimed, so an overstated claim moves the cursor
-		past entries belonging to the packets behind it — and those decode successfully while
-		holding **another packet's Instance**. A wrong association, not a failure, and invisible from
-		both ends. The claim is provably a lie because the sidecar's length is known.
+		Roblox delivers nil in its slot. ~~A packet claiming more instances than the sidecar holds is
+		provably a lie because the sidecar's length is known~~ — the length is not known, because `#`
+		of a table with a hole in it is any border, and this block used to assert the batch *stopped*
+		here: one packet in front, one refusal, nothing behind to lose. With a packet behind, that
+		refusal took it too, on an honest peer. The packet whose Instance is missing is refused and
+		the rest arrive.
 	]]
-	Buffer.writeVarint(Carried.id)
-	Buffer.writeU8(2)
+	Batch.writePacket(Fixed, { a = 1, b = 2 })
+	Batch.writePacket(Carried, { who = harness.instance("seen", "Part"), n = 1 })
+	Batch.writePacket(Carried, { who = harness.instance("unseen", "Part"), n = 2 })
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
 
-	local size = Buffer.used()
-	local survived = feed({ harness.instance("a", "Part") })
+	local packed, instances = takeAsWire()
+
+	--[[ The second entry never arrives, and it was the last: `#` now says 1. ]]
+	instances[2] = nil
+
+	local survived = pcall(inbound.receive, packed, instances, mallory)
+
+	check("a missing sidecar entry does not raise", survived)
+	equals("the packets around it arrived", delivered, 3)
+	equals("and it alone was refused", #reports, 1)
+	equals("at parse", first().stage, "parse")
+	equals("on its own channel", first().channel, Carried.qualified)
+	check("as a missing instance", string.find(first().reason, "missing instance", 1, true) ~= nil)
+	check("saying what that means on a remote", string.find(first().reason, "cannot see", 1, true) ~= nil)
+	accounts("an instance the receiver cannot see", 4)
+end
+
+do
+	--[[
+		The count a peer does write, overstated and understated.
+
+		A packet's entries are the `count` after the sidecar cursor, so a wrong count moves every
+		packet behind it onto entries written for another one — and those decode cleanly, each
+		holding a real Instance the sender wrote for something else. A wrong association rather than
+		a failure, and invisible from both ends. Either direction is a payload reading a different
+		number of instances than its own frame counted, which no writer here produces, so the batch
+		stops at it: nothing behind can be attributed.
+
+		`delivered == 0` is the assertion that matters. With the count believed, the packets behind
+		the lie were delivered — the second holding the third's Instance in one direction and the
+		first's in the other.
+	]]
+	local function lie(count: number): (boolean, number)
+		reset()
+		at += 1000
+		budget.forget(mallory)
+
+		Batch.writePacket(Maybe, { who = harness.instance("mine"), n = 1 })
+		Batch.writePacket(Maybe, { who = harness.instance("yours"), n = 2 })
+		Batch.writePacket(Maybe, { who = harness.instance("theirs"), n = 3 })
+
+		local packed, instances = takeAsWire()
+
+		--[[ version, id, then the count: an optional instance costs no bytes, so the frame has no
+		     length in front of it. ]]
+		buffer.writeu8(packed, 2, count)
+
+		return pcall(inbound.receive, packed, instances, mallory), buffer.len(packed)
+	end
+
+	local survived, size = lie(2)
 
 	check("an overstated instance count does not raise", survived)
-	equals("the packet in front of it arrived", delivered, 1)
+	equals("nothing behind it is delivered on a sidecar that cannot be attributed", delivered, 0)
 	equals("and the batch stops there", #reports, 1)
+	equals("at parse", first().stage, "parse")
 	check("naming the sidecar", string.find(first().reason, "sidecar", 1, true) ~= nil)
-	equals("measuring what was discarded", first().bytes, size - afterGood)
+	check("and which way the count is wrong", string.find(first().reason, "fewer", 1, true) ~= nil)
+	equals("measuring what was discarded", first().bytes, size - 1)
+
+	survived, size = lie(0)
+
+	check("an understated instance count does not raise", survived)
+	equals("nothing behind that one is delivered either", delivered, 0)
+	equals("and the batch stops there too", #reports, 1)
+	check("naming the sidecar again", string.find(first().reason, "sidecar", 1, true) ~= nil)
+	check("and the other direction", string.find(first().reason, "more", 1, true) ~= nil)
+	equals("measuring what that discarded", first().bytes, size - 1)
+
+	--[[ A count nothing could back. Nothing is sized or looped by it, so it costs what 2 did. ]]
+	survived = lie(127)
+
+	check("a count of 127 does not raise", survived)
+	equals("and delivers nothing", delivered, 0)
+	equals("in one report", #reports, 1)
+
+	--[[ And the honest count, through the same helper, so the three above are refusals of the lie
+	     and not of the batch. ]]
+	survived = lie(1)
+
+	check("the honest count does not raise", survived)
+	equals("and delivers all three", delivered, 3)
+	equals("with nothing to report", #reports, 0)
 end
 
 do

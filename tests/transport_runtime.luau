@@ -527,23 +527,208 @@ end
 
 -- ---------------------------------------------------------------------------------------------
 
+--[[
+	The record at `index`, or a stand-in that fails every assertion about one. With the fix reverted
+	the batch stops early and `seen[4]` is nil; indexing it aborted the file on the first block and
+	hid the three behind it, which is a §9 "break the guard, watch the test fail" run reading as four
+	failures instead of the true count (the same trap `tests/hostile_runtime.luau` records for its
+	`first()`).
+]]
+local NO_RECORD: Record = { stage = "(no record)", value = {}, bytes = -1 }
+
+local function nth(index: number): Record
+	return seen[index] or NO_RECORD
+end
+
+--[[
+	A sidecar the way it arrives when the receiver cannot see one of its Instances: that entry is
+	nil and the ones behind it keep their positions.
+
+	Built entry by entry rather than as a literal, so `#` stops at the hole as it does for the one
+	shape measured on a real remote — a hidden Part alone in the sidecar, length 0
+	(`tests/roblox_runtime.luau`). The reader must not depend on which border `#` picks.
+]]
+local function without(instances: { unknown }, lost: number): { unknown }
+	local out: { unknown } = {}
+
+	for index, value in instances do
+		if index ~= lost then
+			out[index] = value
+		end
+	end
+
+	return out
+end
+
 do
 	reset()
 
 	--[[
-		A sender who overstates its instance count moves the cursor past entries that belong to the
-		packets behind it, and those then decode holding **another packet's instances**. Handing a
-		handler the wrong Instance is worse than handing it nothing, and neither side would see a
-		failure. The claim is checkable — the sidecar's length is known — so it is checked.
+		GitHub #5. The server publishes an event carrying a Part the client cannot see and other
+		events in the same frame. Roblox delivers nil in that Part's slot, and the reader used to
+		measure the sidecar with `#`, find it shorter than the packets claimed, call that a lie and
+		stop the batch — on an honest server and an honest client, with every packet behind the
+		hidden Part lost.
+
+		Nobody lied, so one packet is refused: the one whose Instance did not arrive.
+	]]
+	local WithInstance = channelOf(9, t.struct({ who = t.instance, n = t.u8 }))
+	byId[9] = WithInstance
+
+	local first = harness.instance("first")
+	local hidden = harness.instance("hidden")
+	local third = harness.instance("third")
+
+	Batch.writePacket(Fixed, { a = 1, b = 10 })
+	Batch.writePacket(WithInstance, { who = first :: any, n = 1 })
+	Batch.writePacket(WithInstance, { who = hidden :: any, n = 2 })
+	Batch.writePacket(WithInstance, { who = third :: any, n = 3 })
+	Batch.writePacket(Fixed, { a = 5, b = 50 })
+
+	local packed, instances = takeAsWire()
+	local arrived = without(instances, 2)
+
+	equals("the sidecar measures short of what was written", #arrived, 1)
+
+	Batch.read(packed, arrived, sink)
+
+	equals("every packet was visited", #seen, 5)
+	equals("the packet in front arrived", nth(1).value.b, 10)
+	check("the instance in front of the hole arrived with its packet", nth(2).value.who == first)
+	equals("the packet whose instance is missing is refused", nth(3).stage, "parse")
+	equals("on its own channel", nth(3).channel, "test.c9")
+	check("saying it is missing", string.find(tostring(nth(3).value), "missing instance", 1, true) ~= nil)
+	check(
+		"and what that means on a remote",
+		string.find(tostring(nth(3).value), "cannot see", 1, true) ~= nil
+	)
+	--[[ id and `n`: the refusal measures its own packet, not the rest of the batch. ]]
+	equals("measuring itself and nothing behind it", nth(3).bytes, 2)
+	check(
+		"the instance behind the hole arrived with its own packet",
+		nth(4).stage == nil and nth(4).value.who == third
+	)
+	equals("and not the hidden one's field", nth(4).value.n, 3)
+	equals("and the packet behind them all arrived", nth(5).value.b, 50)
+
+	--[[ The issue's own batch: the hidden Part is the only Instance, so the sidecar arrives empty. ]]
+	reset()
+
+	Batch.writePacket(WithInstance, { who = hidden :: any, n = 2 })
+	Batch.writePacket(Fixed, { a = 5, b = 50 })
+
+	local alone, wrote = takeAsWire()
+
+	Batch.read(alone, without(wrote, 1), sink)
+
+	equals("both packets were visited", #seen, 2)
+	equals("the one carrying the hidden instance is refused", nth(1).stage, "parse")
+	check("and the event behind it arrived", nth(2).stage == nil and nth(2).value.b == 50)
+
+	--[[ And with no sidecar at all, which is what a remote hands over when the second argument was
+	     not a table. ]]
+	reset()
+
+	Batch.read(alone, nil, sink)
+
+	equals("both packets were visited with no sidecar", #seen, 2)
+	equals("refusing the one", nth(1).stage, "parse")
+	check("and delivering the other", nth(2).stage == nil and nth(2).value.b == 50)
+
+	byId[9] = nil
+end
+
+do
+	reset()
+
+	--[[
+		The same loss on the two shapes that count their instances in the frame. An optional whose
+		Instance did not arrive is **refused, not delivered as nil**: the sender wrote "this one", and
+		a handler told "none" would act on something nobody said. An array stops at the hole, and the
+		entries it did not reach are stepped over by the count — the packet behind still gets its own.
+	]]
+	local Maybe = channelOf(9, t.struct({ who = t.optional(t.instance), n = t.u8 }))
+	local Several = channelOf(11, t.array(t.instance))
+	byId[9] = Maybe
+	byId[11] = Several
+
+	local a = harness.instance("a")
+	local b = harness.instance("b")
+	local c = harness.instance("c")
+	local mine = harness.instance("mine")
+	local last = harness.instance("last")
+
+	Batch.writePacket(Several, { a, b, c } :: any)
+	Batch.writePacket(Maybe, { who = mine :: any, n = 1 })
+	Batch.writePacket(Maybe, { who = nil, n = 2 })
+	Batch.writePacket(Maybe, { who = last :: any, n = 3 })
+
+	local packed, instances = takeAsWire()
+	equals("five instances were written", #instances, 5)
+
+	--[[ `b`, in the middle of the array. ]]
+	Batch.read(packed, without(instances, 2), sink)
+
+	equals("four packets were visited", #seen, 4)
+	equals("the array with a hole in it is refused", nth(1).stage, "parse")
+	check("as a missing instance", string.find(tostring(nth(1).value), "missing instance", 1, true) ~= nil)
+	check("the packet behind it has its own instance, not the array's last", nth(2).value.who == mine)
+	equals("the one that sent none has none", nth(3).value.who, nil)
+	check("and the last has its own", nth(4).value.who == last)
+
+	--[[ `mine`, the optional. ]]
+	reset()
+	Batch.read(packed, without(instances, 4), sink)
+
+	equals("four packets were visited again", #seen, 4)
+	check("the array arrived whole", nth(1).stage == nil and nth(1).value[3] == c)
+	equals("the optional whose instance is missing is refused", nth(2).stage, "parse")
+	check("rather than delivered with nil", nth(2).value ~= nil and type(nth(2).value) == "string")
+	equals("the one that sent none still arrives", nth(3).value.n, 2)
+	check("and the last has its own", nth(4).value.who == last)
+
+	byId[9] = nil
+	byId[11] = nil
+end
+
+do
+	reset()
+
+	--[[
+		A lying sender, three ways. A packet's sidecar entries are the `count` after the cursor and
+		the next packet starts where the count says, so a count that is wrong in either direction
+		moves every later packet onto entries written for another one — and a moved packet decodes
+		cleanly, holding a real Instance the sender wrote for something else.
+
+		~~The claim is checkable — the sidecar's length is known — so it is checked.~~ The length is
+		not known (a hole moves `#`), and checking against it missed two of these three: an
+		overstatement that stayed inside the sidecar, and every understatement. What is checkable is
+		the packet against itself: a payload that reads a different number of instances than its own
+		frame counted. That stops the batch, because nothing behind it can be attributed.
 	]]
 	local Maybe = channelOf(9, t.struct({ who = t.optional(t.instance), n = t.u8 }))
 	byId[9] = Maybe
 
 	local mine = harness.instance("mine")
 	local yours = harness.instance("yours")
+	local theirs = harness.instance("theirs")
+
+	local function wrongInstances(): number
+		local owners = { mine, yours, theirs }
+		local wrong = 0
+
+		for _, record in seen do
+			if record.stage == nil and record.value.who ~= owners[record.value.n] then
+				wrong += 1
+			end
+		end
+
+		return wrong
+	end
 
 	Batch.writePacket(Maybe, { who = mine :: any, n = 1 })
 	Batch.writePacket(Maybe, { who = yours :: any, n = 2 })
+	Batch.writePacket(Maybe, { who = theirs :: any, n = 3 })
 
 	local packed, instances = takeAsWire()
 
@@ -555,13 +740,56 @@ do
 	equals("the channel is static", Maybe.codec.framing, "static")
 	equals("with a variable instance count", Maybe.codec.instances, nil)
 	equals("the count is where expected", buffer.readu8(packed, 2), 1)
-	buffer.writeu8(packed, 2, 90)
 
+	--[[ Overstated past anything the sidecar could hold. ]]
+	local far = buffer.create(buffer.len(packed))
+	buffer.copy(far, 0, packed)
+	buffer.writeu8(far, 2, 90)
+
+	Batch.read(far, instances, sink)
+
+	equals("an overstated count stops the batch", #seen, 1)
+	equals("with a refusal", nth(1).stage, "parse")
+	check("naming the sidecar", string.find(tostring(nth(1).value), "sidecar", 1, true) ~= nil)
+	check("and the direction of the lie", string.find(tostring(nth(1).value), "fewer", 1, true) ~= nil)
+	equals("measuring everything it discarded", nth(1).bytes, buffer.len(far) - 1)
+
+	--[[ Overstated by one, which stays inside the sidecar: the second packet would read `theirs`. ]]
+	reset()
+
+	local near = buffer.create(buffer.len(packed))
+	buffer.copy(near, 0, packed)
+	buffer.writeu8(near, 2, 2)
+
+	Batch.read(near, instances, sink)
+
+	equals("no packet was handed another packet's instance", wrongInstances(), 0)
+	equals("an overstatement inside the sidecar stops the batch too", #seen, 1)
+	equals("with a refusal of its own", nth(1).stage, "parse")
+	check("naming the direction", string.find(tostring(nth(1).value), "fewer", 1, true) ~= nil)
+
+	--[[ Understated: the first packet counts none and reads one, so the second would start on
+	     `mine`. ]]
+	reset()
+
+	local under = buffer.create(buffer.len(packed))
+	buffer.copy(under, 0, packed)
+	buffer.writeu8(under, 2, 0)
+
+	Batch.read(under, instances, sink)
+
+	equals("nor under an understated count", wrongInstances(), 0)
+	equals("which stops the batch as well", #seen, 1)
+	equals("with a refusal that is its own", nth(1).stage, "parse")
+	check("naming the direction of this one", string.find(tostring(nth(1).value), "more", 1, true) ~= nil)
+	equals("and measuring everything it discarded", nth(1).bytes, buffer.len(under) - 1)
+
+	--[[ And the honest batch these three were made from still reads. ]]
+	reset()
 	Batch.read(packed, instances, sink)
 
-	equals("the batch stopped", #seen, 1)
-	equals("with a refusal", seen[1].stage, "parse")
-	check("naming the sidecar", string.find(tostring(seen[1].value), "sidecar", 1, true) ~= nil)
+	equals("the unmodified batch arrives whole", #seen, 3)
+	equals("with every instance where it was written", wrongInstances(), 0)
 
 	byId[9] = nil
 end

@@ -330,6 +330,40 @@ do
 	Codec.beginRead(packed, instances)
 	Codec.skipInstances(1)
 	check("skipping advances the sidecar", Codec.readInstance() == b)
+
+	--[[
+		The packet's bound on the sidecar, which is what keeps a payload off the entries of the
+		packet behind it (GitHub #5). Two different nils come out of `readInstance`, and only one is
+		a rejection: past the bound is the reader's refusal, a hole inside it is the caller's to
+		judge.
+	]]
+	Codec.beginRead(packed, instances)
+	Codec.limitInstances(1)
+	check("an entry inside the bound is read", Codec.readInstance() == a)
+	check("and that is not a rejection", Codec.rejected() == nil)
+	check("an entry past the bound is not handed over", Codec.readInstance() == nil)
+	check("and that is one", Codec.rejected() ~= nil)
+	check("the cursor moved past the bound, which is how the batch reader tells", Codec.instanceCursor() == 2)
+
+	Codec.beginRead(packed, { nil :: any, b })
+	Codec.limitInstances(2)
+	check("a hole inside the bound reads as nil", Codec.readInstance() == nil)
+	check("without rejecting", Codec.rejected() == nil)
+	check("and the entry behind it is still where it was", Codec.readInstance() == b)
+
+	--[[ `beginRead` lifts the bound, and a parked read carries its own: `nw.validate` inside a
+	     handler reads a sidecar of its own in the middle of a packet's. ]]
+	Codec.beginRead(packed, instances)
+	Codec.limitInstances(0)
+
+	local parked = Codec.saveRead()
+
+	Codec.beginRead(packed, instances)
+	check("a fresh read is not bound by the last one", Codec.readInstance() == a and Codec.rejected() == nil)
+
+	Codec.loadRead(parked)
+	check("a restored read has its bound back", Codec.readInstance() == nil and Codec.rejected() ~= nil)
+	Codec.clearRejection()
 end
 
 -- ---------------------------------------------------------------------------------------------

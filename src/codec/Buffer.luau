@@ -44,6 +44,9 @@ local Codec = {}
 local INITIAL_SIZE = 64
 local VARINT_MAX_BYTES = 5
 
+--[[ Constant, because a peer chooses how often it is said. ]]
+local PAST_INSTANCE_COUNT = "the payload reads more instances than its packet counted"
+
 local outgoing = buffer.create(INITIAL_SIZE)
 local outgoingSize = INITIAL_SIZE
 local outgoingUsed = 0
@@ -61,6 +64,11 @@ local incomingLimit = 0
      rather than as the narrowing it is (M4 report finding 50). ]]
 local incomingInstances: { unknown } = {}
 local incomingInstanceCursor = 0
+--[[ The last sidecar index the *packet* may read, the way `incomingLimit` is the last byte: a packet
+     whose payload asks for more entries than its frame counted is refused there, instead of being
+     handed the entries of the packet behind it. `math.huge` outside a batch, where one payload owns
+     the whole sidecar. ]]
+local incomingInstanceLimit = math.huge
 local rejection: string? = nil
 
 --[=[
@@ -647,6 +655,20 @@ end
 
 --[=[
 	@within CodecBuffer
+	@function limitInstances
+	@param position number -- the last sidecar index the packet being read may take
+
+	Bounds every subsequent [CodecBuffer.readInstance] at `position`, the way [CodecBuffer.setLimit]
+	bounds the bytes. A read past it rejects and yields nil.
+
+	[CodecBuffer.beginRead] lifts the bound, so a payload read on its own owns the whole sidecar.
+]=]
+function Codec.limitInstances(position: number)
+	incomingInstanceLimit = position
+end
+
+--[=[
+	@within CodecBuffer
 	@function used
 	@return number -- bytes written so far
 ]=]
@@ -829,6 +851,7 @@ end
 	.limit number
 	.instances { Instance }
 	.instanceCursor number
+	.instanceLimit number
 	.rejection string?
 
 	Where the *read* side is, as a record — the incoming counterpart of [CodecBuffer.Save].
@@ -840,6 +863,7 @@ export type Read = {
 	--[[ Wire data, so `{ unknown }`; see `incomingInstances`. ]]
 	instances: { unknown },
 	instanceCursor: number,
+	instanceLimit: number,
 	rejection: string?,
 }
 
@@ -866,6 +890,7 @@ function Codec.saveRead(): Read
 		limit = incomingLimit,
 		instances = incomingInstances,
 		instanceCursor = incomingInstanceCursor,
+		instanceLimit = incomingInstanceLimit,
 		rejection = rejection,
 	}
 end
@@ -881,6 +906,7 @@ function Codec.loadRead(saved: Read)
 	incomingLimit = saved.limit
 	incomingInstances = saved.instances
 	incomingInstanceCursor = saved.instanceCursor
+	incomingInstanceLimit = saved.instanceLimit
 	rejection = saved.rejection
 end
 
@@ -898,6 +924,7 @@ function Codec.beginRead(source: buffer, instances: { unknown }?)
 	incomingLimit = buffer.len(source)
 	incomingInstances = instances or {}
 	incomingInstanceCursor = 0
+	incomingInstanceLimit = math.huge
 	rejection = nil
 end
 
@@ -1233,10 +1260,16 @@ end
 --[=[
 	@within CodecBuffer
 	@function readInstance
-	@return unknown -- nil when the sidecar is exhausted, and whatever the peer put there otherwise
+	@return unknown -- nil for an entry that is not there, and whatever the peer put there otherwise
 
 	Consumes the next entry in write order. A packet that is skipped must skip its instances too, or
 	every later packet reads the wrong ones.
+
+	Nil has two causes and only one of them is a rejection here. An entry inside the packet's bound
+	([CodecBuffer.limitInstances]) that holds nothing is returned as nil, for the caller to refuse:
+	Roblox delivers nil in place of an Instance the receiver cannot see, so that is an honest
+	sender's packet. A read *past* the bound is rejected on the spot, because the entry it would take
+	is the next packet's.
 
 	:::caution
 	**`unknown`, not `Instance?`.** A sidecar entry is a client argument like any other:
@@ -1247,8 +1280,21 @@ end
 	:::
 ]=]
 function Codec.readInstance(): unknown
-	incomingInstanceCursor += 1
-	return incomingInstances[incomingInstanceCursor]
+	local at = incomingInstanceCursor + 1
+
+	--[[ Moved even when the read is refused: the cursor past the bound is how `Batch.read` tells a
+	     payload that outran its count from one that failed for any other reason. ]]
+	incomingInstanceCursor = at
+
+	if at > incomingInstanceLimit then
+		if not rejection then
+			rejection = PAST_INSTANCE_COUNT
+		end
+
+		return nil
+	end
+
+	return incomingInstances[at]
 end
 
 --[=[

@@ -16,6 +16,7 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local ServerStorage = game:GetService("ServerStorage")
 
 local nw = require(ReplicatedStorage.netweave.src.netweave)
 local Live = require(ReplicatedStorage.LiveNet)
@@ -109,6 +110,30 @@ RunService.PostSimulation:Connect(function()
 	end
 
 	publishSeconds += os.clock() - started
+end)
+
+--[[ The Part no client is shown, for `carried` (see `live/Net.luau`). The visible one is the first
+     marker, thirty studs from spawn. ]]
+local hidden = Instance.new("Part")
+hidden.Name = "LiveHidden"
+hidden.Anchored = true
+hidden.Parent = ServerStorage
+
+local carriedSeq = 0
+
+task.spawn(function()
+	while true do
+		task.wait(1)
+		carriedSeq = (carriedSeq + 1) % 65535
+
+		--[[ Three publishes with nothing yielding between them, so they leave in one batch. ]]
+		live.server.beside:publish(nil, { seq = carriedSeq })
+		live.server.carried:publish(nil, {
+			seq = carriedSeq,
+			part = if carriedSeq % 2 == 0 then markers[2] else hidden,
+		})
+		live.server.beside:publish(nil, { seq = carriedSeq })
+	end
 end)
 
 Players.PlayerAdded:Connect(function(player)

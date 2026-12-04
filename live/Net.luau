@@ -92,6 +92,24 @@ local live = nw.namespace("live", {
 		data = t.struct({ id = t.u16, heat = t.u8 }),
 		audience = nw.audience.nearby(50),
 	}),
+
+	--[[
+		GitHub #5, on real remotes. Once a second the server publishes `beside`, then `carried`, then
+		`beside` again, in one frame and so in one batch — and every other second the Part `carried`
+		names is in `ServerStorage`, where no client can see it. That one `carried` is refused at
+		`parse` on each client as a missing instance; both `beside` either side of it have to arrive,
+		every second, and the next `carried` with them. Before the fix the hidden Part took the
+		second `beside` and everything else behind it in the batch.
+	]]
+	carried = nw.event({
+		data = t.struct({ seq = t.u16, part = t.instance("BasePart") }),
+		audience = nw.audience.everyone,
+	}),
+
+	beside = nw.event({
+		data = t.struct({ seq = t.u16 }),
+		audience = nw.audience.everyone,
+	}),
 })
 
 return {

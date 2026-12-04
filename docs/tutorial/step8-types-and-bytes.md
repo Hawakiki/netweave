@@ -122,7 +122,13 @@ tolerance by exactly what its step can introduce and no more.
 
 Instances write nothing to the buffer; they travel beside it in a sidecar the engine replicates,
 and an instance the receiving client cannot see arrives as `nil`, which the reader refuses as a
-missing instance. `t.instance("Sound")` refuses a `Part` by class, on both ends, so `nw.validate`
+missing instance — that packet, on that client, and nothing else in the batch. It is refused even
+when the field is `t.optional`, because the sender named an instance and "none" is not what it
+said. This is not only `ServerStorage`: with `StreamingEnabled` a part far from a player is not on
+that player's client either, so an event that names a part and goes to everyone is refused by
+whoever is too far away to have it (the streaming half is the engine's documented rule applied, not
+yet a measurement of ours — `docs/WIRE-FORMAT.md` §5 keeps the table). Send an id the client can look up, or choose an audience that
+can see the instance, when the rest of the payload has to arrive regardless. `t.instance("Sound")` refuses a `Part` by class, on both ends, so `nw.validate`
 cannot brand one either. `descendantOf` is the container check: a client can reference any
 instance it can see, including one it parented into `ReplicatedStorage` a frame ago, and a
 container declared at startup is what says "from the world, not from your own `PlayerGui`".

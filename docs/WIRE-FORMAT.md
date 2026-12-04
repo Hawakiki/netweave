@@ -65,10 +65,22 @@ frame, for the same reason the length is there: a skipped packet must skip its i
 order decodes, and this one is fixed by M2 rather than left to whoever writes the second
 implementation.
 
-A claimed instance count is bounded by what the sidecar actually holds, and a packet claiming more
-stops the batch. Overstating it would move the sidecar cursor past entries belonging to the packets
-behind it, and those would then decode successfully while holding **another packet's Instance** —
-a wrong association rather than a failure, which neither side would see.
+~~A claimed instance count is bounded by what the sidecar actually holds, and a packet claiming more
+stops the batch.~~ **Wrong, corrected for GitHub #5.** What the sidecar holds cannot be measured:
+an Instance the receiver cannot see arrives as nil (§5, Instances), and `#` of a table with a nil in
+it is any border. The reader measured it anyway, so one hidden Part made an honest packet look like
+an overstated claim and stopped the batch, taking every packet behind it.
+
+**A packet's instance count is checked against the packet itself.** Its entries are the `count`
+after the sidecar cursor, and its payload may read those and no others. A payload that reads *more*
+than its count, or decodes to its end having read *fewer*, stops the batch: either one moves every
+packet behind it onto entries written for another, and those would decode successfully while
+holding **another packet's Instance** — a wrong association rather than a failure, which neither
+side would see. No writer produces either shape, and the old check caught neither an understated
+count nor an overstated one that stayed inside the sidecar.
+
+A nil *inside* the count is neither of those. It is one Instance that did not arrive, the packet it
+belonged to is refused alone, and the batch carries on.
 
 ### Both framing modes resynchronise
 
@@ -78,9 +90,10 @@ already knows where the packet ends — no prefix is needed to step over it. The
 `bench/src/shared/Modes/netweave.luau`'s stand-in, which stopped the batch there; that was a limit
 of the stand-in, not of the format.
 
-The one unrecoverable case is an **unresolvable id**. Without a channel there is no framing, so the
-end of the packet is unknowable and everything behind it is unreachable. It is reported rather than
-hidden.
+The one unrecoverable case **in the bytes** is an **unresolvable id**. Without a channel there is no
+framing, so the end of the packet is unknowable and everything behind it is unreachable. It is
+reported rather than hidden. The sidecar has one of its own — a payload that disagrees with its own
+instance count, above — and it is reported the same way, with the bytes it cost.
 
 ### Why the length is there at all
 
@@ -490,6 +503,40 @@ An instance is appended to the sidecar array and nothing is written to the buffe
 is implied by write order, so a decoder must consume instances in the same order — which is why
 a skipped packet needs its instance count.
 
+**The sidecar that arrives is not always the sidecar that was written**, and that is the engine's
+doing rather than a peer's (GitHub #5). What is known about it, by how it is known:
+
+| | What | How it is known |
+|---|---|---|
+| 1 | An Instance only the sender can see is not replicated; the receiver is passed nil in its place. The two examples given are a descendant of `ServerStorage` sent to a client, and a part a `LocalScript` created sent to the server | documented — Roblox, *Remote events and callbacks*, "Argument limitations: Non-replicated instances" |
+| 2 | Of tables, the same page says only to avoid nil at any index. It does not say what a table that held such an Instance looks like on arrival | documented, as an absence |
+| 3 | One never-parented Part alone in the sidecar arrives as a table of length 0 | measured — `tests/roblox_runtime.luau`, the `Link.roblox` section |
+| 4 | With a packet behind it in the batch, that Part cost both clients every packet from it onward | measured — the issue's two-client run on `d9f6185` |
+| 5 | In an array of several, the unseen entry is a **hole**: nil at its own index, the entries behind it where they were written | **inferred**, from 1. Probed by `tests/roblox_runtime.luau` ("Where an Instance the client cannot see leaves its nil"), which fails if the entries moved; not yet run |
+| 6 | An Instance that is streamed out for the receiving client arrives the way 1 describes | **inferred**. The streaming page does not mention remotes, and nothing here has measured it |
+
+Row 5 is what the reader stands on. A hole keeps every other entry at the index its packet will
+read, so the loss belongs to exactly one packet, and the reader's part is only to stop asking the
+table how long it is — which it had been doing, and which row 3 shows going wrong.
+
+**If row 5 is false** — the entries close up — then no reader can attribute a sidecar that lost an
+entry, because nothing on the wire says which one went, and every packet behind the lost one would
+read its neighbour's Instance without a refusal anywhere. That would need positions the engine
+cannot remove: the sidecar's length in the buffer is not enough, since it says that an entry is
+missing and not which. It would be a change to this document, and the probe is there so that it is
+made on a measurement rather than on this paragraph.
+
+**What the receiver does with the nil is refuse the packet**, at `parse`, as a missing instance —
+including under `t.optional`, where handing over nil was available and is wrong: the sender wrote
+"this one", and a handler told "none" acts on something nobody said. The sender is not told, and
+cannot be asked to check first: whether a client can see an Instance depends on streaming and on
+per-player containers, neither of which the server can cheaply ask about.
+
+On a `replicate` channel the refusal is a change the client could not read, so it asks for the
+channel again (§2, *Asking for it all again*) — and is refused again for as long as it cannot see
+the Instance, at one resend per `resyncTicks`. A replicated value that names an Instance some of its
+audience cannot see is a standing cost, not a single lost packet.
+
 ## 6. Decode failure
 
 Nothing on the receive path calls `error`. Guarantee G4, and since M3 phase 9 that is a guard rather
@@ -509,11 +556,18 @@ an unknown id — the reader:
 2. Advances the cursor past this packet using its frame, and skips its instances.
 3. Continues with the next packet.
 
+A sidecar entry that is nil where the packet's schema reads an Instance is one of these: that packet
+is refused and the next is read. It is what an Instance the receiver cannot see looks like (§5).
+
 For a `static` channel the skip distance is known from the schema. For `counted` it is the length
 prefix. For an **unknown id** neither is available, because an unknown channel has no framing
 mode — the batch is abandoned at that point and the rejection records how many bytes were
 discarded. That is the one case netweave cannot isolate, and it means an id mismatch is a
 whole-batch failure, which is exactly why §4's handshake exists.
+
+The sidecar's equivalent is a payload that reads a different number of instances than its packet
+counted (§2). The bytes still say where the packet ends; what is lost is which sidecar entries
+belong to the packets behind it, so the batch is abandoned there too, with the same accounting.
 
 ~~A length that would run past the end of the batch is clamped, and the packet is rejected.~~
 **A length that would run past the end of the batch abandons the batch**, like an unknown id: the
@@ -522,11 +576,14 @@ from that packet's start) and reads nothing further. It is not clamped, because 
 length claims does not exist and there is nothing to resynchronise on — whatever follows the frame
 is the overrun packet's own bytes, not a next packet. The same holds for the other fields a frame
 needs before it has a boundary: a truncated id, call id, reply status, length or instance count ends
-the batch, and so does an instance count that runs past the sidecar, where stepping over the claim
-would hand the packets behind it another packet's instances. So the three steps above apply to a
-packet whose frame is intact and whose *payload* is wrong; a frame that cannot be trusted is a
-whole-batch failure. "Clamped" described a reader that `src/transport/Batch.luau` is not; an
-implementation written from that sentence would have kept decoding a batch this one stops.
+the batch~~, and so does an instance count that runs past the sidecar, where stepping over the claim
+would hand the packets behind it another packet's instances~~. A sidecar shorter than the counts is
+what Roblox delivers for an Instance the receiver cannot see, so since issue #5 it costs the packet
+whose entry is missing and no other (§5, "Instances"); a count the payload disagrees with is the
+paragraph above. So the three steps above apply to a packet whose frame is intact and whose
+*payload* is wrong; a frame that cannot be trusted is a whole-batch failure. "Clamped" described a
+reader that `src/transport/Batch.luau` is not; an implementation written from that sentence would
+have kept decoding a batch this one stops.
 
 ## 7. `derived` framing — not in v1
 

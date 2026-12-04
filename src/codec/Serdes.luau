@@ -177,6 +177,11 @@ local function isInstance(value: any): boolean
 
 	return type(value) == "table" and type((value :: any).IsA) == "function"
 end
+
+--[[ Says what was found and what Roblox means by it, because the peer reading this report is the
+     one that cannot see the Instance and the mistake, if it is one, is in the other peer's send. ]]
+local MISSING_INSTANCE =
+	"missing instance: the sidecar holds nil here, which is what Roblox delivers for an Instance this peer cannot see"
 local putU8 = Buffer.putU8
 local putF32 = Buffer.putF32
 local putString = Buffer.putString
@@ -2396,7 +2401,13 @@ function buildReader(node: Node): Reader
 			local value = readInstance()
 
 			--[[
-				Three failures, not one. A nil means the sidecar ran out, which is a framing problem.
+				Three failures, not one. ~~A nil means the sidecar ran out, which is a framing
+				problem.~~ A nil is what Roblox puts in the slot of an Instance the receiver cannot
+				see, so it is the ordinary outcome of an honest send and is refused as this packet's
+				failure and nobody else's (GitHub #5). It is refused rather than handed over as nil
+				even under `t.optional`: the sender wrote "this one", and a handler told "none" would
+				act on something nobody said.
+
 				A wrong class means the sender picked an instance the schema does not admit, which
 				is the whole reason `t.instance("Sound")` exists — a client can reference anything
 				it can see, so the class is checked here or it is not checked at all.
@@ -2411,7 +2422,7 @@ function buildReader(node: Node): Reader
 				handed to the handler as an Instance. `12345` reached game code with no report.
 			]]
 			if value == nil then
-				reject("missing instance")
+				reject(MISSING_INSTANCE)
 				return nil
 			end
 

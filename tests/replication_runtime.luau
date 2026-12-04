@@ -20,6 +20,7 @@
 ]]
 
 local Baseline = require("../src/replication/Baseline")
+local Batch = require("../src/transport/Batch")
 local Buffer = require("../src/codec/Buffer")
 local Config = require("../src/api/Config")
 local Inbound = require("../src/transport/Inbound")
@@ -72,6 +73,11 @@ local departed: { [any]: boolean } = {}
 --[[ A fourth world whose one field is a byte array, so a subject can be made larger than a
      packet's length prefix admits. ]]
 local bulky: { [number]: any } = {}
+
+--[[ A fifth whose value names an Instance. Nothing is ever put in it and the tick is not told about
+     the channel: its changes are written by hand, because what is tested is what a client does with
+     a sidecar the server did not send. ]]
+local holding: { [number]: any } = {}
 
 local declared = Namespace.declare("game", {
 	entities = nw.replicate({
@@ -140,6 +146,13 @@ local declared = Namespace.declare("game", {
 		audience = nw.audience.owner,
 		store = nw.store.of(owned),
 	}),
+
+	held = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ who = t.optional(t.instance), n = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(holding),
+	}),
 })
 
 Namespace.seal()
@@ -148,6 +161,7 @@ local channel = declared.channels.entities :: any
 local shared = declared.channels.commons :: any
 local mine = declared.channels.personal :: any
 local heavy = declared.channels.bulk :: any
+local held = declared.channels.held :: any
 
 local function channelById(id: number): any?
 	if id == channel.id then
@@ -160,6 +174,10 @@ local function channelById(id: number): any?
 
 	if id == mine.id then
 		return mine
+	end
+
+	if id == held.id then
+		return held
 	end
 
 	return if id == heavy.id then heavy else nil
@@ -1273,6 +1291,121 @@ do
 	owned[970] = nil
 	frame()
 	mine.handler = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A replicated value naming an Instance this client cannot see
+-- ---------------------------------------------------------------------------------------------
+
+suite.failing()
+
+do
+	--[[
+		GitHub #5, for the class where it costs most. A change is read by the sink, in the middle of
+		the batch, against a baseline — so a sidecar read from the wrong place is not a packet refused
+		but a wrong Instance folded into state the client keeps.
+
+		The changes are written by hand and fed straight to the client: the server half is not what
+		is tested, and the loss happens between the two.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local refusals: { Observer.Rejection } = {}
+	local stop = Observer.observe(function(rejection)
+		table.insert(refusals, rejection)
+	end)
+
+	local got: { [number]: any } = {}
+
+	held.handler = function(subject: number, value: any)
+		got[subject] = value
+	end
+
+	local peer = peers[alice]
+	local first = harness.instance("first")
+	local hidden = harness.instance("hidden")
+	local third = harness.instance("third")
+
+	local function feed(packed: buffer, instances: { unknown })
+		receiving = peer
+		peer.inbound.receive(packed, instances, nil)
+		peer.inbound.tick()
+	end
+
+	Buffer.take()
+	Buffer.load(nil)
+	Batch.writeChange(held, 1, nil, { who = first, n = 1 })
+	Batch.writeChange(held, 2, nil, { who = hidden, n = 2 })
+	Batch.writeChange(held, 3, nil, { who = third, n = 3 })
+
+	local packed, written = Buffer.take()
+
+	--[[ As it arrives: the hidden one's slot is nil and the one behind it has not moved. ]]
+	local arrived: { unknown } = { [1] = first, [3] = third }
+
+	equals("three instances were written", #written, 3)
+
+	peer.resyncs = 0
+	feed(packed, arrived)
+
+	check("the subject in front arrived with its instance", got[1] ~= nil and got[1].who == first)
+	equals("the subject whose instance is missing did not arrive", got[2], nil)
+	check("and is not held as a baseline", peer.baselines.of(nil, held, 2) == nil)
+	check("the subject behind it arrived with its own instance", got[3] ~= nil and got[3].who == third)
+	equals("one refusal", #refusals, 1)
+	equals("at parse", if refusals[1] then refusals[1].stage else nil, "parse")
+	check(
+		"as a missing instance",
+		refusals[1] ~= nil and string.find(refusals[1].reason, "missing instance", 1, true) ~= nil
+	)
+
+	--[[ What it costs, stated rather than hidden: a change this client could not read is a channel
+	     it asks for again, and it will be refused again for as long as it cannot see the Instance.
+	     The ask is coalesced (`resyncTicks`), so this is one resend a window and not one a frame. ]]
+	equals("and the channel is asked for again", peer.resyncs, 1)
+
+	--[[
+		The count, understated. Each change counts one instance; the first is rewritten to count
+		none, so its change reads past its own count. It must not be folded in — the entry it
+		reached is, by the frame it was sent in, the next packet's — and nothing behind it can be
+		attributed, so the second is never read.
+	]]
+	table.clear(got)
+	table.clear(refusals)
+
+	Buffer.take()
+	Buffer.load(nil)
+	Batch.writeChange(held, 11, nil, { who = first, n = 1 })
+	Batch.writeChange(held, 12, nil, { who = third, n = 2 })
+
+	local lying, carriedBeside = Buffer.take()
+
+	--[[ version, id, length, then the count. ]]
+	equals("the count is where expected", buffer.readu8(lying, 3), 1)
+	buffer.writeu8(lying, 3, 0)
+
+	feed(lying, carriedBeside :: { unknown })
+
+	equals("a change reading past its count is not delivered", got[11], nil)
+	check("nor folded into a baseline", peer.baselines.of(nil, held, 11) == nil)
+	equals("and the change behind it is never read", got[12], nil)
+	check("nor that one", peer.baselines.of(nil, held, 12) == nil)
+	equals("the change is refused, and then everything behind it", #refusals, 2)
+	check(
+		"the first for reading past its count",
+		refusals[1] ~= nil and string.find(refusals[1].reason, "more instances", 1, true) ~= nil
+	)
+	check(
+		"the second naming the sidecar",
+		refusals[2] ~= nil and string.find(refusals[2].reason, "sidecar", 1, true) ~= nil
+	)
+
+	stop()
+	held.handler = nil
+	peer.baselines.drop(nil, held, 1)
+	peer.baselines.drop(nil, held, 3)
 	Observer.reset()
 end
 

@@ -647,8 +647,15 @@ end
 
 do
 	--[[ The sidecar is attacker-influenced too: a client that sends fewer instances than the
-	     schema declares must not produce a nil where a handler expects an Instance. ]]
-	rejects("a missing instance", t.instance, bytes(), "missing instance")
+	     schema declares must not produce a nil where a handler expects an Instance. And it is what
+	     an honest send looks like when the receiver cannot see the Instance, so the reason says
+	     that rather than only that something is missing (GitHub #5). ]]
+	rejects(
+		"a missing instance",
+		t.instance,
+		bytes(),
+		"missing instance: the sidecar holds nil here, which is what Roblox delivers for an Instance this peer cannot see"
+	)
 end
 
 -- ---------------------------------------------------------------------------------------------

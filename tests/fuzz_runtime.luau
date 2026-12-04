@@ -7,7 +7,8 @@
 
 	`hostile_runtime` writes the attacks somebody thought of. This writes the ones nobody did: it
 	encodes a real batch and then damages it — a bit flipped, a length rewritten, an id swapped, the
-	sidecar over- or under-stated, the whole thing truncated, replayed, or replaced with noise.
+	sidecar missing an entry, padded or holding junk, the whole thing truncated, replayed, or
+	replaced with noise.
 
 	Four invariants, checked on every iteration.
 
@@ -548,18 +549,34 @@ local mutations: { Mutation } = {
 		end,
 	},
 	{
-		name = "sidecar overstated",
+		name = "sidecar entry lost",
 		apply = function(sample: Sample): Sample
-			--[[ Fewer instances than the packets claim. The claim is provably a lie because the
-			     sidecar's length is known, and believing it would hand a packet another packet's
-			     Instance. ]]
-			local trimmed: { unknown } = {}
+			--[[
+				One entry nil and the rest where they were, which is how Roblox delivers a sidecar
+				holding an Instance the receiver cannot see (GitHub #5).
 
-			for index = 1, math.max(0, #sample.instances - 1) do
-				trimmed[index] = sample.instances[index]
+				~~Fewer instances than the packets claim; the claim is provably a lie because the
+				sidecar's length is known.~~ This mutation trimmed the last entry and was named
+				`sidecar overstated`, and the reader it tested stopped the batch on it. Nothing in
+				it is a lie — it is the honest case — and any slot can be the one, so the hole now
+				lands anywhere and `#` of what is fed in is whatever border Luau picks.
+			]]
+			local count = #sample.instances
+
+			if count == 0 then
+				return sample
 			end
 
-			return { packed = sample.packed, instances = trimmed }
+			local lost = math.random(1, count)
+			local holed: { unknown } = {}
+
+			for index = 1, count do
+				if index ~= lost then
+					holed[index] = sample.instances[index]
+				end
+			end
+
+			return { packed = sample.packed, instances = holed }
 		end,
 	},
 	{
@@ -763,7 +780,7 @@ local damaging = {
 	"truncated",
 	"extended with noise",
 	"channel id substituted",
-	"sidecar overstated",
+	"sidecar entry lost",
 	"sidecar entry replaced",
 	"replayed",
 	"noise",
@@ -1047,8 +1064,8 @@ end
 
 --[[
 	The byte mutations, and **not the two sidecar ones**, which is a narrower list than the batch run
-	above uses: this channel's schema carries no Instances, so neither trimming nor padding the
-	sidecar changes anything a change reader can see.
+	above uses: this channel's schema carries no Instances, so neither losing an entry nor padding
+	the sidecar changes anything a change reader can see.
 
 	Asserting them here would have passed, and for a reason that has nothing to do with the sidecar:
 	a refusal earlier in the run leaves the reader without baselines, so the *next* honest patch is

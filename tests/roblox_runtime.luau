@@ -20,6 +20,7 @@
      and the container checks below need a tree on both sides of the boundary. ]]
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
 
 local RunService = game:GetService("RunService")
 
@@ -854,7 +855,8 @@ do
 				— unparented, so never replicated — arrives as **nil**, and the sidecar the client
 				reads is shorter than the one the server wrote. That is the case the reader's
 				"a missing instance" refusal above exists for, and this is the only place it can be
-				shown to happen.
+				shown to happen. Where the nil sits when there is more than one entry is the section
+				after this one.
 			]]
 			local visible = Instance.new("Part")
 			visible.Parent = workspace
@@ -911,6 +913,103 @@ do
 			heard(PUPPET_TIMEOUT, "disarmed")
 		end
 	end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Where an Instance the client cannot see leaves its nil (GitHub #5)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	Roblox's remote page says a non-replicated Instance is passed as nil "instead of the value", and
+	of tables only to "avoid nil values for any index". It does not say what a table that *had* such
+	an Instance in it looks like on arrival, and the batch reader's whole treatment of a lost
+	Instance rests on the answer:
+
+	  * **a hole** — the entry is nil and the ones behind it keep their positions. Then the loss
+	    belongs to one known packet, which is what `Batch.read` assumes when it refuses that packet
+	    and delivers the rest.
+	  * **closed up** — the entries behind it move down. Then every packet behind the lost one reads
+	    its neighbour's Instance, no reader can tell, and the format needs the sidecar's positions
+	    sent some other way (`docs/WIRE-FORMAT.md` §5, Instances).
+
+	The single-entry case was measured in the section above and cannot tell the two apart: one
+	hidden Part alone arrives as a table of length 0 either way. This section sends the shapes that
+	can, and **fails if the entries moved**. The visible ones are Folders in `ReplicatedStorage`, so
+	streaming has no say in whether the client has them.
+]]
+
+if ready then
+	local function named(name: string, parent: Instance?): Folder
+		local made = Instance.new("Folder")
+		made.Name = name
+		made.Parent = parent
+		return made
+	end
+
+	local a = named("a", ReplicatedStorage)
+	local c = named("c", ReplicatedStorage)
+	--[[ Two ways of not being there: never parented, and parented where no client is shown. ]]
+	local unparented = named("unparented", nil)
+	local stored = named("stored", ServerStorage)
+
+	--[[ Sends one shape and hands back how the puppet described it, and the `#` it measured. ]]
+	local function shapeOf(label: string, first: any, second: any): (string?, number?, string?)
+		puppet:FireClient(client, "shape", label, first, second)
+
+		local line = hear(PUPPET_TIMEOUT, function(candidate)
+			return candidate[1] == "shape" and candidate[2] == label
+		end)
+
+		if not line then
+			return nil, nil, nil
+		end
+
+		return line[3], line[4], line[5]
+	end
+
+	local control = shapeOf("control", { a, c }, nil)
+	equals("two visible instances arrive in order", control, "a,c")
+
+	--[[ The three that decide it. A lost entry at the front, in the middle, and one that was never
+	     in the DataModel against one in `ServerStorage`. ]]
+	local middle, middleLength = shapeOf("middle", { a, unparented, c }, nil)
+	equals("an unseen instance in the middle of an array leaves a hole and moves nothing", middle, "a,nil,c")
+
+	local front, frontLength = shapeOf("front", { unparented, a, c }, nil)
+	equals("one at the front leaves a hole and moves nothing", front, "nil,a,c")
+
+	local fromStorage, storageLength = shapeOf("stored", { a, stored, c }, nil)
+	equals("one in ServerStorage does the same", fromStorage, "a,nil,c")
+
+	local both = shapeOf("both", { a, unparented, stored, c }, nil)
+	equals("two in a row leave two holes", both, "a,nil,nil,c")
+
+	--[[ At the end there is nothing behind the hole to show where it was, which is why the reader
+	     cannot ask the table how long it is. ]]
+	local last, lastLength = shapeOf("last", { a, c, unparented }, nil)
+	equals("one at the end is simply not there", last, "a,c")
+
+	--[[ Recorded, not asserted: with a hole in the table `#` is whichever border Luau lands on, and
+	     the reader was changed so that it does not matter. ]]
+	print(
+		`        measured: # of the sidecar with its unseen entry in the middle {tostring(middleLength)}, `
+			.. `at the front {tostring(frontLength)}, in ServerStorage {tostring(storageLength)}, `
+			.. `at the end {tostring(lastLength)} — three were written each time`
+	)
+
+	--[[ The other two places an argument can hold one, for the record `docs/WIRE-FORMAT.md` keeps
+	     of what the engine does: under a string key, and bare. ]]
+	local keyed = shapeOf("keyed", { x = a, y = unparented, z = c }, nil)
+	equals("under a string key the entry is absent and its neighbours are not", keyed, "x=a,z=c")
+
+	local bare, _, beside = shapeOf("bare", unparented, a)
+	equals("passed bare it arrives as nil", bare, "nil")
+	equals("and the argument behind it keeps its place", beside, "a")
+
+	a:Destroy()
+	c:Destroy()
+	unparented:Destroy()
+	stored:Destroy()
 end
 
 -- ---------------------------------------------------------------------------------------------

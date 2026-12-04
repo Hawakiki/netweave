@@ -7,6 +7,7 @@
 	and a `ping` once a second. Prints one line every five seconds:
 
 		[live client] 5s  sent hover 300 (paced 150)  ping 5  got whisper 5 (all mine)  scores 50 subjects, 2500 changes  markers 1200  refused: {}
+		[live client]     beside 10, carried 2 of 5 (0 holding the wrong Part; 3 missing instance refusals)
 
 	`paced` is `nw.diagnostics().paced` for the hover channel: how many sends the client held back to
 	the declared rate rather than putting on the wire.
@@ -78,6 +79,32 @@ task.spawn(function()
 	end
 end)
 
+--[[ `carried` and the two `beside` around it (see `live/Net.luau`). What is right is two `beside` a
+     second without a gap, `carried` every other second, and one missing-instance refusal for each
+     `carried` that did not arrive. ]]
+local besideGot = 0
+local carriedGot = 0
+local carriedWrong = 0
+local missingInstances = 0
+
+live.client.beside:listen(function(_beside)
+	besideGot += 1
+end)
+
+live.client.carried:listen(function(carried)
+	carriedGot += 1
+
+	if carried.part.Name ~= "Marker2" then
+		carriedWrong += 1
+	end
+end)
+
+nw.observe(function(rejection)
+	if rejection.channel == "live.carried" and string.find(rejection.reason, "missing instance", 1, true) then
+		missingInstances += 1
+	end
+end)
+
 local frame = 0
 
 RunService.RenderStepped:Connect(function()
@@ -129,6 +156,12 @@ task.spawn(function()
 				.. `refused: \{{table.concat(stages, ", ")}}`
 		)
 
+		print(
+			`[live client]     beside {besideGot}, carried {carriedGot} of {REPORT_EVERY} `
+				.. `({carriedWrong} holding the wrong Part; {missingInstances} missing instance refusals)`
+		)
+
+		besideGot, carriedGot, carriedWrong, missingInstances = 0, 0, 0, 0
 		hoverSent, pingSent, whispersMine, whispersOthers, scoreChanges = 0, 0, 0, 0, 0
 		markerPackets, markerReliablePackets = 0, 0
 		table.clear(perSecond)
