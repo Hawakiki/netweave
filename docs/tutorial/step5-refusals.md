@@ -1,19 +1,32 @@
 # Step 5 — Read the refusals
 
-**What you have at the end:** every refused packet accounted for, in the console by default, in your
-own observer when you attach one, and in a counter you can put on a screen.
+**What you have at the end:** every refused packet accounted for, ~~in the console by default~~ in a
+counter you can put on a screen, in your own observer when you attach one, and in the console for
+every stage but the one a game reaches in normal play.
 
 ## Nothing is thrown
 
-The second send in Step 4 was refused by a policy. Run it and the server console says:
+The second send in Step 4 was refused by a policy. ~~Run it and the server console says:~~ **Run it
+and the server console says nothing.** This page said otherwise until it was checked against the
+code: the `authorize` rule defaults to `"off"`, because a policy saying no is expected to fire in
+normal play (`docs/DESIGN-API.md` §10), and a severity of `"off"` prints nothing. The refusal still
+happened and was still counted — `nw.diagnostics()` below has it, and so does an observer. To see it
+in the console, turn the rule up:
+
+```lua
+nw.configure({ rules = { authorize = "warn" } })
+```
+
+and the same send prints:
 
 ```
 [netweave] combat.equip refused at authorize from Player1: slot 7 is past the 3 this player owns
 ```
 
-That line is the default observer. Every refusal, whether or not anything is listening, is a value
-with a channel, a player, a stage and a reason, and by default it is written to the console. The
-console goes quiet on its own: one channel and stage prints three times, then says further reports
+That line is the default sink. Every refusal, whether or not anything is listening, is a value
+with a channel, a player, a stage and a reason, ~~and by default it is written to the console~~ and
+it is written to the console at its stage's severity: `authorize` is the one stage that is `"off"`
+by default, and every other stage prints without being asked. The console goes quiet on its own: one channel and stage prints three times, then says further reports
 are suppressed. That is what makes it safe to report everything — under a flood the rejection path is
 the hot path, and a library that printed a line per refused packet would be the outage
 (`docs/DESIGN-API.md` §9).
@@ -49,9 +62,12 @@ nw.observe(function(rejection)
 end)
 ```
 
-Attaching an observer replaces the console output; it does not make the refusals stop, and it does
-not suppress anything — an observer receives every report, including the ones the console would have
-gone quiet on. `nw.observe` returns a function that detaches it.
+~~Attaching an observer replaces the console output~~ **Attaching an observer does not replace the
+console output**: the observer is called and then the console line is written as before, so with
+`authorize = "warn"` the snippet above prints its own line and the `[netweave] …` one. What silences
+the console is the rule's severity, in the last section of this page. An observer does not make the
+refusals stop, and nothing is suppressed for it — it receives every report, including the ones the
+console has gone quiet on and the ones at a stage set to `"off"`. `nw.observe` returns a function that detaches it.
 
 ## Count them
 

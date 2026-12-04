@@ -178,6 +178,64 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- An observer is beside the console, not instead of it
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		The tutorial said two things here that the code does not do, and nothing asserted either
+		way (issue 13): that a policy's refusal is in the console by default, and that attaching an
+		observer replaces the console output. A game
+		reading the first waits for a line that never comes; a game reading the second attaches an
+		observer to quieten a console that carries on.
+	]]
+	local function run(observing: boolean): (number, number)
+		local printed = 0
+		local observed = 0
+
+		Observer.setSink(function()
+			printed += 1
+		end)
+
+		if observing then
+			Observer.observe(function()
+				observed += 1
+			end)
+		end
+
+		Observer.emit("game.equip", nil, "authorize", "slot 7 is past the 3 this player owns", 1)
+
+		return printed, observed
+	end
+
+	Observer.reset()
+	Config.reset()
+
+	local printed, observed = run(true)
+
+	equals("a policy's refusal prints nothing by default", printed, 0)
+	equals("and reaches an observer all the same", observed, 1)
+	equals("and is counted", Observer.diagnostics().channels["game.equip"].authorize.count, 1)
+
+	Observer.reset()
+	Config.configure({ rules = { authorize = "warn" } })
+
+	printed, observed = run(false)
+
+	equals("turned up to warn, it prints", printed, 1)
+
+	Observer.reset()
+
+	printed, observed = run(true)
+
+	equals("an observer does not replace the console line", printed, 1)
+	equals("it is called as well", observed, 1)
+
+	Observer.reset()
+	Config.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
 -- An observer that throws does not stop the counting
 -- ---------------------------------------------------------------------------------------------
 

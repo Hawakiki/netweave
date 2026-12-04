@@ -47,8 +47,11 @@ end
 ```
 
 The type of the context a policy or handler receives: `player`, `channel`, `now`, `character`,
-`humanoid`. Inside a handler `ctx.player` is `unknown`, for the reason Step 3 gives; a helper that
-takes `nw.Ctx` reads it as `Player`.
+`humanoid`. ~~Inside a handler `ctx.player` is `unknown`, for the reason Step 3 gives; a helper that
+takes `nw.Ctx` reads it as `Player`.~~ **A handler's `ctx` is this same type**, so `ctx.player` is a
+`Player` inside a handler too, with nothing annotated — Step 3 says so, and the views have been typed
+with it since `PLAN-M5`. The annotation is for the helper, which has no declaration to be inferred
+from.
 
 ## `t.PayloadOf<typeof(schema)>`
 
@@ -59,10 +62,16 @@ type Shot = t.PayloadOf<typeof(Shot)>            -- { origin: Vector3, seq: numb
 
 The payload type of any schema, so that a function which builds or inspects one is typed from the
 same source as the wire. Writing `{ origin: Vector3, seq: number }` by hand works too and drifts;
-this does not. It is also how a union's `tag`/`value` pair is named (Step 8). The one place not
+this does not. It is also how a union's `tag`/`value` pair is named (Step 8). ~~The one place not
 to use it is a policy's request parameter, where `nw.all` needs two payload types to be identical
 and the alias is not reliably identical to itself; Step 3 has the measurement, and until `PLAN-M5`
-closes it that parameter is written by hand.
+closes it that parameter is written by hand.~~ **There is no place not to use it.** A policy's
+request parameter was the exception until `PLAN-M5` phase 1 closed it, and Step 3 has both
+measurements; this paragraph was not updated with it. Re-measured for this correction: three checks
+that name the alias — one kept as a table field, one from a factory that takes `config`, one
+spelling `t.PayloadOf<typeof(Equip)>` inline — compose through `nw.all` onto a channel declared
+with the same schema with zero diagnostics, and swapping one of them for a hand-written type that
+does not match is refused at the declaration. `tests/tutorial_ok.luau` composes two of them.
 
 One thing the earlier steps glossed: `local t = nw.types` binds the *values*, and a value cannot
 carry type names, so `t.PayloadOf`, `t.Type` and `t.InstanceOptions` are not reachable through it.

@@ -479,7 +479,18 @@ mode — the batch is abandoned at that point and the rejection records how many
 discarded. That is the one case netweave cannot isolate, and it means an id mismatch is a
 whole-batch failure, which is exactly why §4's handshake exists.
 
-A length that would run past the end of the batch is clamped, and the packet is rejected.
+~~A length that would run past the end of the batch is clamped, and the packet is rejected.~~
+**A length that would run past the end of the batch abandons the batch**, like an unknown id: the
+reader emits one `parse` rejection (`packet length runs past the batch`, with the bytes discarded
+from that packet's start) and reads nothing further. It is not clamped, because the boundary the
+length claims does not exist and there is nothing to resynchronise on — whatever follows the frame
+is the overrun packet's own bytes, not a next packet. The same holds for the other fields a frame
+needs before it has a boundary: a truncated id, call id, reply status, length or instance count ends
+the batch, and so does an instance count that runs past the sidecar, where stepping over the claim
+would hand the packets behind it another packet's instances. So the three steps above apply to a
+packet whose frame is intact and whose *payload* is wrong; a frame that cannot be trusted is a
+whole-batch failure. "Clamped" described a reader that `src/transport/Batch.luau` is not; an
+implementation written from that sentence would have kept decoding a batch this one stops.
 
 ## 7. `derived` framing — not in v1
 

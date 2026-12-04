@@ -41,8 +41,9 @@ after that the class name says it.
 | `replicate` | server → client | `subject`, `data`, `audience`, `store` | nothing: the store is the only way in | `:listen(function(subject, value))` | `T`, or `nil` for a subject going away |
 
 Every inbound class may also declare `burst` and, where its payload has a length prefix, `maxBytes`.
-`ctx` is `player`, `channel`, `now`, `character`, `humanoid`; a policy check receives it typed, a
-handler receives `player` as `unknown` and casts. Schemas come from `t`, and the payload type of any
+`ctx` is `player`, `channel`, `now`, `character`, `humanoid`; ~~a policy check receives it typed, a
+handler receives `player` as `unknown` and casts~~ a policy check and a handler receive the same
+`nw.Ctx`, so `player` is a `Player` in both. Schemas come from `t`, and the payload type of any
 schema is `t.PayloadOf<typeof(schema)>` — everywhere, policies included since `PLAN-M5`, and Step 3
 says why.
 

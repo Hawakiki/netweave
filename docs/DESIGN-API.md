@@ -123,7 +123,7 @@ Everything else on the surface:
 | `nw.policy(factory)` | two stages: the factory runs once, the check runs per request | a verdict is `nw.allow(value)` or `nw.deny(reason)`, and `ok == true` or it is a refusal |
 | `nw.all(...)` | composes policies, threading the allowed value onward | it stops at the first denial; the result is an `nw.Configured<T>`, which attaches and cannot be called with a configuration |
 | `nw.audience` | `everyone`, `owner`, `nearby(studs)`, `select(fn)` | only `everyone` gives a channel `broadcast` |
-| `nw.observe(fn)` | every rejection, with its stage | attaching one replaces the default console output; it does not make refusals stop |
+| `nw.observe(fn)` | every rejection, with its stage | ~~attaching one replaces the default console output~~ attaching one adds to the console output and does not replace it (§9.1); it does not make refusals stop |
 | `nw.configure(settings)` | severities per rule, and numeric limits | a severity governs output and never enforcement |
 | `nw.protocol()` / `nw.signature()` | what both peers must agree on, and the text it is hashed from | a mismatched peer is refused at stage `protocol` |
 | `nw.validate(schema, value)` | check a value you already hold | the escape hatch that produces `Trusted<T>` without a wire; it decides by running the encoder, so it is exactly as strict as the encoder is |
@@ -179,8 +179,8 @@ local combat = nw.namespace("combat", {
 --[[ The server. `chosen` is `Trusted<{ slot: number }>` — it decoded, it was inside the declared
      rate, and the policy allowed it. Nothing else in the process can produce that type by
      accident, which is what makes the annotation on an authoritative function worth writing. ]]
---[[ Nothing is annotated: `chosen` is `Trusted<Equip>` and `ctx.player` is the sender, both from
-     the declaration (`DESIGN-API.md` §8 on why the player is `unknown`). ]]
+--[[ Nothing is annotated: `chosen` is `Trusted<Equip>` and `ctx.player` is a `Player`, both from
+     the declaration (`DESIGN-API.md` §8 on how the class reaches a handler). ]]
 combat.server.equip:listen(function(ctx, chosen)
 	combat.server.loadout:publish(ctx.player, { primary = 100 + chosen.slot })
 end)
@@ -189,8 +189,8 @@ combat.client.loadout:listen(function(loadout)
 	equipped[#equipped + 1] = loadout.primary
 end)
 
---[[ Every refusal, whether or not anything is listening. Attaching this replaces the default
-     console output; detaching it does not make the refusals stop. ]]
+--[[ Every refusal, whether or not anything is listening. Attaching this adds to the console
+     output and does not replace it; detaching it does not make the refusals stop. ]]
 nw.observe(function(rejection)
 	refusals[#refusals + 1] = `{rejection.channel} at {rejection.stage}: {rejection.reason}`
 end)
@@ -947,6 +947,14 @@ returned early from `emit` when nothing was observing, so a game that attached n
 silent drops at all six — the failure `§3.7-K` faults Warp for, rebuilt with extra steps. netweave
 now writes to the console by default and goes quiet on its own: one channel and stage prints three
 times and then says it is suppressed. Observers are unaffected and always receive everything.
+
+**"By default" is per stage, and two sentences of this document overstated it.** Each stage prints at
+its rule's severity (§10), and `authorize` defaults to `"off"`: a policy's refusal is counted and
+reaches every observer, and prints nothing until a game sets `rules = { authorize = "warn" }`. Every
+other stage prints unasked. And ~~attaching an observer replaces the default console output~~ (§2.1
+and the worked example said so) — it does not: `emit` calls the observers and then writes the console
+line, so a game gets both, and the rule's severity is the only thing that silences the console.
+`tests/observer_runtime.luau` asserts both halves.
 
 Because the console goes quiet, `nw.diagnostics()` is what is left: every refusal since the
 counters were last reset, by channel and then by stage, with a count and the bytes those packets

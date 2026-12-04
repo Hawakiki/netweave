@@ -108,8 +108,8 @@ local combat = nw.namespace("combat", {
 --[[ The server. `chosen` is `Trusted<{ slot: number }>` — it decoded, it was inside the declared
      rate, and the policy allowed it. Nothing else in the process can produce that type by
      accident, which is what makes the annotation on an authoritative function worth writing. ]]
---[[ Nothing is annotated: `chosen` is `Trusted<Equip>` and `ctx.player` is the sender, both from
-     the declaration (`DESIGN-API.md` §8 on why the player is `unknown`). ]]
+--[[ Nothing is annotated: `chosen` is `Trusted<Equip>` and `ctx.player` is a `Player`, both from
+     the declaration (`DESIGN-API.md` §8 on how the class reaches a handler). ]]
 combat.server.equip:listen(function(ctx, chosen)
 	combat.server.loadout:publish(ctx.player, { primary = 100 + chosen.slot })
 end)
@@ -118,8 +118,8 @@ combat.client.loadout:listen(function(loadout)
 	equipped[#equipped + 1] = loadout.primary
 end)
 
---[[ Every refusal, whether or not anything is listening. Attaching this replaces the default
-     console output; detaching it does not make the refusals stop. ]]
+--[[ Every refusal, whether or not anything is listening. Attaching this adds to the console
+     output and does not replace it; detaching it does not make the refusals stop. ]]
 nw.observe(function(rejection)
 	refusals[#refusals + 1] = `{rejection.channel} at {rejection.stage}: {rejection.reason}`
 end)

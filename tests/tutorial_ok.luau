@@ -359,6 +359,8 @@ local seen = nw.diagnostics()
 local _total: number = seen.total
 local _count: number = seen.channels["combat.equip"].authorize.count
 
+nw.configure({ rules = { authorize = "warn" } })
+
 nw.configure({
 	rules = { authorize = "warn", budget = "off" },
 	limits = { queueCapacity = 512 },
@@ -491,6 +493,11 @@ local function equipFor(_player: Player, _chosen: nw.Trusted<Equip>) end
 
 combat.server.equip:listen(function(ctx, chosen)
 	equipFor(ctx.player, chosen)
+
+	--[[ Step 9 said a handler's `ctx.player` was `unknown` long after the views were typed with
+	     `Context.Ctx` (issue 13). The annotation is the claim: against an `unknown` player this line
+	     is a diagnostic, where a bare `local player = ctx.player` would not be. ]]
+	local _sender: Player = ctx.player
 end)
 
 combat.server.openedMenu:listen(function(_ctx, opened)
@@ -512,6 +519,19 @@ policy.nearSpawn = nw.policy(function()
 		return nearSpawn(ctx) and nw.allow() or nw.deny("too far from spawn")
 	end
 end)
+
+--[[ Step 9 told a game not to name `t.PayloadOf` in a policy's request, which stopped being true
+     at `PLAN-M5` phase 1 (issue 13). Everything `combat` composes pairs an alias-typed check with
+     the payload-agnostic `alive`, so nothing above puts two alias-typed checks through one
+     `nw.all` — the shape the old advice was about. This does: a table field written with the
+     `and ... or` idiom, and a factory that takes `config`. ]]
+local _aliased = nw.namespace("aliased", {
+	equip = nw.command({
+		data = Equip,
+		rate = 5,
+		authorize = nw.all(policy.nearSpawn, policy.ownsSlot({ slots = 3 })),
+	}),
+})
 
 local Shot = t.struct({ origin = t.vector3, seq = t.u16 })
 type Shot = t.PayloadOf<typeof(Shot)>
