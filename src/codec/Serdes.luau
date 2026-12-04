@@ -284,6 +284,17 @@ local fieldPath: string? = nil
 
 local Serdes = {}
 
+--[=[
+	@within Serdes
+	@prop MISSING_INSTANCE string
+	@private
+
+	The reason a reader refuses a nil sidecar entry with — an Instance the other peer named and this
+	one cannot see. `Inbound` compares a refused replicated subject's reason against it, so it is
+	exported rather than matched by its opening words.
+]=]
+Serdes.MISSING_INSTANCE = MISSING_INSTANCE
+
 local buildWriter: (node: Node) -> Writer
 local buildReader: (node: Node) -> Reader
 local flaggedStructWriter: (fields: { Field }, scope: Scope?) -> Writer?

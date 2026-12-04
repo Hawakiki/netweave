@@ -42,10 +42,19 @@ local Baseline = {}
 	wording and it understates by a factor of the framerate: the subject is sent whole **every tick**,
 	for a world that is not moving, for as long as the game stays over the line.
 ]]
+--[[
+	~~It says what it costs~~ and, since the M6 audit (REPL-4), the half of the cost that is not
+	bandwidth: past the line the server keeps no record that it told this client of a subject, and the
+	two removal passes in `Tick` send only where there is one. So a subject past the line that is
+	removed, or whose audience this client leaves, is never taken off it — measured: 100 frames on, the
+	listener still held both. A record per (client, subject) is exactly what the limit bounds, so the
+	owner chose to say it rather than keep one.
+]]
 local REFUSED = "this client is already holding the most replication baselines the "
 	.. "baselinesPerClient limit allows, so every subject past it is encoded and sent whole on "
-	.. "every tick, changed or not — which costs more bandwidth than replicating it would. Raise "
-	.. "the limit, or narrow the audience so each player sees fewer subjects"
+	.. "every tick, changed or not — which costs more bandwidth than replicating it would — and a "
+	.. "subject past it that is removed, or whose audience this client leaves, is never taken off "
+	.. "this client. Raise the limit, or narrow the audience so each player sees fewer subjects"
 
 --[[ The peer on the other end of a client's connection has no `Player` to be keyed by, and `nil` is
      not a table key. This stands in for "the server" on the client's side and cannot collide with a
@@ -238,8 +247,10 @@ function Baseline.new(bounded: boolean?): Baseline
 			if limited and counts[key] >= Settings.limitOf("baselinesPerClient") then
 				--[[
 					Refused, and what that costs is a full encode and a full packet for this subject
-					**on every tick** rather than a patch — correct and expensive, which is the right
-					way round for a bound to fail. A replication layer that answered a budget by
+					**on every tick** rather than a patch — ~~correct and expensive, which is the right
+					way round for a bound to fail.~~ expensive, and correct only while the subject
+					lasts: with no record, neither removal pass in `Tick` knows to tell this client
+					when it is gone (M6 audit REPL-4; `REFUSED` above says so). A replication layer that answered a budget by
 					dropping state would be trading the one thing it exists to get right for the one
 					thing a bandwidth graph would have shown anyway.
 

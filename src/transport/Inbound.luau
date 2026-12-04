@@ -31,6 +31,7 @@ local Context = require("../api/Context")
 local Observer = require("../api/Observer")
 local Protocol = require("../api/Protocol")
 local Query = require("./Query")
+local Serdes = require("../codec/Serdes")
 
 local Inbound = {}
 
@@ -111,15 +112,16 @@ local STILL_HELD_BACK = "missing instance: a change to a subject that is kept ba
 	.. "is still not told, because the value still names that Instance"
 
 --[[
-	The words `Serdes`' reader refuses a nil sidecar entry with, as far as they are needed to know
-	that refusal from every other one a subject's reader can make. `sink.refuse` is handed a reason
-	and nothing else, and `Batch.read` hands it the subject reader's own.
+	The words `Serdes`' reader refuses a nil sidecar entry with, which is how that refusal is told
+	from every other one a subject's reader can make. `sink.refuse` is handed a reason and nothing
+	else, and `Batch.read` hands it the subject reader's own.
 
-	Matched by its opening rather than whole, like the two reasons above that open with it: the
-	sentence behind the colon is `Serdes`' to reword. If the opening itself moves, the unseen subject
-	goes back to costing its channel, and `tests/replication_runtime.luau` says so.
+	~~Matched by its opening rather than whole, like the two reasons above that open with it: the
+	sentence behind the colon is `Serdes`' to reword.~~ Compared whole, against `Serdes`' own
+	constant: matched by its opening, it held only while nothing else a reader says began with the
+	same words, and that was a promise kept in two files by hand (found in M6 phase 1).
 ]]
-local MISSING_INSTANCE = "missing instance:"
+local MISSING_INSTANCE = Serdes.MISSING_INSTANCE
 
 --[[
 	A replicated change whose *subject* is an Instance this peer cannot see. It opens with the same
@@ -136,7 +138,10 @@ local SUBJECT_UNSEEN = "missing instance: the sidecar holds nil here, which is w
 --[[
 	The longest the gap between two asks for a channel holding such a subject grows, in `resyncTicks`
 	windows. The gap starts at one window and doubles, so at the default thirty ticks this is half a
-	second, one, two … thirty-two, and thirty-two from then on.
+	second, one, two … thirty-two, and thirty-two from then on — ~~seconds~~ in this client's ticks,
+	which are its rendered frames: seconds at sixty a second, less on a faster client, whose second
+	ask can then reach the server inside the window the first opened and be deferred to its end
+	(M6 audit REPL-5; `DESIGN-API.md` §3 has the cost).
 
 	Both ends are a trade. The short end is for the Instance that was a moment behind its own
 	mention — streamed in a frame late — and costs a handful of resends in the first minute. The long
@@ -209,6 +214,10 @@ end
 
 	`swept` is the batch in which this channel's subjects were last checked for Instances that have
 	gone from view (`sweep`), so a batch carrying fifty unread changes checks once.
+
+	`busy` is whether the channel has been owed anything since its gap last began, so a gap that
+	passes with nothing owed at its end — but something owed during it — is not taken for a quiet one
+	(`tick`).
 ]]
 type Unseen = {
 	from: any,
@@ -218,6 +227,7 @@ type Unseen = {
 	losses: number,
 	unread: boolean,
 	swept: number,
+	busy: boolean,
 	wait: number,
 	due: number,
 }
@@ -562,6 +572,39 @@ function Inbound.new(config: Config): Inbound
 	     channel, set on its first change and never removed: a channel's own count, not a peer's. ]]
 	local replicating: { [any]: boolean } = {}
 
+	--[[ For `ask` alone: a count moved once at the start of every batch read and every `tick`, so
+	     that two asks in the same one share a value; per channel, the value at its last ask; and the
+	     value the last `tick` moved it to, so that tick's ask can tell whether a batch since asked. ]]
+	local period = 0
+	local tickedAt = 0
+	local asked: { [any]: number } = {}
+
+	--[[
+		Does: asks the other end to send all of `channel` again — the `desynced` callback, which under
+		      `Driver` writes a RESYNC packet into the outgoing batch — unless it was already asked for
+		      in the same batch, or the same `tick`, in which case nothing happens.
+		Effects: records the ask in `asked`, then runs the callback.
+		On error: raises only what the `desynced` callback raises.
+		Requires: on a client.
+
+		**Once per channel per batch, not once per refusal** (M6 audit TRANSPORT-13; M4 finding 75).
+		A batch of forty changes the client cannot place asked forty times, and the server honoured
+		the first, deferred the other thirty-nine, and honoured the deferred one when its window
+		closed: two full resends for one loss. The first ask is answered with every subject written
+		whole as the server holds it when the ask lands, which answers every loss behind it too.
+	]]
+	local function ask(channel: any)
+		if asked[channel] == period then
+			return
+		end
+
+		asked[channel] = period
+
+		if onDesync then
+			onDesync(channel)
+		end
+	end
+
 	--[[
 		Does: on a client, gives up replicated `channel`: forgets every baseline held for it and
 		      asks the other end to send all of it again. On a server it returns at once and does
@@ -569,9 +612,10 @@ function Inbound.new(config: Config): Inbound
 		Effects: on a client only — `baselines.desync(who, channel)` drops every subject kept for
 		         that channel; the kept-back record `unseen[channel]`, if there is one, has its
 		         subjects and its lost subjects cleared, both counts set to 0 and `unread` to
-		         false, and keeps its `wait` and `due`; then the `desynced` callback runs, which
-		         under `Driver` writes a RESYNC packet into the outgoing batch for the server. The
-		         listener is told nothing and keeps the values it was last given.
+		         false, and keeps its `wait` and `due`; then `ask`, which runs the `desynced`
+		         callback — under `Driver`, a RESYNC packet into the outgoing batch for the server —
+		         at most once per channel between two `tick`s. The listener is told nothing and
+		         keeps the values it was last given.
 		On error: raises only what the `desynced` callback raises; nothing here raises on its own. On
 		          a server it is reachable from a hostile peer's bytes (`sink.refuse`, a packet on a
 		          replicated id) and is the early return.
@@ -598,7 +642,10 @@ function Inbound.new(config: Config): Inbound
 		dropping that one subject's baseline is enough to make them refused rather than misread
 		(`lose`). What still costs the channel is a refusal that cannot be pinned on a subject this
 		endpoint can name: a frame that does not parse, a packet refused before its subject was read,
-		a batch abandoned part-way — and the ask `tick` makes when a gap has passed.
+		a batch abandoned part-way ~~— and the ask `tick` makes when a gap has passed~~. The ask `tick`
+		makes when a gap has passed is not a give-up any more: since D-14 its answer is every subject
+		written whole, which a reader takes over whatever it holds, so it keeps what it holds
+		(`tick`).
 	]]
 	local function desync(channel: any, who: any)
 		--[[
@@ -642,9 +689,7 @@ function Inbound.new(config: Config): Inbound
 			held.unread = false
 		end
 
-		if onDesync then
-			onDesync(channel)
-		end
+		ask(channel)
 	end
 
 	--[[
@@ -1224,7 +1269,8 @@ function Inbound.new(config: Config): Inbound
 		         `Config` has it now, `due` one window from the current tick, and nothing kept back,
 		         lost or unread. An existing record that is owed something is returned as it is,
 		         `wait` and `due` included. One that is owed nothing has its `due` moved out to one
-		         window from the current tick if it was sooner, and keeps its `wait`.
+		         window from the current tick if it was sooner, and keeps its `wait`. Either way
+		         the record is marked `busy`.
 		On error: none
 		Requires: the read phase, because it reads `sender`. Reached over wire data, from
 		          `sink.change` and `sink.refuse`, so it must stay unable to raise.
@@ -1250,6 +1296,7 @@ function Inbound.new(config: Config): Inbound
 				held.due = math.max(held.due, ticks + resyncWindow())
 			end
 
+			held.busy = true
 			return held
 		end
 
@@ -1262,6 +1309,7 @@ function Inbound.new(config: Config): Inbound
 			losses = 0,
 			unread = false,
 			swept = 0,
+			busy = true,
 			wait = wait,
 			due = ticks + wait,
 		}
@@ -1271,23 +1319,16 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
-		Does: removes `unseen[channel]` when it is owed nothing any more: no subject kept back, none
-		      lost, and no change gone unread since the last ask.
-		Effects: may remove the record, and with it the gap the asks had grown to.
-		On error: none
-		Requires: `held` is `unseen[channel]`.
-
-		The last thing owed takes the record with it, so the next one starts from a gap of one window
-		rather than from wherever this one had grown to. Called when a kept-back subject is released
-		and from nowhere else: a lost subject arriving does not settle (`found`), and an unread change
-		is not something an arrival can settle at all — nothing says which subject it was — so a
-		record holding either waits for `tick`.
+		~~`settle`: the last thing owed takes the record with it, so the next one starts from a gap of
+		one window rather than from wherever this one had grown to.~~ Removed (M6 audit TRANSPORT-7).
+		That reset was the defect for a value that alternates: an NPC whose target moves between a
+		part this client cannot see and one it can, for a frame, then back. Each frame it named one it
+		could see released the subject, the record went, and the next miss started again at one
+		window, so the gap never grew and the channel was asked for about once a window for as long as
+		the game did that (32 asks in 320 frames at `resyncTicks = 8`, against 5 with the part hidden
+		throughout). A record owed nothing now waits out its gap in `tick` like one a lost subject
+		left (`found`), and a miss inside that gap finds the gap it had earned.
 	]]
-	local function settle(channel: any, held: Unseen)
-		if held.count == 0 and held.losses == 0 and not held.unread then
-			unseen[channel] = nil
-		end
-	end
 
 	--[[
 		Does: gives up what this endpoint holds for one subject of `channel`, after refusing a change
@@ -1386,8 +1427,9 @@ function Inbound.new(config: Config): Inbound
 	--[[
 		Does: stops keeping `subject` back on `channel`.
 		Effects: removes the subject from `held.subjects` and takes one off `held.count`. ~~When that
-		         reaches 0, removes `unseen[channel]` itself~~ The record itself is the caller's to
-		         `settle`, since D-18 gave it two more things to hold.
+		         reaches 0, removes `unseen[channel]` itself~~ ~~The record itself is the caller's to
+		         `settle`, since D-18 gave it two more things to hold.~~ The record stays, owed
+		         nothing or not, for `tick` to drop once its gap passes with nothing owed.
 		On error: none
 		Requires: `held` is `unseen[channel]`, and `held.subjects[subject]` is not nil. Called for a
 		          subject that is not kept, the count goes one below the truth.
@@ -1411,16 +1453,49 @@ function Inbound.new(config: Config): Inbound
 	--[[
 		Does: `Baseline.each`'s visitor for `sweep`: drops the baseline held for `subject` on the
 		      channel being swept, if `departed` says the subject is an Instance this endpoint no
-		      longer has.
+		      longer has, and tells the channel's listener the subject is gone — `nil`, as a
+		      removal — in this batch's dispatch.
 		Effects: `baselines.drop(sender, sweeping, subject)`, which clears an entry of the table
 		         being walked — an assignment of nil to an existing key, which a Luau traversal
-		         allows.
+		         allows. When the channel has a handler, appends `(subject, nil)` to `filling`. No
+		         pending ceiling is applied: a sweep runs only on a client, which has none
+		         (`refreshCeiling`).
 		On error: raises what `departed` raises; the default raises nothing.
-		Requires: `baselines` is set, `sweeping` is the channel, and the read phase, for `sender`.
+		Requires: `baselines` is set, `sweeping` is the channel, and the read phase, for `sender`
+		          and `filling`.
+
+		**The listener is told, because nothing else ever will** (the owner's choice; found in M6
+		phase 1). When a game destroys an Instance that is a subject, the removal the server writes
+		names it — and by the time it reaches a client that Instance is gone there too, so the
+		subject arrives as nil and the removal is stepped over like any unread change. Before this
+		the baseline went and the listener was told nothing: 400 frames on, the game's mirror still
+		held every destroyed subject. The removal cannot name its subject any other way, because an
+		Instance has no other name on the wire.
+
+		What it costs: a subject that streams out and **changes** while it is out is told nil the
+		same way, and comes back whole at the next ask once it has streamed in — nil, then the
+		value. That is what this endpoint holds for it in between (the baseline is gone), and a
+		listener attached late (`drain`) was already shown the same.
 	]]
 	local function forgetDeparted(subject: any)
 		if departed(subject) then
-			(baselines :: Baseline.Baseline).drop(sender, sweeping, subject)
+			local channel = sweeping
+			local store = baselines :: Baseline.Baseline
+
+			store.drop(sender, channel, subject)
+
+			if channel.handler then
+				local count = filling.count + 1
+
+				filling.count = count
+				filling.channels[count] = channel
+				filling.senders[count] = sender
+				filling.values[count] = nil
+				filling.subjects[count] = subject
+				filling.sizes[count] = 0
+				filling.calls[count] = 0
+				filling.statuses[count] = -1
+			end
 		end
 	end
 
@@ -1429,7 +1504,10 @@ function Inbound.new(config: Config): Inbound
 		      it can no longer see: the baseline, and the kept-back value if there is one.
 		Effects: `baselines.drop` for each such subject, and `release` for each one kept back;
 		         `departed` is asked once per subject held and once per subject kept back. No packet
-		         is written, nothing is reported and the listener is told nothing.
+		         is written and nothing is reported. ~~The listener is told nothing.~~ For each
+		         baseline dropped, the listener is told the subject is gone (`forgetDeparted`); a
+		         subject kept back and never delivered is released without a word, because the
+		         listener was never told it existed.
 		On error: raises what `departed` raises; the default raises nothing.
 		Requires: the read phase, on a client; `held` is `unseen[channel]`. Called from
 		          `sink.refuse` for a change whose subject did not arrive, once per batch per
@@ -2232,7 +2310,6 @@ function Inbound.new(config: Config): Inbound
 
 				if held and kept ~= nil then
 					release(held, subject)
-					settle(channel, held)
 				end
 			elseif missed > 0 or (kept ~= nil and holdsUnseen(value)) then
 				--[[ Not hardened and not recorded: the store holds what a listener was given, which
@@ -2246,7 +2323,6 @@ function Inbound.new(config: Config): Inbound
 				     the fields that changed while it was kept back already in it. ]]
 				if held and kept ~= nil then
 					release(held, subject)
-					settle(channel, held)
 				end
 
 				--[[ Before it is recorded and before the handler sees it, because those are the same
@@ -2340,7 +2416,7 @@ function Inbound.new(config: Config): Inbound
 				and not isServer
 				and stage == "parse"
 				and channel.class == "replicate"
-				and string.find(reason, MISSING_INSTANCE, 1, true) == 1
+				and reason == MISSING_INSTANCE
 			then
 				report(channel, sender, stage, SUBJECT_UNSEEN, bytes)
 
@@ -2425,6 +2501,7 @@ function Inbound.new(config: Config): Inbound
 			filling = list
 			full = false
 			batches += 1
+			period += 1
 			refreshCeiling()
 
 			--[[ The same reason as `dispatch`: the read phase ~~calls no game code and~~ should not
@@ -2577,6 +2654,11 @@ function Inbound.new(config: Config): Inbound
 		tick = function()
 			ticks += 1
 
+			local previous = tickedAt
+
+			period += 1
+			tickedAt = period
+
 			--[[ The resyncs that arrived inside a window, honoured now that one has passed. Walked
 			     rather than scheduled: the table holds only peers who asked twice in half a second,
 			     which in a healthy server is nobody and the loop is one `next` that finds nothing. ]]
@@ -2618,15 +2700,59 @@ function Inbound.new(config: Config): Inbound
 				(`PLAN-M6` D-18): each is put right by the sender writing the subject whole, and
 				nothing but an ask makes it. One schedule for all three, so a channel owed two kinds
 				of thing is still asked for once.
+
+				**And it gives nothing up** (M6 audit REPL-5). It used to be `desync`: every baseline
+				on the channel dropped to ask, so every patch for a healthy subject still on its way —
+				a round trip's worth under latency, more when the server deferred the ask — was
+				refused for want of one, and the listener fell behind on subjects nothing was wrong
+				with until the answer landed (20 frames in 600 at three frames of latency, 28 with a
+				client ticking four times a server frame). Nothing needs dropping. Since D-14 the
+				answer is every subject written whole, which a reader takes over whatever it holds,
+				and until it lands the patches in flight were written against exactly what this
+				endpoint holds — for a kept-back subject, the value kept back. What is cleared is what
+				the answer settles and nothing else would: the lost subjects and the unread flag. A
+				lost subject the answer does not put right is refused again and comes back.
 			]]
 			for channel, held in unseen do
 				if ticks >= held.due then
 					if held.count == 0 and held.losses == 0 and not held.unread then
-						unseen[channel] = nil
+						--[[
+							Owed nothing now. A gap with something owed during it is waited again at
+							the same width; a gap owed nothing throughout gives back half of what was
+							earned; and the record goes only once that is one window again.
+
+							Dropped at once, a due tick that fell on the one frame an alternating
+							value named something this client could see started the next miss at one
+							window, and the gap never grew: 171 asks in 640 windows at `resyncTicks =
+							8`, where the same value held still costs 15 (M6 audit TRANSPORT-7).
+							Halving on any quiet tick still kept it between two widths, because that
+							tick lands on the visible frame every time the period divides the gap.
+						]]
+						local window = resyncWindow()
+
+						if held.busy then
+							held.busy = false
+							held.due = ticks + held.wait
+						elseif held.wait > window then
+							held.wait = math.max(held.wait // 2, window)
+							held.due = ticks + held.wait
+						else
+							unseen[channel] = nil
+						end
 					else
 						held.wait = math.min(held.wait * 2, resyncWindow() * UNSEEN_WINDOWS)
 						held.due = ticks + held.wait
-						desync(channel, held.from)
+
+						table.clear(held.lost)
+						held.losses = 0
+						held.unread = false
+						held.busy = false
+
+						--[[ Skipped when a give-up since the last tick already asked: one answer is
+						     enough for both. ]]
+						if (asked[channel] or 0) <= previous then
+							ask(channel)
+						end
 					end
 				end
 			end

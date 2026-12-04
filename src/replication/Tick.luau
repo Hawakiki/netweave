@@ -135,11 +135,22 @@ function Tick.new(config: Config): () -> ()
 	--[[
 		Does: turns one node of a channel's lowered state layout into the shape `snapshot` and `moved`
 		      walk: a table naming a struct's `fields`, an array's `element` (and `count`, for an
-		      exact length), a map's `value` or a union's `branches`, or `false` for a leaf. An
-		      optional has the shape of what it wraps; an exact array takes its first element's.
+		      exact length: the positions to walk), a map's `value` or a union's `branches`, or
+		      `false` for a leaf. An optional has the shape of what it wraps; an exact array takes
+		      its first element's, and where that element is not an optional its `count` is one
+		      past the declared length.
 		Effects: none.
 		On error: none.
 		Requires: `node` from `Ir.lower`, so each kind carries the children its kind names.
+
+		The position past the last is `Delta`'s rule for the same array (`sameFor`): the writer
+		refuses an exact array of non-optionals at any length but its own, so an element one too
+		many is a change the writer has to be handed in order to refuse it. Walked to the declared
+		count only, `moved` called such a value unmoved, nothing was attempted or said, and the
+		writer refused it the next time an unrelated field moved (found in M6 phase 1). It is copied
+		into the snapshot too, so a value refused for it is one the gate in `tickChannel` sees has
+		not moved since, and it is tried once. An array of optionals has no such position: its
+		writer never measures.
 	]]
 	local function shapeOf(node: Ir.Node): any
 		local kind = node.kind
@@ -155,8 +166,13 @@ function Tick.new(config: Config): () -> ()
 		elseif kind == "array" then
 			local elements = node.elements
 			local element = if elements then elements[1] else node.element :: Ir.Node
+			local count = node.count
 
-			return { element = shapeOf(element), count = node.count }
+			if count and (node.element :: Ir.Node).kind ~= "optional" then
+				count += 1
+			end
+
+			return { element = shapeOf(element), count = count }
 		elseif kind == "map" then
 			return { value = shapeOf(node.value :: Ir.Node) }
 		elseif kind == "optional" then
@@ -293,9 +309,24 @@ function Tick.new(config: Config): () -> ()
 	end
 
 	--[[
+		A NaN is not equal to itself, so to `moved` below a field left holding one was a field that
+		moved on every tick: the gate in `tickChannel` never closed, and a value the writer refuses
+		was tried and reported once per recipient per tick for as long as the game left it there
+		(M6 audit REPL-8: 600 reports in 60 ticks to ten recipients, where an out-of-range byte in
+		the same place is reported once). Two NaNs are one value to every writer here, so calling
+		them unmoved cannot freeze anything the differ would write differently. Numbers only: a
+		vector or a `CFrame` holding a NaN is unequal to itself too, and two of those may still
+		differ in another component.
+	]]
+	local function bothNaN(a: any, b: any): boolean
+		return a ~= a and b ~= b and type(a) == "number" and type(b) == "number"
+	end
+
+	--[[
 		Does: answers whether `current` differs from `last` in any key the schema reads, walking both
-		      by `shape`. The same reference is unmoved; leaves compare with `~=`; a value that is not
-		      a table where the shape says table is moved.
+		      by `shape`. The same reference is unmoved; leaves compare with `~=`, except that a
+		      number NaN against a number NaN is unmoved (`bothNaN`); a value that is not a table
+		      where the shape says table is moved.
 		Effects: none.
 		On error: none.
 		Requires: `shape` from `shapeOf`, and `last` a snapshot `snapshot` took with that shape.
@@ -320,7 +351,7 @@ function Tick.new(config: Config): () -> ()
 		defeated the baseline, and no further.
 	]]
 	local function moved(current: any, last: any, shape: any): boolean
-		if current == last then
+		if current == last or bothNaN(current, last) then
 			return false
 		end
 
@@ -336,6 +367,7 @@ function Tick.new(config: Config): () -> ()
 
 				if
 					now ~= was
+					and not bothNaN(now, was)
 					and (not inner or type(now) ~= "table" or type(was) ~= "table" or moved(now, was, inner))
 				then
 					return true
@@ -366,6 +398,7 @@ function Tick.new(config: Config): () -> ()
 
 				if
 					now ~= was
+					and not bothNaN(now, was)
 					and (
 						not element
 						or type(now) ~= "table"
@@ -388,6 +421,7 @@ function Tick.new(config: Config): () -> ()
 
 				if
 					now ~= was
+					and not bothNaN(now, was)
 					and (not inner or type(now) ~= "table" or type(was) ~= "table" or moved(now, was, inner))
 				then
 					return true
@@ -416,6 +450,7 @@ function Tick.new(config: Config): () -> ()
 			local now, was = current.value, last.value
 
 			return now ~= was
+				and not bothNaN(now, was)
 				and (not chosen or type(now) ~= "table" or type(was) ~= "table" or moved(now, was, chosen))
 		end
 

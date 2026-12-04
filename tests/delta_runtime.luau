@@ -1407,6 +1407,54 @@ do
 	Buffer.take()
 	Buffer.load(nil)
 
+	--[[
+		The same mistake in a **patch** — a required field set to nil on a subject the client already
+		holds — reached the leaf writer and was refused in the VM's words, "attempt to compare number
+		<= nil", with no field and no fix (M6 audit REPL-11). And the leaf writers were built with no
+		path, so a datatype refused in a replicated value was "this value" wherever it sat (found in
+		M6 phase 1). A `vector2` is read as `.X` and `.Y`, so a table stands in for one under lune.
+	]]
+	local posed = Delta.build(
+		Ir.lower(t.struct({ n = t.u8, e = t.struct({ a = t.u8 }), pose = t.struct({ at = t.vector2 }) }))
+	)
+	local held = { n = 1, e = { a = 2 }, pose = { at = { X = 1, Y = 1 } } }
+
+	local function refusal(base: any, value: any): string
+		Buffer.load(nil)
+
+		local ok, why = pcall(posed.write, base, value)
+
+		Buffer.take()
+		return if ok then "(written)" else tostring(why)
+	end
+
+	local cleared = refusal(held, { n = nil, e = { a = 2 }, pose = held.pose })
+
+	check(
+		"a required field set to nil in a patch is refused naming it",
+		string.find(cleared, '[netweave] field "n" is missing', 1, true) ~= nil
+	)
+	check("and not in the VM's words", string.find(cleared, "attempt to", 1, true) == nil)
+	check(
+		"one level down, by its path",
+		string.find(
+			refusal(held, { n = 1, e = {}, pose = held.pose }),
+			'[netweave] field "e.a" is missing',
+			1,
+			true
+		) ~= nil
+	)
+
+	local bent = { n = 1, e = { a = 2 }, pose = { at = { X = 0 / 0, Y = 0 } } }
+
+	check(
+		"a datatype refused in a patch is named by its path",
+		string.find(refusal(held, bent), 'field "pose.at"', 1, true) ~= nil
+	)
+	check("and against nothing", string.find(refusal(nil, bent), 'field "pose.at"', 1, true) ~= nil)
+
+	Buffer.load(nil)
+
 	suite.passing()
 end
 

@@ -95,6 +95,9 @@ local parted: { [any]: any } = {}
      found in a batch on its way to a client and made into one the reader refuses. ]]
 local coded: { [number]: any } = {}
 
+--[[ A tenth whose value holds an exact array and a float. ]]
+local gauges: { [number]: any } = {}
+
 local declared = Namespace.declare("game", {
 	entities = nw.replicate({
 		subject = t.u16,
@@ -207,6 +210,16 @@ local declared = Namespace.declare("game", {
 		audience = nw.audience.everyone,
 		store = nw.store.of(coded),
 	}),
+
+	--[[ An exact array of non-optionals and a float, so a subject can hold an element past the
+	     declared length or a NaN — two values the writer refuses that the tick's gate has to see
+	     have not moved since. ]]
+	gauged = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ cells = t.array(t.u8, 3), speed = t.f32 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(gauges),
+	}),
 })
 
 Namespace.seal()
@@ -220,10 +233,15 @@ local escort = declared.channels.escort :: any
 local sparse = declared.channels.sparse :: any
 local parts = declared.channels.parts :: any
 local codes = declared.channels.coded :: any
+local gauged = declared.channels.gauged :: any
 
 local function channelById(id: number): any?
 	if id == parts.id then
 		return parts
+	end
+
+	if id == gauged.id then
+		return gauged
 	end
 
 	if id == codes.id then
@@ -440,7 +458,7 @@ local tick = Tick.new({
 	baselines = serverBaselines,
 	roster = roster,
 	channels = function()
-		return { channel, shared, mine, heavy }
+		return { channel, shared, mine, heavy, gauged }
 	end,
 })
 
@@ -1588,6 +1606,110 @@ do
 	Observer.reset()
 end
 
+do
+	--[[
+		The two values the gate above did not hold for, because the tick's `moved` could not see that
+		they had not moved since they were refused.
+
+		A NaN is not equal to itself, so a float left holding one was "moved" every tick and tried
+		and reported once per recipient per tick for ever (M6 audit REPL-8: 600 reports in 60 ticks
+		to ten recipients). And an exact array of non-optionals was walked to its declared length,
+		so an element past it — which the writer refuses — was not seen at all until another field
+		moved (found in M6 phase 1).
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local refusals = 0
+	local said = ""
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "replicate" then
+			refusals += 1
+			said = rejection.reason
+		end
+	end)
+
+	local got: { [number]: any } = {}
+
+	gauged.handler = function(subject: number, value: any)
+		got[subject] = value
+	end
+
+	gauges[1] = { cells = { 1, 2, 3 }, speed = 1 }
+	frame()
+	check("a value that fits arrives", got[1] ~= nil and got[1].speed == 1)
+
+	suite.failing()
+
+	gauges[1].speed = 0 / 0
+	attempts = 0
+	refusals = 0
+	frame()
+
+	equals("a NaN is tried for every recipient once", attempts, 2)
+	check(
+		"and refused, as the value it is",
+		refusals >= 1 and string.find(said, "nan is outside the declared range", 1, true) ~= nil
+	)
+
+	local afterwards, reported = 0, refusals
+
+	for _ = 1, 60 do
+		attempts = 0
+		frame()
+		afterwards += attempts
+	end
+
+	equals("sixty frames left holding it try nobody", afterwards, 0)
+	equals("and say nothing more", refusals, reported)
+	equals("the client keeps the last value it was sent", got[1].speed, 1)
+
+	gauges[1].speed = 2
+	attempts = 0
+	frame()
+
+	equals("a number again is tried", attempts, 2)
+	equals("and arrives", got[1].speed, 2)
+
+	--[[ One element past the length: in place, so nothing the walk reads up to the length moves. ]]
+	gauges[1].cells[4] = 9
+	attempts = 0
+	refusals = 0
+	frame()
+
+	equals("an element past an exact length is seen, and tried for every recipient", attempts, 2)
+	check(
+		"and refused for the length",
+		refusals >= 1 and string.find(said, "must hold exactly 3, got 4", 1, true) ~= nil
+	)
+
+	afterwards, reported = 0, refusals
+
+	for _ = 1, 60 do
+		attempts = 0
+		frame()
+		afterwards += attempts
+	end
+
+	equals("sixty frames left holding it try nobody", afterwards, 0)
+	equals("and say nothing more", refusals, reported)
+
+	suite.passing()
+
+	gauges[1].cells[4] = nil
+	attempts = 0
+	frame()
+
+	equals("taken away again, the value is tried", attempts, 2)
+	check("and the client holds the length it was declared with", #got[1].cells == 3)
+
+	gauges[1] = nil
+	frame()
+	gauged.handler = nil
+	Observer.reset()
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- A change larger than two length bytes hold arrives
 -- ---------------------------------------------------------------------------------------------
@@ -2250,6 +2372,265 @@ do
 	escorted[3] = nil
 	turn()
 	Config.reset()
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- What the asks cost when the value alternates, when the ask is late, and when the client is fast
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		Two findings on the gap D-12 asks at, each measured at rest and not elsewhere.
+
+		M6 audit TRANSPORT-7: the gap restarted whenever the kept-back set emptied, so a value that
+		named an Instance alice cannot see for nine frames and one she can for the tenth — an NPC
+		whose target moves in and out of her streaming radius — held the asks at one a window: 32
+		in 320 frames at `resyncTicks = 8`, against 5 with the part hidden throughout.
+
+		M6 audit REPL-5: the ask gave the channel up, so every patch for a healthy subject still on
+		its way when it was made was refused for want of a baseline, and her listener fell behind on
+		subjects nothing was wrong with until the answer landed — with any latency on the ask, and
+		more with a client that ticks faster than its server.
+
+		Ten subjects on the escort channel; the tenth is the one whose value names what she cannot
+		see. Her asks reach the server `lag` frames late, and she runs `ticks` client ticks a frame.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local window = 8
+
+	Config.configure({ limits = { resyncTicks = window } })
+
+	local near = harness.instance("near")
+	local far = harness.instance("far")
+	local hidden: { [any]: boolean } = { [far] = true }
+	local got: { [number]: any } = {}
+
+	escort.handler = function(subject: number, value: any)
+		if receiving.who == alice then
+			got[subject] = value
+		end
+	end
+
+	local escortTick = Tick.new({
+		outbound = serverOut,
+		baselines = serverBaselines,
+		roster = roster,
+		channels = function()
+			return { escort }
+		end,
+	})
+
+	--[[ What alice has sent and the server has not had yet, with the frame it arrives in. ]]
+	local inFlight: { { packed: buffer, instances: { any }, at: number } } = {}
+	local now = 0
+
+	local function turn(lag: number, ticks: number)
+		now += 1
+		serverIn.tick()
+		escortTick()
+		serverOut.flush()
+
+		table.clear(carried)
+		table.move(toClient, 1, #toClient, 1, carried)
+		table.clear(toClient)
+
+		for _, sent in carried do
+			local peer = peers[sent.to]
+
+			if peer then
+				local instances: { unknown } = sent.instances
+
+				if peer.who == alice then
+					local arrived: { unknown } = {}
+
+					for index, instance in sent.instances do
+						if not hidden[instance] then
+							arrived[index] = instance
+						end
+					end
+
+					instances = arrived
+				end
+
+				receiving = peer
+				peer.inbound.receive(sent.packed, instances, nil)
+			end
+		end
+
+		for _, who in { alice, bob } do
+			receiving = peers[who]
+
+			for _ = 1, ticks do
+				peers[who].inbound.tick()
+			end
+		end
+
+		clientOut.flush()
+
+		for _, sent in toServer do
+			table.insert(inFlight, { packed = sent.packed, instances = sent.instances, at = now + lag })
+		end
+
+		table.clear(toServer)
+
+		local index = 1
+
+		while index <= #inFlight do
+			local sent = inFlight[index]
+
+			if sent.at <= now then
+				table.remove(inFlight, index)
+				serverIn.receive(sent.packed, sent.instances, alice)
+			else
+				index += 1
+			end
+		end
+	end
+
+	--[[ Frames on which one of the nine healthy subjects was not what the server holds. ]]
+	local function behind(): boolean
+		for subject = 1, 9 do
+			local seen = got[subject]
+
+			if seen == nil or seen.n ~= escorted[subject].n then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	local function run(
+		frames: number,
+		lag: number,
+		ticks: number,
+		visibleAt: (frame: number) -> boolean
+	): (number, number)
+		for subject = 1, 10 do
+			escorted[subject] = { who = near, n = subject, tag = nil }
+		end
+
+		escorted[10].who = far
+
+		for _ = 1, 2 do
+			turn(0, 1)
+		end
+
+		local before = peers[alice].resyncs
+		local late = 0
+
+		for step = 1, frames do
+			for subject = 1, 9 do
+				escorted[subject].n = (escorted[subject].n + 1) % 200
+			end
+
+			escorted[10].who = if visibleAt(step) then near else far
+			turn(lag, ticks)
+
+			if behind() then
+				late += 1
+			end
+		end
+
+		local asks = peers[alice].resyncs - before
+
+		for subject = 1, 10 do
+			escorted[subject] = nil
+		end
+
+		--[[ Long enough for every record to wait out its gap and go, so the next run starts clean. ]]
+		for _ = 1, 4 * 64 * window do
+			turn(0, 1)
+		end
+
+		inFlight = {}
+		return asks, late
+	end
+
+	suite.failing()
+
+	local steadyAsks = run(320, 0, 1, function()
+		return false
+	end)
+
+	equals("hidden throughout, 40 windows are five asks", steadyAsks, 5)
+
+	local flapAsks = run(320, 0, 1, function(step: number): boolean
+		return step % 10 == 0
+	end)
+
+	check(
+		`hidden nine frames and seen the tenth, the gap still grows: {flapAsks} asks, not one a window`,
+		flapAsks <= steadyAsks + 1
+	)
+
+	local _, lateWithLag = run(320, 3, 1, function()
+		return false
+	end)
+
+	equals("an ask three frames late leaves no healthy subject behind", lateWithLag, 0)
+
+	local fastAsks, lateWhenFast = run(320, 3, 4, function()
+		return false
+	end)
+
+	equals("nor does a client ticking four times a frame", lateWhenFast, 0)
+	check(`which asks {fastAsks} times, not once per patch in flight`, fastAsks <= 2 * steadyAsks)
+
+	escort.handler = nil
+	Config.reset()
+	Observer.reset()
+end
+
+do
+	--[[
+		M6 audit TRANSPORT-13 (M4 finding 75): a client asked for a channel once per refused change,
+		not once per batch. D-18 moved most refusals onto the tick's schedule; what is left is a
+		refusal that cannot be pinned on a subject — here a subject whose sidecar entry is not an
+		Instance at all — and forty of those in one batch asked forty times, which the server
+		answered with one resend, thirty-nine deferrals and, a window later, a second resend.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	Buffer.take()
+	Buffer.load(nil)
+
+	for index = 1, 40 do
+		Batch.writeChange(parts, harness.instance(`part{index}`), nil, { n = index, m = 1, tag = nil })
+	end
+
+	local packed, sidecar = Buffer.take()
+
+	--[[ Every subject a number where an Instance belongs. ]]
+	local wrong: { unknown } = {}
+
+	for index in sidecar :: { any } do
+		wrong[index] = index
+	end
+
+	local peer = peers[alice]
+	local before = peer.resyncs
+
+	receiving = peer
+	peer.inbound.receive(packed, wrong, nil)
+
+	suite.failing()
+
+	equals("forty changes the client cannot place, in one batch, are one ask", peer.resyncs - before, 1)
+
+	clientOut.flush()
+	table.clear(toServer)
+
+	--[[ And the next batch may ask again: once per batch, not once per refusal. ]]
+	peer.inbound.receive(packed, wrong, nil)
+	equals("the next batch asks once more", peer.resyncs - before, 2)
+
+	clientOut.flush()
+	table.clear(toServer)
 	Observer.reset()
 end
 
@@ -3083,8 +3464,15 @@ do
 	     change folded into the wrong thing. ]]
 	local untrue = 0
 
+	--[[ How often alice's listener was told each part was gone. ]]
+	local removed: { [any]: number } = {}
+
 	parts.handler = function(subject: any, value: any)
 		got[receiving.who][subject] = value
+
+		if receiving.who == alice and value == nil then
+			removed[subject] = (removed[subject] or 0) + 1
+		end
 
 		if receiving.who == alice and subject == far and value ~= nil then
 			local truth = parted[far]
@@ -3284,18 +3672,25 @@ do
 		still 5 beside the new `tag`, handed to her listener, with nothing refused. So what she holds
 		under an Instance she no longer has is dropped when a change goes unread (`Inbound`'s
 		`sweep`), and that patch finds nothing to be folded into.
+
+		~~Her listener keeps what it was last handed.~~ **Her listener is told the part is gone**
+		(the owner's choice, with the Destroy case below): that is what she holds for it until it
+		is back, and the one way a destroyed subject's removal reaches her at all.
 	]]
 	hidden[far] = true
 	peers[alice].gone[far] = true
 
 	local last = got[alice][far]
+	local told = removed[far] or 0
 
 	parted[far].m = 9
 	turn()
 
 	equals("a part she held and can no longer see is not held any more", holds(far), nil)
 	check("the two beside it still are", holds(near) ~= nil and holds(other) ~= nil)
-	check("and her listener keeps what it was last handed", got[alice][far] == last)
+	check("and her listener, which had a value for it", last ~= nil)
+	equals("is told it is gone", got[alice][far], nil)
+	equals("once", (removed[far] or 0) - told, 1)
 
 	for _ = 1, 3 do
 		move()
@@ -3312,7 +3707,8 @@ do
 	turn()
 
 	equals("a patch after it comes back is refused for want of a baseline", said("no baseline"), patched + 1)
-	check("and not folded into the value she had when it left", got[alice][far] == last)
+	equals("and not folded into the value she had when it left", got[alice][far], nil)
+	equals("nor told gone a second time", (removed[far] or 0) - told, 1)
 
 	waited = 0
 
@@ -3328,6 +3724,35 @@ do
 		9
 	)
 	equals("and her listener was still never handed a value the server did not hold", untrue, 0)
+
+	--[[
+		**Destroyed** (found in M6 phase 1). The game destroys a part that is a subject: it leaves the
+		store and the DataModel in one frame, the server writes the removal naming it, and by the time
+		that reaches alice the part is gone on her side too, so the subject arrives as nil — every
+		removal behind a `Destroy`. It was stepped over like any unread change, and 400 frames later
+		her mirror still held the part. Bob, who is handed the removal with its subject intact, is the
+		control.
+	]]
+	local toldNear = removed[near] or 0
+
+	parted[near] = nil
+	hidden[near] = true
+	peers[alice].gone[near] = true
+	turn()
+
+	equals("a destroyed part her listener held is told gone", got[alice][near], nil)
+	equals("once", (removed[near] or 0) - toldNear, 1)
+	equals("as it is for the client that saw the removal whole", got[bob][near], nil)
+	equals("and she holds nothing for it", holds(near), nil)
+
+	for _ = 1, 400 do
+		move()
+		turn()
+	end
+
+	equals("four hundred frames on, it has not come back", got[alice][near], nil)
+	equals("nor been told gone again", (removed[near] or 0) - toldNear, 1)
+	check("and the parts still there are tracked", tracks(alice, far) and tracks(alice, other))
 
 	stop()
 	parts.handler = nil

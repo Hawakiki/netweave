@@ -349,8 +349,11 @@ read a change against what it was sent. The next tick then writes each subject a
 nothing, which is everything — there is no separate snapshot path to invoke, because there is no
 separate snapshot.
 
-**What it does not forget is which subjects that peer was told of.** The peer cleared its baselines
-in order to ask, and its listener kept every subject. Until `PLAN-M6` the server cleared its record
+**What it does not forget is which subjects that peer was told of.** ~~The peer cleared its baselines
+in order to ask, and its listener kept every subject.~~ The peer clears its baselines in order to ask
+only when it gave the channel up; the ask it makes on the doubling gap keeps them (M6 audit REPL-5),
+because the answer is every subject written whole, which a reader takes over whatever it holds. Either
+way its listener keeps every subject. Until `PLAN-M6` the server cleared its record
 too, and that record is the only thing the tick has to say who is owed a removal — so a subject
 destroyed between an ask and the tick that answered it, or an audience the peer left in that gap, was
 never taken off that client. The server now marks the record instead of dropping it: the value goes
@@ -746,6 +749,15 @@ its DataModel, once per batch. **Inferred, and for the Studio half to confirm**:
 Instance answers false to `IsDescendantOf(game)` on the client, and that one streamed back in is the
 object it was. If it returns as a different object, nothing was held under it and there is nothing
 to drop.
+
+**And the listener is told each such subject is gone** — nil, as a removal (the owner's choice, after
+the M6 audit's phase 1). No byte moved: this is what the receiver does with what it already dropped.
+It is how a removal behind a `Destroy` arrives at all, because the removal names the destroyed
+Instance, which reaches every client as nil, and an Instance has no other name on the wire. The
+consequence for streaming: a subject that streams out and changes while it is out is nil to the
+listener until it streams back in and the next ask brings it whole — nil, then the value. One that
+streams out and does not change is not noticed. Also for the Studio half: that a client has processed
+a `Destroy` by the time it reads the removal written after it.
 
 ## 6. Decode failure
 

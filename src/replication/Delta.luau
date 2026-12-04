@@ -350,20 +350,23 @@ local buildDiffer, buildMerger
 	      accumulator. For each field that differs by `sameFor` it sets that field's presence bit in
 	      the accumulator and writes the new value to the outgoing buffer, in schema order, and it
 	      returns whether anything differed. A nested struct's bit is set only when something below
-	      it was written. `old` nil compares every field against nil.
+	      it was written. `old` nil compares every field against nil. `path` is the dotted field
+	      path down to this node, used only in refusal messages, and nil at the root.
 	Effects: the closure appends to the outgoing buffer, and to its Instance sidecar for a field that
 	         carries Instances, and sets bits in the `flags` table it is handed. It does not write
 	         the flag bytes; `commit` in `Delta.build` does.
-	On error: the closure raises on game data the schema refuses: the message of `Serdes`' writer for
-	          that field, or the VM's own for a value of the wrong shape. Never wire data — both
-	          values come from the tick. Bytes written before the raise stay in the buffer and bits
-	          stay in `flags`; the caller rolls back (`Outbound.change`).
+	On error: the closure raises on game data the schema refuses: `[netweave] field "<path>" is
+	          missing` for a required field that moved to nil, the message of `Serdes`' writer for
+	          any other value of that field — naming the path where the writer names one — or the
+	          VM's own for a value of the wrong shape. Never wire data — both values come from the
+	          tick. Bytes written before the raise stay in the buffer and bits stay in `flags`; the
+	          caller rolls back (`Outbound.change`).
 	Requires: `node` from `Ir.patch`, with its bits assigned. For the closure: an outgoing buffer
 	          loaded with no block open (the writers are `Serdes.nodeCodec`'s, which append past a
 	          block instead of filling it; `Batch.writeChange` discards any block first), and `flags`
 	          holding one number per chunk of the patch scope, zeroed.
 ]]
-function buildDiffer(node: Node): Differ
+function buildDiffer(node: Node, path: string?): Differ
 	if node.kind == "struct" then
 		local fields = node.fields :: { Field }
 		local count = #fields
@@ -372,7 +375,7 @@ function buildDiffer(node: Node): Differ
 
 		for index, field in fields do
 			names[index] = field.name
-			differs[index] = buildDiffer(field.node)
+			differs[index] = buildDiffer(field.node, if path then `{path}.{field.name}` else field.name)
 		end
 
 		return function(old: any, new: any, flags: Flags): boolean
@@ -400,7 +403,7 @@ function buildDiffer(node: Node): Differ
 	if inner.kind == "struct" then
 		--[[ A nested struct, recursed into. The bit says "something below moved"; which fields
 		     moved is the bits below it. ]]
-		local innerDiffer = buildDiffer(inner)
+		local innerDiffer = buildDiffer(inner, path)
 
 		return function(old: any, new: any, flags: Flags): boolean
 			if not innerDiffer(old, new, flags) then
@@ -413,11 +416,22 @@ function buildDiffer(node: Node): Differ
 	end
 
 	local same = sameFor(inner)
-	local writeInner = Serdes.nodeCodec(inner)
+	local writeInner = Serdes.nodeCodec(inner, path)
+	local required = inner.kind ~= "optional"
+
+	--[[ `buildWhole`'s words for the same mistake, built once. Without them a required field set to
+	     nil on a subject a client already held reached the leaf writer and was refused in the VM's
+	     words — `attempt to compare number <= nil`, no field and no fix — where the same value on
+	     a first send named the field (M6 audit REPL-11). ]]
+	local missing = `[netweave] field "{path or "value"}" is missing`
 
 	return function(old: any, new: any, flags: Flags): boolean
 		if same(old, new) then
 			return false
+		end
+
+		if required and new == nil then
+			error(missing)
 		end
 
 		flags[chunk] = bor(flags[chunk], mask)
@@ -520,7 +534,7 @@ local function buildWhole(node: Node, path: string?, every: Flags): Whole
 		end
 	end
 
-	local writeInner = Serdes.nodeCodec(inner)
+	local writeInner = Serdes.nodeCodec(inner, path)
 	local required = inner.kind ~= "optional"
 
 	--[[ Built once, so the refusal below costs nothing until it happens. The path, not the leaf's
@@ -728,7 +742,8 @@ export type Delta = {
 
 	:::caution
 	`write` **raises** on a value the schema refuses: the message of `Serdes`' writer for the field,
-	or `[netweave] field "<path>" is missing` for a required field left nil when `old` is nil. The
+	or `[netweave] field "<path>" is missing` for a required field left nil ~~when `old` is nil~~ —
+	against nothing, or moved to nil in a patch. The
 	values are the game's, never wire data. It appends to whichever outgoing buffer is loaded, with
 	no block open, and a raise leaves the bytes it had written — the caller takes a `Buffer.mark`
 	first and rolls back, as `Outbound.change` does.

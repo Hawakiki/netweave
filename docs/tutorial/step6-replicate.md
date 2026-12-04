@@ -124,8 +124,19 @@ what it names, replicate an id instead of the Instance.
 A `subject` that is itself an Instance the client cannot see is stepped over in the same spirit:
 there is nothing to keep its change under, so nothing is kept, the other subjects carry on, and the
 listener is handed the whole value once the Instance has arrived and the next ask finds it. Until
-then it hears nothing for that subject — and if the subject is removed while its Instance is out of
-sight, it never hears that either, which is the best reason to key a channel by an id.
+then it hears nothing for that subject — ~~and if the subject is removed while its Instance is out of
+sight, it never hears that either, which is the best reason to key a channel by an id.~~ and when a
+change to a subject goes unread like that, every subject whose Instance has left the client's
+DataModel is taken off the client: its listener is handed nil for it. That is how a subject behind a
+`Destroy` is removed, because its removal names an Instance that no longer exists on the client. It
+is also what streaming does to such a channel: a part that streams out and changes while it is out
+is nil to the listener until it streams back in and the next ask brings it whole — nil, then the
+value. A part that streams out and does not change keeps its value. Keying the channel by an id
+avoids both.
+
+A number subject is a key on the client as its encoding carries it. Two store keys that are one `f32`
+— `1` and `1 + 1e-9` under `subject = t.f32` — are one subject there, and nothing says so. Key by
+numbers the subject type holds exactly: an integer type for an id.
 
 Reliable delivery is what makes deltas safe, which is why `unreliable = true` on a `replicate`
 channel does not type-check: a dropped delta would leave that client wrong until the next full
@@ -138,5 +149,12 @@ A baseline per client per subject, for as long as that client is connected, boun
 `baselinesPerClient` limit. Passing it is reported at stage `replicate`, once, and the client is
 re-armed when it falls below the line. That is memory proportional to players times state size,
 chosen by how many people join, which is exactly the kind of number a declaration has to carry.
+
+Past the line it costs more than bandwidth. The server keeps no record that it told that client of a
+subject past it, so every such subject is sent whole on every tick, and **a subject past the limit
+that is removed, or whose audience that client leaves, is never taken off that client** — its
+listener keeps the last value for the rest of the session. The default is 256 subjects per client
+across all replicated channels, which an `everyone` audience reaches at the 257th. Raise the limit
+or narrow the audience before that.
 
 **Next:** [Step 7 — The other classes](step7-the-other-classes.md)

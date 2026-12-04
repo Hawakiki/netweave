@@ -540,6 +540,26 @@ only the reference is absent. So:
   and its listener is handed every subject again. Measured under lune with the real tick, one client
   unable to see one Instance, at rest: 40 windows cost 5 asks and 115 bytes down where they cost 45
   asks and 920 bytes (`tests/replication_runtime.luau`).
+- **The gap a channel has earned outlasts what earned it** (M6 audit TRANSPORT-7). A value that names
+  an Instance the client cannot see for nine frames and one it can for the tenth used to start again
+  at one window each time, and cost about one ask a window — 32 in 320 frames at `resyncTicks = 8`.
+  Now a channel owed nothing keeps its gap until a whole gap passes with nothing owed, and then gives
+  it back a halving at a time: the same value costs 5 asks, as many as one hidden throughout. The
+  price is that a subject lost on that channel soon after waits out what is left of the gap before
+  it is asked for, as a second miss does.
+- **An ask gives nothing up** (M6 audit REPL-5). ~~It dropped every baseline on the channel~~ Until
+  the M6 audit it dropped every baseline on the channel, so the patches for healthy subjects still
+  on their way were refused and their listeners fell behind until the answer landed: 20 frames in
+  600 with three frames of latency, 28 with a client ticking four times a server frame. The answer is
+  every subject written whole, which a client takes over whatever it holds, so it keeps what it holds
+  and the patches before the answer apply. What latency still costs is the answer's round trip, and
+  what a fast client still costs is this: its gap is counted in its own ticks — a client ticks once a
+  rendered frame — so its second ask can reach the server inside the window the first one opened.
+  The server then remembers it and answers it when the window closes, and reports it once at
+  `replicate` as a resync that arrived inside the window; that report's suspicion of a bad connection
+  or an attack is wrong about such a client, which is honest. A batch of refusals that each cost the
+  channel asks once between two client ticks, not once per refusal (M6 audit TRANSPORT-13: forty
+  refusals asked forty times, and cost two full resends).
 
 So it is a bounded cost and a stale subject rather than a loop, and it is still better not to pay
 it: replicate an id the client can look up, or give the channel an audience that can see what its
@@ -560,15 +580,33 @@ them and asked 879 times (`tests/replication_runtime.luau`).
   are refused, not folded in.
 - **A part the client had and lost is not kept current, and is not trusted either.** While it is out
   of sight the client cannot tell which subject an unreadable change was for, so it drops what it
-  holds on that channel under every Instance that has left its DataModel. The listener keeps the
-  last value it was handed for the part, and gets the whole value again after it streams back in —
-  not the first patch that arrives, which would be folded into a value the server has moved past.
-- **A subject removed while the client cannot see its Instance is never taken off that client's
+  holds on that channel under every Instance that has left its DataModel. ~~The listener keeps the
+  last value it was handed for the part~~ **The listener is told the part is gone** — `nil`, as a
+  removal — and gets the whole value again after it streams back in and the next ask finds it: a
+  part that streams out and changes while it is out is nil to the listener until it is back, then
+  its value. Not the first patch that arrives, which would be folded into a value the server has
+  moved past. A part that streams out and does not change is not noticed and keeps its value.
+- ~~**A subject removed while the client cannot see its Instance is never taken off that client's
   listener**: the removal names an Instance that arrives as nil, like any other change to it, and
   the server writes a removal once. Measured under lune, and the same before D-18 as after it: 400
   frames on, the listener still has the subject. Inferred and not measured, for the Studio half: a
   *destroyed* Instance arrives as nil at every client, so this is every removal that follows a
-  `Destroy`. It is the strongest reason to replicate an id as the subject.
+  `Destroy`.~~ **A subject removed while the client cannot see its Instance is taken off by the
+  same rule** (the owner's choice, after the M6 audit's phase 1). The removal names an Instance that
+  arrives as nil, so it cannot be read; but that Instance has left the client's DataModel, so the
+  client drops what it holds under it and tells the listener nil. A *destroyed* Instance arrives as
+  nil at every client, so this is how every removal behind a `Destroy` arrives — before, 400 frames
+  on, the listener still had the subject. Inferred, for the Studio half: that the client has
+  processed the `Destroy` by the time the removal is read. Replicating an id as the subject is still
+  the way to have neither question.
+
+**A number subject is keyed on the client by the number its encoding carries** (M6 audit REPL-9).
+`t.f32` holds fewer values than a Lua number, so two store keys that round to one `f32` — `1` and
+`1 + 1e-9` — are one subject on the client: it holds whichever was written last, a patch for one is
+folded into the other's value, and removing either takes the client's only copy. A quantised number
+does the same for two keys within one step (read from its writer, not measured). Nothing reports it
+when it happens. Key a store by numbers its subject type carries exactly — an integer type for an
+id — or by a string.
 
 That same path answers D-4 for free. A client entering a `nearby` audience has no baseline, which
 is the same condition as a gap, so "you are out of sync, here is everything" is one mechanism
