@@ -100,6 +100,16 @@ all of it again; the server honours one such resync per `resyncTicks` window per
 and reports the rest, so a peer asking every frame cannot make the server re-encode its state every
 frame. A disconnecting player leaves no baseline behind.
 
+One change a client cannot use does not cost the channel: a value that names an Instance this client
+cannot see — in `ServerStorage`, or streamed out. The client keeps that subject back and its listener
+is simply not called for it: it keeps the value it last had, or has none, while every other subject
+carries on. The listener is handed the whole value as soon as a change leaves it naming only
+Instances that arrived. If the Instance itself arrives later, the client finds out by asking for the
+channel again, at a gap that doubles from one `resyncTicks` window to 64 of them, so a listener can
+be called again with values it already has. Each change kept back is reported at `parse` as a
+`missing instance` ([Step 5](step5-refusals.md)). If a subject must reach players who cannot see
+what it names, replicate an id instead of the Instance.
+
 Reliable delivery is what makes deltas safe, which is why `unreliable = true` on a `replicate`
 channel does not type-check: a dropped delta would leave that client wrong until the next full
 resync, silently. On `state` and `event` the same flag is legal, because a dropped packet there costs

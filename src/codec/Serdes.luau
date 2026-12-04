@@ -154,6 +154,8 @@ local writeBuffer = Buffer.writeBuffer
 local readBuffer = Buffer.readBuffer
 local writeInstance = Buffer.writeInstance
 local readInstance = Buffer.readInstance
+local takeUnseen = Buffer.takeUnseen
+local UNSEEN = Buffer.UNSEEN
 
 --[[
 	Is this sidecar entry an Instance, asked in a way that works in both places this code runs.
@@ -3793,6 +3795,14 @@ function buildReader(node: Node): Reader
 				handed to the handler as an Instance. `12345` reached game code with no report.
 			]]
 			if value == nil then
+				--[[ The one reader that keeps the value back instead of delivering it asks for a
+				     stand-in, so it can read the rest of the change (`Buffer.allowUnseen`). It
+				     skips the class and container checks below because there is nothing to ask
+				     them of, and nothing it stands in for is ever handed to game code. ]]
+				if takeUnseen() then
+					return UNSEEN
+				end
+
 				reject(MISSING_INSTANCE)
 				return nil
 			end

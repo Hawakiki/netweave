@@ -23,6 +23,7 @@
 
 local Baseline = require("../replication/Baseline")
 local Batch = require("./Batch")
+local Buffer = require("../codec/Buffer")
 --[[ Aliased, because this module already exports a type named `Config` for its own constructor
      options and two `Config`s in one file is a reading hazard even where Luau permits it. ]]
 local Settings = require("../api/Config")
@@ -82,6 +83,88 @@ local QUEUE_FULL = "no handler is attached and the queue is full, so the oldest 
 ]]
 local QUERY_UNHANDLED = "no handler is attached, and a query is declined rather than queued because "
 	.. "its caller is waiting on a deadline. Attach a :handle on the server"
+
+--[[
+	A replicated change that named an Instance this peer cannot see. It opens with the words every
+	other class's refusal of the same entry uses (`Serdes`), so one search finds both, and then says
+	the half that is this class's alone. Constant, because how often it is said is the sender's choice.
+]]
+local HELD_BACK = "missing instance: the sidecar holds nil here, which is what Roblox delivers for an "
+	.. "Instance this peer cannot see. The change was read and is kept back — the listener keeps what "
+	.. "it last had for this subject — until its value names only Instances that arrived, and the "
+	.. "channel is asked for again at a widening interval in case this one has. Replicate an id "
+	.. "instead, or narrow the audience to the players who can see the Instance"
+
+--[[ The change behind that one: nothing wrong with it, and still not delivered. Said, because a
+     packet that reaches no handler without a word is the thing `CLAUDE.md` §9 forbids. ]]
+local STILL_HELD_BACK = "missing instance: a change to a subject that is kept back for naming an "
+	.. "Instance this peer cannot see. It was read and folded in beside the others, and the listener "
+	.. "is still not told, because the value still names that Instance"
+
+--[[
+	The longest the gap between two asks for a channel holding such a subject grows, in `resyncTicks`
+	windows. The gap starts at one window and doubles, so at the default thirty ticks this is half a
+	second, one, two … thirty-two, and thirty-two from then on.
+
+	Both ends are a trade. The short end is for the Instance that was a moment behind its own
+	mention — streamed in a frame late — and costs a handful of resends in the first minute. The long
+	end is for the one that never arrives (a part in `ServerStorage`, a model across the map), where
+	every ask buys a full channel resend and nothing else: one a window was the standing loop this
+	replaces, and 64 windows is a sixty-fourth of it. Not a `Config` limit of its own: it moves with
+	`resyncTicks`, which is the one number a game already tunes this path by.
+]]
+local UNSEEN_WINDOWS = 64
+
+local UNSEEN = Buffer.UNSEEN
+local allowUnseen = Buffer.allowUnseen
+local unseenRead = Buffer.unseen
+
+--[[
+	Whether a value still names an Instance that did not arrive.
+
+	Walked only for a subject already kept back, and only as deep as the change made it: everything
+	frozen is this endpoint's baseline, hardened when it was delivered, and nothing that holds a
+	stand-in is ever delivered — so a frozen table cannot hold one and the walk stops there. The
+	stand-in is itself frozen, which is why it is asked about first.
+]]
+local function holdsUnseen(value: any): boolean
+	if value == UNSEEN then
+		return true
+	end
+
+	if type(value) ~= "table" or table.isfrozen(value) then
+		return false
+	end
+
+	--[[ Keys as well: a map may be keyed by Instance. ]]
+	for key, inner in value do
+		if holdsUnseen(key) or holdsUnseen(inner) then
+			return true
+		end
+	end
+
+	return false
+end
+
+--[[
+	What one replicated channel is keeping back, and when it next asks.
+
+	`subjects` holds, per subject, the value **the server believes this endpoint has**: every change
+	since the first one that named an unseen Instance, folded together, with `Buffer.UNSEEN` where
+	that Instance would be. It is not a baseline — the store is only ever given what a listener was
+	given — but it is what the next change is folded into, because that is the value the sender
+	computed it against.
+
+	`from` is whose changes these are. On a client that is always the server; it is kept rather than
+	assumed because `Baseline` is keyed by it.
+]]
+type Unseen = {
+	from: any,
+	subjects: { [any]: any },
+	count: number,
+	wait: number,
+	due: number,
+}
 
 type Queue = {
 	values: { any },
@@ -318,6 +401,11 @@ function Inbound.new(config: Config): Inbound
 		Observer.emit(if channel then channel.qualified else "?", who, stage, reason, bytes)
 	end
 
+	--[[ Per replicated channel, the subjects kept back for naming an Instance this endpoint cannot
+	     see. Empty on a server, which reads no changes, and on any client whose every Instance
+	     arrived. ]]
+	local unseen: { [any]: Unseen } = {}
+
 	--[[
 		Everything this endpoint believed about a replicated channel, given up.
 
@@ -328,8 +416,12 @@ function Inbound.new(config: Config): Inbound
 		So the baseline goes and the other end is asked to start again. `PLAN-M4` D-2 called this a
 		break detector and expected a sequence number on the wire to find the gap; there is none,
 		because **this endpoint already knows** — it is the one that refused the packet.
+
+		~~Refused at any stage, for any reason.~~ One reason is not this: a change naming an Instance
+		this endpoint cannot see is read whole and kept back under its subject (`sink.change`), so
+		nothing after it is unreadable and the channel is not given up for it.
 	]]
-	local function desync(channel: any)
+	local function desync(channel: any, who: any)
 		--[[
 			**Only the end that receives changes gives one up**, and the asymmetry is a bound rather
 			than a tidiness.
@@ -348,7 +440,20 @@ function Inbound.new(config: Config): Inbound
 		local store = baselines
 
 		if store then
-			store.desync(sender, channel)
+			store.desync(who, channel)
+		end
+
+		--[[ What was kept back goes with the baselines, for the reason they go: the sender is about
+		     to be told this endpoint holds nothing, and will write every subject against nothing.
+		     The record itself stays, with the gap it had grown to. A resend that names the same
+		     unseen Instance must find that gap rather than a fresh one, or any second cause of a
+		     resync — a patch still in flight when this one was asked for is enough — would put the
+		     asks back to one a window. ]]
+		local held = unseen[channel]
+
+		if held then
+			table.clear(held.subjects)
+			held.count = 0
 		end
 
 		if onDesync then
@@ -772,6 +877,38 @@ function Inbound.new(config: Config): Inbound
 	     by a packet that names a sender, the second by `tick`, which walks everything owed. ]]
 	local resyncs: { [any]: { [any]: number } } = {}
 	local owed: { [any]: { [any]: boolean } } = {}
+
+	--[[ Keeps a change back, under the subject it is about. The first one on a channel opens the
+	     record and sets the first ask one window out, which is the soonest a server that has just
+	     answered this peer would act on another. ]]
+	local function holdBack(channel: any, subject: any, value: any)
+		local held = unseen[channel]
+
+		if not held then
+			local wait = resyncWindow()
+
+			held = { from = sender, subjects = {}, count = 0, wait = wait, due = ticks + wait }
+			unseen[channel] = held
+		end
+
+		if held.subjects[subject] == nil then
+			held.count += 1
+		end
+
+		held.subjects[subject] = value
+	end
+
+	--[[ A subject that is no longer kept back: its value stopped naming the Instance, or it is gone.
+	     The last one out takes the record with it, so the next Instance to go missing starts from a
+	     gap of one window rather than from wherever this one had grown to. ]]
+	local function release(channel: any, held: Unseen, subject: any)
+		held.subjects[subject] = nil
+		held.count -= 1
+
+		if held.count == 0 then
+			unseen[channel] = nil
+		end
+	end
 
 	--[[ What the game configured, and what this endpoint enforces — the same number on a server and
 	     no ceiling at all on a client. `refreshCeiling` below says why. Both are kept because the
@@ -1201,17 +1338,76 @@ function Inbound.new(config: Config): Inbound
 				return
 			end
 
-			local base = store.of(sender, channel, subject)
+			--[[
+				**A change that names an Instance this endpoint cannot see is kept back, not given
+				up on** — the one refusal on this path that does not cost the channel (`PLAN-M6`,
+				found while fixing #5).
+
+				Every other failure leaves this endpoint not knowing what the sender now believes it
+				holds, which is why the channel goes. This one does not. The Instance travels beside
+				the buffer, so the bytes of the change all arrive and all decode; what is missing is
+				one reference, at a position the schema names. So the change is read to its end with
+				a stand-in there (`Buffer.allowUnseen`), and the result *is* the sender's belief,
+				exactly, short of an Instance this endpoint was never going to have. It is kept under
+				the subject, the listener is not told — the sender wrote "this one", and neither nil
+				nor the Instance it named last frame is that (`PLAN-M6` D-8) — and the next change to
+				the subject is folded into it, because it is the value that change was written against.
+
+				Giving the channel up instead was correct and did not end. The server answers a
+				resync by writing every subject against nothing, the value still names the Instance,
+				it is refused again, and the client asks again: one full channel resend per
+				`resyncTicks` per client, for as long as the Instance stays unseen, with every other
+				subject on the channel cleared and re-delivered each round. With streaming on, an
+				honest game reaches it by naming a part across the map.
+
+				What was weighed against it:
+
+				  * *Mark the subject and refuse its later changes*, without the stand-in. Needs no
+				    codec change, and cannot recover when the value stops naming the Instance: that
+				    change carries one field, against a value this endpoint was never able to read.
+				  * *Backoff alone* — still give the channel up, ask less often. The client then
+				    holds nothing between asks, so the subjects that were never in doubt go stale
+				    for as long as the gap is wide.
+				  * *Tell the listener nil, or hand it the value with nil there.* A behaviour games
+				    observe, and D-8 already says why nil is the wrong word.
+				  * *Ask for the one subject.* `RESYNC` names a channel and nothing else; a subject
+				    in its body is a change to a frozen format, and the owner's to make.
+
+				One thing is still not known here: that the Instance has since arrived. Nothing on
+				the wire will say so — the server believes this endpoint has the value — so `tick`
+				asks for the channel again, at a gap that doubles (`UNSEEN_WINDOWS`). That ask is the
+				same packet a client could always send, under the same window on the server, so the
+				server does no work it did not already agree to.
+			]]
+			local held = unseen[channel]
+			local kept = if held then held.subjects[subject] else nil
+			local base = if kept ~= nil then kept else store.of(sender, channel, subject)
+
+			--[[ Only where the schema can carry one, which for most replicated state is nowhere. ]]
+			local carries = channel.changeInstances
+
+			if carries then
+				allowUnseen(true)
+			end
+
 			local value, failure = channel.delta.apply(base)
+			local missed = 0
+
+			if carries then
+				missed = unseenRead()
+				allowUnseen(false)
+			end
 
 			--[[ A change that could not be read is not a removal, and treating it as one would drop
 			     a subject because a peer sent a short packet. The baseline is left exactly as it was
 			     and the channel is given up on: this endpoint cannot know how much of that change it
 			     took before it ran out, so every change after it is against a value that may or may
-			     not be what the sender thinks. ]]
+			     not be what the sender thinks. An unseen Instance beside any other failure is this
+			     case and not the one above — the stand-in is only worth keeping when everything
+			     around it was read. ]]
 			if failure then
 				report(channel, sender, "parse", failure, bytes)
-				desync(channel)
+				desync(channel, sender)
 				return
 			end
 
@@ -1219,7 +1415,24 @@ function Inbound.new(config: Config): Inbound
 				--[[ Gone. Dropped here rather than left for the handler, so that a handler which
 				     raises cannot leave this endpoint believing it still has the subject. ]]
 				store.drop(sender, channel, subject)
+
+				if held and kept ~= nil then
+					release(channel, held, subject)
+				end
+			elseif missed > 0 or (kept ~= nil and holdsUnseen(value)) then
+				--[[ Not hardened and not recorded: the store holds what a listener was given, which
+				     for this subject is still whatever it was given last, and that is what a
+				     `:listen` attached late is handed. ]]
+				holdBack(channel, subject, value)
+				report(channel, sender, "parse", if missed > 0 then HELD_BACK else STILL_HELD_BACK, bytes)
+				return
 			else
+				--[[ Every Instance it names arrived, so it is a value like any other again — with
+				     the fields that changed while it was kept back already in it. ]]
+				if held and kept ~= nil then
+					release(channel, held, subject)
+				end
+
 				--[[ Before it is recorded and before the handler sees it, because those are the same
 				     table. See `harden`. ]]
 				harden(value)
@@ -1248,7 +1461,7 @@ function Inbound.new(config: Config): Inbound
 				--[[ The change was applied and is being dropped before the handler sees it, which
 				     leaves the game's own mirror behind this endpoint's baseline. Everything on this
 				     channel has to be asked for again. ]]
-				desync(channel)
+				desync(channel, sender)
 				return
 			end
 
@@ -1271,7 +1484,7 @@ function Inbound.new(config: Config): Inbound
 			     every change after it is relative to one it does not have. The stage does not
 			     matter — parse, budget or protocol, the consequence is the same. ]]
 			if channel and channel.class == "replicate" then
-				desync(channel)
+				desync(channel, sender)
 			end
 
 			--[[
@@ -1422,6 +1635,31 @@ function Inbound.new(config: Config): Inbound
 
 							store.desync(who, channel)
 						end
+					end
+				end
+			end
+
+			--[[
+				The channels keeping a subject back, asked for again when their gap has passed.
+
+				This is the only way an Instance that arrived *after* its mention is ever noticed:
+				the server believes this endpoint has the value and will not write it again unasked.
+				So the ask is the old one, the whole channel, and what changed is how often — the gap
+				doubles to `UNSEEN_WINDOWS` windows, where giving the channel up on every refusal
+				asked once a window for ever.
+
+				A record whose gap passes with nothing kept back is dropped without asking: the last
+				resend put everything right. One `next` on an empty table for every endpoint that is
+				not in this state, which is every server and nearly every client.
+			]]
+			for channel, held in unseen do
+				if ticks >= held.due then
+					if held.count == 0 then
+						unseen[channel] = nil
+					else
+						held.wait = math.min(held.wait * 2, resyncWindow() * UNSEEN_WINDOWS)
+						held.due = ticks + held.wait
+						desync(channel, held.from)
 					end
 				end
 			end

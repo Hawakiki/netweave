@@ -39,7 +39,8 @@ stopped, and most of them can only be reached by a peer that is broken or hostil
 - `parse` — the bytes did not decode against the channel's schema: a value out of range, a length
   that runs past the batch, an instance of the wrong class in the sidecar. One of these an honest
   peer does reach: `missing instance` is an Instance the sender named and this peer cannot see — in
-  `ServerStorage`, or streamed out — and it costs that one packet.
+  `ServerStorage`, or streamed out — and it costs that one packet. On a `replicate` channel the
+  subject it was about is kept back until its value names only Instances that arrived (Step 6).
 - `budget` — over the declared `rate`, or a payload claiming more bytes than the schema can produce,
   or a batch holding more packets than the server admits per batch.
 - `direction` — a packet on a channel this peer is the sender of. A client wrote a server-only id.

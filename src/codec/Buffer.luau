@@ -71,6 +71,19 @@ local incomingInstanceCursor = 0
 local incomingInstanceLimit = math.huge
 local rejection: string? = nil
 
+--[[
+	What stands where an Instance this peer cannot see would have been, for the one reader that asks
+	for it ([CodecBuffer.allowUnseen]).
+
+	A table and not nil, because the reader that asks is the replicated one, and there nil already
+	means two other things: an optional that is absent, and — to `Delta`'s merger — a required field
+	with no baseline under it. One shared frozen table and not one per miss: nothing ever reads it,
+	it is only ever compared against, and a miss is a thing a peer can cause at will.
+]]
+local UNSEEN: any = table.freeze({})
+local unseenAllowed = false
+local unseenCount = 0
+
 --[=[
 	@interface Save
 	@within CodecBuffer
@@ -966,6 +979,11 @@ function Codec.beginRead(source: buffer, instances: { unknown }?)
 	incomingInstanceCursor = 0
 	incomingInstanceLimit = math.huge
 	rejection = nil
+
+	--[[ Off for every batch, so a read phase that raised between the two halves of a reader's
+	     `allowUnseen` cannot leave the next batch standing placeholders into a signal's payload. ]]
+	unseenAllowed = false
+	unseenCount = 0
 end
 
 --[=[
@@ -1335,6 +1353,67 @@ function Codec.readInstance(): unknown
 	end
 
 	return incomingInstances[at]
+end
+
+--[=[
+	@prop UNSEEN any
+	@within CodecBuffer
+
+	The value a reader is handed in place of an Instance this peer cannot see, while
+	[CodecBuffer.allowUnseen] is on. Compare against it; it has no fields.
+]=]
+Codec.UNSEEN = UNSEEN
+
+--[=[
+	@within CodecBuffer
+	@function allowUnseen
+	@param allowed boolean
+
+	Whether an Instance entry that arrived as nil is stood in for ([CodecBuffer.UNSEEN]) rather than
+	refused, from here until it is turned off again. Turning it either way zeroes
+	[CodecBuffer.unseen].
+
+	:::caution
+	Off unless a reader turns it on, and [CodecBuffer.beginRead] turns it off. The stand-in is not an
+	Instance and must never reach game code, so the one reader that asks — a replicated change, which
+	keeps the value back and tells nobody — turns it off again before it returns.
+	:::
+]=]
+--[[
+	A mode rather than a second kind of rejection, because a rejection is sticky and the first one
+	wins: a reader told "missing instance" cannot tell whether the bytes behind it decoded. The
+	replicated reader needs exactly that — everything else in the change read and checked, and only
+	the Instance absent — so the miss is counted beside the rejection instead of spending it
+	(`PLAN-M6`, the standing resync loop).
+]]
+function Codec.allowUnseen(allowed: boolean)
+	unseenAllowed = allowed
+	unseenCount = 0
+end
+
+--[=[
+	@within CodecBuffer
+	@function takeUnseen
+	@return boolean -- true when the caller should hand back [CodecBuffer.UNSEEN] instead of refusing
+
+	Asked by the Instance reader when the entry it read is nil. Counts the miss when it answers true.
+]=]
+function Codec.takeUnseen(): boolean
+	if not unseenAllowed then
+		return false
+	end
+
+	unseenCount += 1
+	return true
+end
+
+--[=[
+	@within CodecBuffer
+	@function unseen
+	@return number -- how many stand-ins were handed out since [CodecBuffer.allowUnseen] was last called
+]=]
+function Codec.unseen(): number
+	return unseenCount
 end
 
 --[=[

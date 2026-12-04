@@ -723,6 +723,58 @@ do
 	)
 end
 
+do
+	--[[
+		The one reader that keeps a value back instead of delivering it — a replicated change — asks
+		for a stand-in where an Instance did not arrive, so that it can read everything beside it
+		(`Buffer.allowUnseen`, `PLAN-M6`). What is pinned here is how narrow that is: only nil is
+		stood in for, the count says how many, and a new batch turns it off, because a stand-in that
+		reached a signal's handler would be the nil-for-"this one" the refusal above exists to
+		prevent, wearing a table.
+	]]
+	local codec =
+		Serdes.fromSchema(t.struct({ a = t.instance, n = t.u8, b = t.optional(t.instance("Sound")) }))
+	local first = harness.instance("first")
+	local sound = harness.instance("sound", "Sound")
+	local packed = encode(codec, { a = first, n = 7, b = sound })
+
+	Buffer.beginRead(packed, {})
+	Buffer.allowUnseen(true)
+
+	local kept, refusal = codec.read()
+
+	equals("asked for, a stand-in is not a refusal", refusal, nil)
+	check("it stands where the instance would be", kept ~= nil and kept.a == Buffer.UNSEEN)
+	check(
+		"also where a class was declared, which it cannot be asked",
+		kept ~= nil and kept.b == Buffer.UNSEEN
+	)
+	equals("the bytes beside it are read", if kept then kept.n else nil, 7)
+	equals("and each one is counted", Buffer.unseen(), 2)
+
+	Buffer.allowUnseen(false)
+	equals("turning it off zeroes the count", Buffer.unseen(), 0)
+
+	--[[ An entry that is there and wrong is a peer's choice, not the engine's, and is refused as
+	     it always was. ]]
+	Buffer.beginRead(packed, { first, first } :: { unknown })
+	Buffer.allowUnseen(true)
+
+	local _, wrong = codec.read()
+
+	equals("an entry of the wrong class is still refused", wrong, "instance is not a Sound")
+	equals("and nothing was stood in for", Buffer.unseen(), 0)
+
+	--[[ Left on, the way a read phase that raised would leave it. ]]
+	local again, refused = decode(codec, packed, {})
+
+	equals("a new batch turns it off", again, nil)
+	check(
+		"so the entry is refused there as it always was",
+		refused ~= nil and string.find(refused, "missing instance", 1, true) ~= nil
+	)
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- Fuzz: no byte sequence may raise
 -- ---------------------------------------------------------------------------------------------

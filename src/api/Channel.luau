@@ -1176,6 +1176,16 @@ end
 	`local mine = table.clone(value)`.
 	:::
 
+	:::caution
+	**A value naming an Instance a client cannot see is kept back on that client.** Roblox delivers
+	nil for one in `ServerStorage` or streamed out, and nil is not what the server said, so the
+	listener is not called for that subject: it keeps the value it last had, until a change leaves it
+	naming only Instances that arrived. If the Instance arrives later the client finds out by asking
+	for the channel again, at a gap that doubles from one `resyncTicks` window to 64. Reported at
+	`parse` as a missing instance. Replicate an id, or give the channel an audience that can see what
+	its values name.
+	:::
+
 	:::note
 	There is only one packet shape. A client with no baseline is sent a change against **nothing**,
 	which writes every field — the same bytes a snapshot would have cost, because the flags fit in

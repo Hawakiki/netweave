@@ -560,10 +560,18 @@ including under `t.optional`, where handing over nil was available and is wrong:
 cannot be asked to check first: whether a client can see an Instance depends on streaming and on
 per-player containers, neither of which the server can cheaply ask about.
 
-On a `replicate` channel the refusal is a change the client could not read, so it asks for the
+~~On a `replicate` channel the refusal is a change the client could not read, so it asks for the
 channel again (§2, *Asking for it all again*) — and is refused again for as long as it cannot see
 the Instance, at one resend per `resyncTicks`. A replicated value that names an Instance some of its
-audience cannot see is a standing cost, not a single lost packet.
+audience cannot see is a standing cost, not a single lost packet.~~ **That was a loop, and it is
+gone without a byte of this document moving** (`PLAN-M6`). An Instance is not in the buffer, so a
+change that names an unseen one still decodes whole; the client reads it with a stand-in where the
+Instance would be, keeps the result back under its subject as the value the next change will have
+been written against, reports it at `parse` as a missing instance, and does not hand it to the
+listener or give the channel up. Because nothing on the wire says an Instance has since arrived, a
+client keeping a subject back sends the `resync` of §2 at a gap that doubles from one `resyncTicks`
+window to 64. `DESIGN-API.md` §3 has what a listener sees and what it costs. A change whose
+*subject* is the unseen Instance has nowhere to be kept and is still refused as before.
 
 ## 6. Decode failure
 

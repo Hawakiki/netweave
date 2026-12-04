@@ -452,9 +452,39 @@ another delta.~~ **Neither exists.** Since M4 phase 8 (7df2228) a client applies
 — the ceiling is server-only, because a batch's size is chosen by an untrusted peer only when the
 peer is a client — so nothing netweave-side drops a delivered change, and there is no sequence
 number on the wire (`WIRE-FORMAT.md` §2). What remains is the client's own refusal: a change it
-cannot read for any reason makes it give up the channel and ask for all of it again, which is the
+cannot read ~~for any reason~~ makes it give up the channel and ask for all of it again, which is the
 resync in §2. `PLAN-M4` phase 4 struck the sequence number; this section and D-2 were left saying it
 (M4-1).
+
+**One reason is not that refusal: a value naming an Instance the client cannot see** (`PLAN-M6`).
+Roblox delivers nil in place of such an Instance — one in `ServerStorage`, or with streaming on, a
+part across the map — and giving the channel up for it does not end: the server resends, the value
+still names the Instance, and the client asks again, one full channel a `resyncTicks` window per
+client for as long as it stays unseen. But this is the one failure where the client *does* know what
+the server believes it has. The Instance travels beside the bytes, so the whole change decodes and
+only the reference is absent. So:
+
+- The client reads the change with a stand-in where the Instance would be and **keeps it back**
+  under its subject. That copy is the value later changes were computed against, so they are folded
+  into it; the other subjects on the channel are untouched and nothing is asked for.
+- **The listener is not told.** It keeps what it last had for that subject — every field of it, not
+  only the Instance — or nothing, if it never had one. Not nil, and not the value with nil in it:
+  the server said "this one" (`PLAN-M6` D-8). Each change kept back is reported at `parse` as a
+  `missing instance`.
+- When a change leaves the value naming only Instances that arrived, the listener is handed the
+  whole value at once, with everything that moved while it was kept back.
+- **An Instance that arrives later is not noticed by itself**, because the server believes the
+  client already has the value and will not send it again. So a client keeping something back asks
+  for the channel again at a gap that doubles — one `resyncTicks` window, then two, up to 64 — which
+  is half a second to thirty-two at the defaults. Each ask is a full channel resend to that client,
+  and its listener is handed every subject again. Measured under lune with the real tick, one client
+  unable to see one Instance, at rest: 40 windows cost 5 asks and 115 bytes down where they cost 45
+  asks and 920 bytes (`tests/replication_runtime.luau`).
+
+So it is a bounded cost and a stale subject rather than a loop, and it is still better not to pay
+it: replicate an id the client can look up, or give the channel an audience that can see what its
+values name. **A subject that is itself an Instance the client cannot see is not covered** — there
+is nothing to keep the change under — and is still the refusal above, repeated.
 
 That same path answers D-4 for free. A client entering a `nearby` audience has no baseline, which
 is the same condition as a gap, so "you are out of sync, here is everything" is one mechanism
