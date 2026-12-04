@@ -881,7 +881,11 @@ do
 
 		The first is a sidecar that is not an array at all: `FireServer(buffer, { a = x, b = y })`.
 		A walk counts two entries; there are none, because an instance is read by position and
-		position 1 is empty. The claim of one is past the sidecar, and it is refused as that.
+		position 1 is empty. ~~The claim of one is past the sidecar, and it is refused as that.~~
+		Since issue #5 the reader does not measure the sidecar at all: each packet is bound to the
+		entries its own count names, so the packet that claimed one finds a nil at position 1 and is
+		refused as a missing instance, alone, and the packet behind it arrives. Neither `#` nor a
+		walk is asked any more, which is what retires the mutation this case was written to kill.
 	]]
 	local WithInstance = channelOf(11, t.struct({ who = t.instance, n = t.u8 }))
 	byId[11] = WithInstance
@@ -897,12 +901,13 @@ do
 
 	Batch.read(keyed, { a = first, b = second } :: any, sink)
 
-	equals("a sidecar of keys holds no instances, so the batch stops", #seen, 1)
-	equals("at the packet that claimed one", seen[1].channel, "test.c11")
+	equals("a sidecar of keys costs the packet that claimed an instance, and no other", #seen, 2)
+	equals("the refusal is that packet's", seen[1].channel, "test.c11")
 	check(
-		"refused as a claim past the sidecar",
-		string.find(tostring(seen[1].value), "runs past the sidecar", 1, true) ~= nil
+		"refused as a missing instance",
+		string.find(tostring(seen[1].value), "missing instance", 1, true) ~= nil
 	)
+	equals("and the packet behind it arrives", seen[2].value.a, 5)
 
 	--[[
 		The second is a hole: three packets, three instances written, and the middle one not there
@@ -930,7 +935,10 @@ do
 	equals("every packet around a hole is still read", #seen, 4)
 	check("the one before it has its instance", seen[1].value.who == first)
 	equals("the one that owns the hole is refused", seen[2].stage, "parse")
-	equals("as a missing instance, not as a lie about the count", seen[2].value, "missing instance")
+	check(
+		"as a missing instance, not as a lie about the count",
+		string.find(tostring(seen[2].value), "missing instance", 1, true) ~= nil
+	)
 	check("the one after it has its own instance, not a neighbour's", seen[3].value.who == third)
 	equals("and the packet behind them all arrives", seen[4].value.a, 7)
 
