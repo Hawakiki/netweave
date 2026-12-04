@@ -145,10 +145,13 @@ local nw = {}
 
 	It moves when the **plan** for the next milestone appears, not when that milestone's code lands,
 	because the question this answers is "what was the tree doing when it produced that number" and
-	a tree with `PLAN-M4.md` in it is doing M4. `master` still says M3, because that is where M3 is.
+	a tree with `PLAN-M4.md` in it is doing M4. `master` ~~still says M3, because that is where M3
+	is~~ says the last milestone that closed, because that is where it is.
 
-	netweave has no release versions yet, so this is the coarsest true thing it can say about
-	itself, and it exists because something else needed it to be true: the benchmark writes the
+	~~netweave has no release versions yet, so this is the coarsest true thing it can say about
+	itself~~ Releases are git tags since `v1.0.0-beta.1` (`PLAN-M6` D-20), and a build between two
+	tags is neither of them, so this is still the coarsest true thing a build can say about itself,
+	and it exists because something else needed it to be true: the benchmark writes the
 	subject of every run into the run document, and it wrote `"M2"` for the whole of M3, because the
 	string was typed into the harness rather than read from the library. A results file that
 	misattributes its own subject is worse than one with no attribution — it is evidence for the

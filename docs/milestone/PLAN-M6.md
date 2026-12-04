@@ -480,7 +480,9 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
       words~~ `397f200`, `632a1e2`
     - ~~`Config`'s `handler` rule, `Batch.read`'s caution and several `Inbound` headers still describe
       the read phase before D-16~~ `46d552d`, `daf9acb`
-- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
+- [x] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call. Tagged
+      `v1.0.0-beta.1` on `d478226` at the owner's word and pushed with it (2026-12-04); no GitHub
+      release page
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
