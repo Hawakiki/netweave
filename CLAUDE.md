@@ -281,6 +281,7 @@ lune run tests/delta_runtime
 lune run tests/baseline_runtime
 lune run tests/store_runtime
 lune run tests/replication_runtime
+lune run tests/editmode_runtime  # a lune DataModel answering as Studio's Edit mode does; one process per scenario
 lune run tools/messages       # every error( in src/api names the fix, not the rule
 lune run tools/exports        # every public type is written in an _ok file, or listed as a gap
 lune run bench/envelope        # the netweave batch envelope, without Studio

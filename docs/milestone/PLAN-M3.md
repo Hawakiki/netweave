@@ -693,9 +693,12 @@ refuted one at a time.
       its top level. Corrected in `DESIGN-API.md` §3 with what it was wrong about.
 - [x] `t.string`, `t.buffer` and `t.array` document 65,535 while the writer frames at most 16,383.
       Stated in `WIRE-FORMAT.md` §2 rather than left in a comment calling it "a design problem, not
-      a runtime one". **The cap itself is not raised**: widening a frame to three bytes costs a byte
+      a runtime one". ~~**The cap itself is not raised**: widening a frame to three bytes costs a byte
       on every counted packet forever to buy a payload size no channel in this project reaches, and
-      that trade belongs to whoever needs it.
+      that trade belongs to whoever needs it.~~ **Raised in `PLAN-M6` (issue #4).** The premise was
+      wrong: the writer reserves one byte and shifts only when the value needs more, so a wider
+      frame costs nothing on a packet that does not need it — every packet under 16,384 bytes is
+      byte for byte what it was. The reader always took a five-byte varint, so no reader changed.
 - [x] The reply-path checkbox is struck in phase 4 rather than fixed, with the argument
       `Outbound.reply` already carries and the gap that argument does not cover.
 - [x] "The server is the sender on this class" now describes the wire as well as the views — see the

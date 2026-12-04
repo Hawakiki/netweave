@@ -224,9 +224,10 @@ require는 Studio에서든 lune에서든 같은 식으로 풀리는 상대 경�
 이름의 폴더로 프로젝트에 복사하거나, `rojo build default.project.json -o netweave.rbxm`으로
 패키지를 빌드해 양쪽이 닿는 곳에 넣습니다. 양쪽 모두에서
 `local nw = require(ReplicatedStorage.netweave.netweave)`와 `local t = nw.types`가 전부입니다.
-Roblox 안에서 require하면 transport가 설치되고, 설정할 것도 기억할 단계도 없습니다. 채널을 선언한
-게임은 transport가 필요한 모든 것을 이미 말한 셈이기 때문입니다. [튜토리얼 1단계](docs/tutorial/step1-install.md)가
-빈 place에서 이 과정을 따라갑니다.
+실행 중인 게임에서 require하면 transport가 설치되고, 설정할 것도 기억할 단계도 없습니다. 채널을
+선언한 게임은 transport가 필요한 모든 것을 이미 말한 셈이기 때문입니다. Studio의 Edit 모드에서는
+아무것도 설치하지 않으므로, 그곳의 유닛 테스트도 require하고 선언할 수 있습니다.
+[튜토리얼 1단계](docs/tutorial/step1-install.md)가 빈 place에서 이 과정을 따라갑니다.
 
 ## 비용
 

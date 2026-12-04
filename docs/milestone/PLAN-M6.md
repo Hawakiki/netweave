@@ -109,27 +109,98 @@ recalled, not measured — Studio pass, §6.
 
 The unreliable limit compares the whole buffer and a refusal is counted from its channel id; both are
 right, because the buffer is what Roblox measures (`RESEARCH §3.7-F`) and a refused packet's id and
-frame crossed the wire too. The documents move; the code does not.
+frame crossed the wire too. The documents move; the code does not. One exception, found by doing it: a control packet did not
+count itself in either direction — a refused one reported its body alone, an accepted one handed its
+sink the rest of the batch — so those are code changes, and now every refusal counts from its id.
+
+### D-7 — the hello is owed to the protocol, not to whoever sealed (#10)
+
+The driver remembers the protocol table it greeted for and compares by identity. Not a flag: a flag
+of the driver's own once outlived `Namespace.reset()` (`PLAN-M4-BUG` phase 6). Not the hash: the same
+declarations after a reset are a new protocol to a peer told nothing. The step moved out of
+`Driver.install` into `Driver.opening`, because only that makes it reachable under lune.
+
+### D-8 — a lost Instance costs its own packet; a count that disagrees with its payload costs the batch (#5)
+
+The reader no longer measures the sidecar. Each packet is bound to the entries its own count names; a
+nil inside them is one Instance that did not arrive, refused as that packet's, and the batch carries
+on — the isolation `RESEARCH §3.8-R` and §6's second criterion ask for, through the sidecar
+(`§3.6-B3`). No byte changed, so D-2 did not apply. Two choices inside it, made by the worker and
+open to the owner's reversal:
+
+- **Refused, not delivered as `nil`, even under `t.optional(t.instance)`.** The sender wrote "this
+  one"; `nil` tells a handler "none", which games give a meaning to. An opt-in type for "nil when
+  unseen" would be new API.
+- **A payload that reads more or fewer instances than its packet counted still stops the batch**, now
+  in both directions: the old length check caught neither an understated count nor an overstated one
+  inside the sidecar, and measured against the old reader both hand a packet another packet's
+  Instance.
+
+It stands on one inference: that a lost entry leaves a hole at its own index rather than closing up.
+Roblox documents the `nil`, not the table's shape. `tests/roblox_runtime.luau` probes it and fails if
+it is false, and then positions on the wire would be needed — a D-2 question.
+
+### D-9 — map and set counts are bounded twice, and the 16,383 cap is gone (#3, #4)
+
+The owner chose, of three: an explicit range (`t.map(k, v, min, max)`, `t.set(e, min, max)`) **and** a
+bound from the key's cardinality (2 for a boolean, n for an enum, `max - min + 1` for a whole range).
+Not the range alone, which leaves `t.map(t.boolean, …)` at a ceiling of 131,072 until its author
+edits it; not letting the key bound narrow the count prefix, which saves a byte and changes the bytes
+of existing declarations. The cost accepted: the protocol hash of channels holding such maps moves,
+and a `maxBytes` above the new derived ceiling is refused at declaration (one in the repository,
+`tests/fuzz_runtime.luau`).
+
+The 16,383-byte frame was the writer's alone — `Buffer.readVarint` takes five bytes and
+`WIRE-FORMAT.md` §2 says `length:varint` — so the writer widens as far as the value needs and nothing
+is refused. This reverses `PLAN-M3` phase 9 (struck there): its cost, a byte on every counted packet,
+is not paid by a writer that reserves one byte and shifts only when it must. It also supersedes M4
+finding 24, closed in `PLAN-M4-BUG` by leaving a change past 16,383 alone.
+
+### D-10 — a mutation is killed or argued equivalent; neither is assumed (#14)
+
+The issue named descriptions, not lines, so each was applied to every line it fits, in the literal
+reading and in the zero-is-false reading: 53 mutants, 51 surviving on `d9f6185`, 37 killed now, 16
+argued equivalent in the worker's report. One case was written against the old sidecar measurement
+and moved onto D-8's reader when the two met.
 
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
 
-- [ ] #12 — replicated listener value `payload?`
-- [ ] #11 — `Protocol.difference` by lookup; the digest-order wording in `WIRE-FORMAT` and `Batch`
-- [ ] #13 — the five documents; `DESIGN-API`'s observer and `ctx.player` lines found beside them
-- [ ] #15 — the Edit-mode guard and `tests/editmode_runtime.luau`
-- [ ] #8 — `nw.Configured<T>`
-- [ ] #2, #7 — packet, not payload; control-packet refusals counted like the rest
-- [ ] #6 — unhandled query at `queue`; `Query.enter`'s per-packet reasons (found while fixing it)
-- [ ] #10 — the hello
-- [ ] #5 — the lost Instance
-- [ ] #3, #4 — map/set bounds; the 16383 field
-- [ ] #14 — the surviving mutations
+- [x] #12 — replicated listener value `payload?` — `d5d46aa`
+- [x] #15 — the Edit-mode guard and `tests/editmode_runtime.luau` — `699b75b`
+- [x] #8 — `nw.Configured<T>` — `40e6e46`
+- [x] #11 — `Protocol.difference` by lookup; the digest-order wording in `WIRE-FORMAT` and `Batch` — `fc1b43e`
+- [x] #13 — the five documents; `DESIGN-API`'s observer and `ctx.player` lines found beside them — `54e35a7`
+- [x] #10 — the hello — `7effcde`
+- [x] #2, #7 — packet, not payload; control packets counted like the rest, both ways — `0740e8b`
+- [x] #6 — unhandled query at `queue`; `Query.enter`'s per-packet reasons (found while fixing it) — `fa1cbc5`
+- [x] #5 — the lost Instance — `e4e758c`
+- [x] #3, #4 — map/set bounds; the 16,383 field — `1ac8147`
+- [x] #14 — the surviving mutations — `13b3a45`, moved onto #5's reader in `29034c2`
 - [ ] #9 — the fused writer
-- [ ] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed
-- [ ] The Studio half, with the console read: the suite, Edit mode's `RunService`/`LocalPlayer`
-      answers for D-5, and #5 in "Clients and Servers" with two players
+- [x] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed; `PLAN-M3` phase 9's
+      cap struck
+- [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
+  - a replicated value naming an Instance part of its audience cannot see is a **standing resync
+    loop**: the change is refused, the client asks again, the server resends every subject, once per
+    `resyncTicks`. Reachable by an honest game with streaming on. Before D-8 the client kept stale state
+    silently instead (#5)
+  - a peer-supplied namespace name reaches the console raw, up to 255 bytes with newlines — bounded,
+    once per refused peer, but a way to forge a log line (#11)
+  - a change packet's *overstated* instance count is not detected, only its understated one; closing
+    it needs `Sink.change` to say whether it read to the end (#5)
+  - `Namespace.sealed()` has no caller left in `src/` (#10)
+  - `Query.invoke`'s caller-side reason is built per call; the rate is the game's own (#6)
+  - `DESIGN-API` §11 item 7 ("six stages", "silence is the default") and §10's rules example comment
+    for `query` (#6, #13)
+  - a sender-side report for an Instance outside what the receiver can see: not written, because the
+    server cannot know streaming, and whether it raises or warns is a behaviour games observe (#5)
+- [ ] The Studio half, with the console read: the suite (new probes: #5's sidecar shapes, #3/#4's
+      20,000-byte publish, #2's "908 byte limit" message), Edit mode's `RunService`/`LocalPlayer`
+      answers for D-5, and in "Clients and Servers" with two players: `live/`'s `carried`/`beside`
+      check for #5, and for #10 a client that calls `nw.protocol()` first with one schema changed
+      on the client only
 - [ ] Each issue closed on GitHub with its commit — the owner's call, at the push
 
 ## 7. Acceptance criteria
