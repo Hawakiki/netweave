@@ -389,6 +389,18 @@ vault.client.inventory:listen(function(subject, value)
 	held[subject] = value
 end)
 
+--[[ The step's second spelling, which reads a field and so has to check first: `value` is the
+     payload or `nil`. A second `:listen` on one channel would raise if this file ran, and it does
+     not — the step says to write one or the other. ]]
+vault.client.inventory:listen(function(subject, value)
+	if value == nil then
+		held[subject] = nil
+		return
+	end
+
+	print(subject, value.gold)
+end)
+
 -- ---------------------------------------------------------------------------------------------
 -- Step 7 — unreliable on an intent, and a select audience
 -- ---------------------------------------------------------------------------------------------

@@ -228,11 +228,17 @@ type function channelView(channel: type, side: type, ctx: type): type
 			     subject, so a listener that could not tell them apart would be useless — and typing
 			     it here is what stops the signature from taking one argument at analysis and two at
 			     runtime, which is worse than either. ]]
+			--[[ The value is optional because the runtime hands `nil` for a subject going away
+			     (`src/transport/Inbound.luau`, `call`). Typed as the bare payload, a listener that
+			     read `value.hp` analysed clean and raised `attempt to index nil` on the first
+			     removal, on a thread whose error is only a report (issue #12). The other listeners
+			     stay as they are: a `state` or an `event` is handed what was decoded, and that is
+			     `nil` only where the schema itself says `t.optional`. ]]
 			view:setproperty(
 				types.singleton("listen"),
 				returns({
 					types.unknown,
-					types.newfunction({ head = { subject, payload } }, { head = {} }),
+					types.newfunction({ head = { subject, types.optional(payload) } }, { head = {} }),
 				})
 			)
 		end

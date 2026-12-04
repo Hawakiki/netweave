@@ -70,7 +70,21 @@ end)
 The listener takes the subject first, then the whole value — never a patch. A client that had to
 know whether it was sent a snapshot or a change is a client the library has failed. `nil` is the
 subject going away: it left this client's audience, or it ceased to exist, and one packet shape says
-both.
+both. The type says so too: `value` is `{ hp: number, gold: number }?`, so storing it as above needs
+nothing more, and reading a field of it needs the check first.
+
+```lua
+shared.vault.client.inventory:listen(function(subject, value)
+	if value == nil then
+		held[subject] = nil
+		return
+	end
+
+	print(subject, value.gold) -- without the check: "Value of type '{ gold: number, hp: number }?' could be nil"
+end)
+```
+
+(One or the other: a channel has one handler.)
 
 The value is the client's baseline, and it is frozen. A change is folded into what the client already
 had, sharing every subtree the change did not touch, which is why one field of twelve costs three

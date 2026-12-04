@@ -273,8 +273,33 @@ vault.client.inventory:listen(function(subject, value)
 
 	     Both are typed from the declaration: `subject` is `t.u16`'s payload and `value` is `data`'s.
 	     Before `ReplicateSubject` existed this signature took one argument at analysis and was
-	     handed two at runtime, so `value` here was the id. ]]
+	     handed two at runtime, so `value` here was the id.
+
+	     And `value` is `data`'s payload **or `nil`**, which is the subject going away. The check is
+	     what the type asks for: without it the two reads below are diagnostics, and
+	     `tests/replicate_reject.luau` pins that they are. ]]
+	if value == nil then
+		return
+	end
+
 	local _total: number = subject + value.hp + value.gold
+end)
+
+--[[ The same listener with its parameters written out, which is how a game names them. The optional
+     has to be in the annotation: a handler that asks for the bare payload is one the runtime would
+     hand `nil` to, and the rejection file's second case is that spelling. A second namespace because
+     a channel has one handler. ]]
+local mirror = nw.namespace("mirror", {
+	inventory = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ hp = t.u8, gold = t.u16 }),
+		audience = nw.audience.owner,
+		store = nw.store.of(held),
+	}),
+})
+
+mirror.client.inventory:listen(function(subject: number, value: { hp: number, gold: number }?)
+	local _hp: number = if value then value.hp else subject
 end)
 
 --[[
