@@ -84,6 +84,10 @@ local holding: { [number]: any } = {}
      value names. ]]
 local escorted: { [number]: any } = {}
 
+--[[ A seventh whose value holds a struct of nothing but an optional, so a subject can be published
+     with that struct there and empty — the value a change against nothing writes no bit for. ]]
+local loose: { [number]: any } = {}
+
 local declared = Namespace.declare("game", {
 	entities = nw.replicate({
 		subject = t.u16,
@@ -168,6 +172,15 @@ local declared = Namespace.declare("game", {
 		audience = nw.audience.everyone,
 		store = nw.store.of(escorted),
 	}),
+
+	--[[ `n` is the one required field, so a patch that moves it carries everything the schema
+	     requires and one that moves only `extra.a` does not. ]]
+	sparse = nw.replicate({
+		subject = t.u16,
+		data = t.struct({ n = t.u8, extra = t.struct({ a = t.optional(t.u8) }) }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(loose),
+	}),
 })
 
 Namespace.seal()
@@ -178,6 +191,7 @@ local mine = declared.channels.personal :: any
 local heavy = declared.channels.bulk :: any
 local held = declared.channels.held :: any
 local escort = declared.channels.escort :: any
+local sparse = declared.channels.sparse :: any
 
 local function channelById(id: number): any?
 	if id == channel.id then
@@ -198,6 +212,10 @@ local function channelById(id: number): any?
 
 	if id == escort.id then
 		return escort
+	end
+
+	if id == sparse.id then
+		return sparse
 	end
 
 	return if id == heavy.id then heavy else nil
@@ -1991,6 +2009,222 @@ do
 	escort.handler = nil
 	escorted[1] = nil
 	escorted[3] = nil
+	turn()
+	Config.reset()
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A subject whose nested struct holds nothing, which could never arrive
+-- ---------------------------------------------------------------------------------------------
+
+--[[ Success-path, and tagged so: an honest value arriving. The refusal it must not have cost is the
+     one block below that is not. ]]
+suite.passing()
+
+do
+	--[[
+		`PLAN-M6`, "found while fixing, not fixed": **a second standing loop, on honest data.**
+
+		`{ n = 1, extra = {} }` is written against nothing as two bytes with `extra`'s bit clear,
+		because nothing inside `extra` is there to write. The client read the clear bit as a
+		sub-struct it had no baseline for, refused the change, gave the channel up and asked again;
+		the server wrote the same two bytes. One full channel resend per `resyncTicks` per client,
+		for as long as the subject existed, with the subject beside it cleared and re-delivered each
+		round and the one that caused it never delivered at all.
+
+		`tests/delta_runtime.luau` has the round trip. This is both ends through the real tick for
+		forty windows, and what it counts is asks, bytes and refusals.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local refusals: { Observer.Rejection } = {}
+	local stop = Observer.observe(function(rejection)
+		table.insert(refusals, rejection)
+	end)
+
+	local window = 8
+
+	Config.configure({ limits = { resyncTicks = window } })
+
+	local got: { [any]: { [number]: any } } = { [alice] = {}, [bob] = {} }
+
+	sparse.handler = function(subject: number, value: any)
+		got[receiving.who][subject] = value
+	end
+
+	local sparseTick = Tick.new({
+		outbound = serverOut,
+		baselines = serverBaselines,
+		roster = roster,
+		channels = function()
+			return { sparse }
+		end,
+	})
+
+	--[[ One frame of both ends, as the section above runs it. Returns the bytes that reached alice. ]]
+	local function turn(): number
+		serverIn.tick()
+		sparseTick()
+		serverOut.flush()
+
+		local bytes = 0
+
+		table.clear(carried)
+		table.move(toClient, 1, #toClient, 1, carried)
+		table.clear(toClient)
+
+		for _, sent in carried do
+			local peer = peers[sent.to]
+
+			if peer then
+				if peer.who == alice then
+					bytes += buffer.len(sent.packed)
+				end
+
+				receiving = peer
+				peer.inbound.receive(sent.packed, sent.instances, nil)
+			end
+		end
+
+		for _, who in { alice, bob } do
+			receiving = peers[who]
+			peers[who].inbound.tick()
+		end
+
+		clientOut.flush()
+
+		table.clear(carried)
+		table.move(toServer, 1, #toServer, 1, carried)
+		table.clear(toServer)
+
+		for _, sent in carried do
+			serverIn.receive(sent.packed, sent.instances, alice)
+		end
+
+		return bytes
+	end
+
+	--[[ The client's view against the server's store, the nested struct included: there, and
+	     holding what the store's holds. ]]
+	local function tracks(who: any, subject: number): boolean
+		local truth = loose[subject]
+		local seen = got[who][subject]
+
+		if truth == nil or seen == nil then
+			return truth == seen
+		end
+
+		return truth.n == seen.n and type(seen.extra) == "table" and truth.extra.a == seen.extra.a
+	end
+
+	--[[ What a client was told the optional inside the struct holds, or nil where it was told
+	     nothing — so a line that asks reads as a failed assertion and not as an index of nil. ]]
+	local function inside(who: any, subject: number): any
+		local seen = got[who][subject]
+		return if seen and type(seen.extra) == "table" then seen.extra.a else nil
+	end
+
+	local function empty(who: any, subject: number): boolean
+		local seen = got[who][subject]
+		return seen ~= nil and type(seen.extra) == "table" and next(seen.extra) == nil
+	end
+
+	local function asks(): number
+		return peers[alice].resyncs + peers[bob].resyncs
+	end
+
+	loose[1] = { n = 1, extra = {} }
+	loose[2] = { n = 2, extra = { a = 7 } }
+
+	peers[alice].resyncs = 0
+	peers[bob].resyncs = 0
+
+	local arrival = turn()
+
+	check("a subject whose nested struct holds nothing arrives", tracks(alice, 1) and got[alice][1] ~= nil)
+	check("with the struct there and empty", empty(alice, 1))
+	check("on both clients", tracks(bob, 1) and got[bob][1] ~= nil)
+	check("beside a subject whose struct holds something", tracks(alice, 2) and got[alice][2] ~= nil)
+	check("and is held as a baseline", peers[alice].baselines.of(nil, sparse, 1) ~= nil)
+	equals("nothing was refused", #refusals, 0)
+	equals("and the channel is not asked for again", asks(), 0)
+
+	--[[ Forty windows with nothing moving, which is the measurement. Before: an ask a window, each
+	     answered with the whole channel — 42 asks from alice and 574 bytes down to her, measured on
+	     the merger as it was, with 85 refusals reported. (One from bob and no more, which is the rig:
+	     every upstream packet here is attributed to alice, so his ask cleared her baselines.) ]]
+	local periods = 40
+	local resent = 0
+
+	for _ = 1, periods * window do
+		resent += turn()
+	end
+
+	equals(`{periods} windows at rest are no asks, not one a window`, asks(), 0)
+	equals(`and no bytes, after the {arrival} the channel arrived in`, resent, 0)
+	equals("with nothing refused in any of them", #refusals, 0)
+
+	--[[ And it is a baseline that works: a field arriving inside the empty struct, and leaving. ]]
+	loose[1].extra.a = 4
+
+	local change = turn()
+
+	check("a field arriving inside the empty struct is a change", tracks(alice, 1))
+	equals("with its value", inside(alice, 1), 4)
+	check(`as {change} bytes of patch, not the {arrival} of the channel`, change > 0 and change < arrival)
+
+	loose[1].extra.a = nil
+	turn()
+
+	check("and it leaves again", tracks(alice, 1) and empty(alice, 1))
+
+	--[[ A subject created empty after the channel is up, which is the same packet later. ]]
+	loose[3] = { n = 3, extra = {} }
+	turn()
+
+	check("a subject published empty later arrives too", tracks(alice, 3) and got[alice][3] ~= nil)
+	equals("still without an ask", asks(), 0)
+	equals("or a refusal", #refusals, 0)
+
+	--[[
+		The refusal this must not have cost, through the real tick: the baseline really gone, and a
+		patch that moves only the optional — so the one field the schema requires is left to a value
+		this client no longer holds. Refused, asked for once, and put right by the answer.
+	]]
+	suite.failing()
+
+	peers[alice].baselines.drop(nil, sparse, 2)
+
+	loose[2].extra.a = 8
+	turn()
+
+	equals("a patch that leaves the required field to a baseline that is gone is refused", #refusals, 1)
+	check(
+		"for want of a baseline",
+		refusals[1] ~= nil and string.find(refusals[1].reason, "no baseline", 1, true) ~= nil
+	)
+	equals("and the channel is asked for, once", peers[alice].resyncs, 1)
+	equals("without the patch reaching the game half-merged", inside(alice, 2), 7)
+
+	for _ = 1, 2 * window do
+		turn()
+	end
+
+	check("the answer puts her right", tracks(alice, 2) and inside(alice, 2) == 8)
+	check("with the empty subjects beside it back as well", tracks(alice, 1) and tracks(alice, 3))
+	check("held again", peers[alice].baselines.of(nil, sparse, 1) ~= nil)
+	equals("for one ask and one refusal, and no loop behind them", peers[alice].resyncs + #refusals, 2)
+	equals("while the client that lost nothing never asked", peers[bob].resyncs, 0)
+
+	suite.passing()
+
+	stop()
+	sparse.handler = nil
+	loose[1] = nil
+	loose[2] = nil
+	loose[3] = nil
 	turn()
 	Config.reset()
 	Observer.reset()

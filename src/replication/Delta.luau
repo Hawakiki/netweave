@@ -281,6 +281,76 @@ type Merger = (base: any, flags: Flags) -> (any, boolean)
 
 local buildDiffer, buildMerger
 
+--[[
+	What a nested struct is when **nothing below it moved and there is nothing to fall back on**, or
+	nil where there is no such value.
+
+	A change against nothing sets a nested struct's bit only if something inside it was written, and
+	a struct whose fields are all absent optionals writes nothing — so `{ n = 1, extra = {} }` goes
+	out with `extra`'s bit clear. That is the right packet: it carries every field the schema
+	requires, which is the rule `WIRE-FORMAT.md` gives for what an endpoint with no baseline accepts,
+	and setting the bit would say nothing the clear one does not. The merger read the clear bit as
+	the hole `NO_BASELINE` describes and refused it, the client gave the channel up, the server wrote
+	the same packet, and round it went: one full channel resend per `resyncTicks`, on honest data
+	(`PLAN-M6`, found while fixing the resync loop). The root has had this case since M4 — see the
+	struct merger below — and one level down did not.
+
+	Decided from the schema, at build, and not by sending the inner merger through the bits under a
+	clear one: nothing below a clear bit is read against a baseline, so nothing below it is read
+	against none either. A peer that sets them gets what an honest one gets.
+
+	It is a value exactly where the hole is not one. A struct is blank when every field is an
+	optional — absent, or its default — or a struct that is itself blank; a single required leaf
+	anywhere below makes it nil, and the refusal stands. So the struct this builds is one the
+	channel's own schema accepts, which is the promise the refusal exists to keep.
+
+	What it gives up is what a top-level optional already gives up: a patch written against a
+	baseline this endpoint has since lost, touching nothing under such a struct, merges as the blank
+	one instead of being refused. Nothing on the wire tells that patch from a snapshot (`PLAN-M6`,
+	the same list), and where the schema requires anything at all the refusal still fires on it.
+
+	A fresh table per call rather than one shared: `Inbound.harden` freezes what it is handed, and
+	the result is a baseline like any other.
+]]
+local function buildBlank(node: Node): (() -> any)?
+	local names: { string } = {}
+	local makers: { () -> any } = {}
+	local defaults: { [string]: any } = {}
+
+	for _, field in node.fields :: { Field } do
+		local inner = field.node.inner :: Node
+
+		if inner.kind == "struct" then
+			local below = buildBlank(inner)
+
+			if not below then
+				return nil
+			end
+
+			table.insert(names, field.name)
+			table.insert(makers, below)
+		elseif inner.kind ~= "optional" then
+			return nil
+		elseif inner.default ~= nil then
+			defaults[field.name] = inner.default
+		end
+	end
+
+	local count = #names
+
+	return function(): any
+		--[[ The defaults are primitives (`t.optional` refuses any other), so a shallow copy shares
+		     nothing between two values. ]]
+		local out = table.clone(defaults)
+
+		for index = 1, count do
+			out[names[index]] = makers[index]()
+		end
+
+		return out
+	end
+end
+
 function buildDiffer(node: Node): Differ
 	if node.kind == "struct" then
 		local fields = node.fields :: { Field }
@@ -405,12 +475,18 @@ function buildMerger(node: Node): Merger
 
 	if inner.kind == "struct" then
 		local innerMerger = buildMerger(inner)
+		local blank = buildBlank(inner)
 
 		return function(base: any, flags: Flags): (any, boolean)
 			if band(flags[chunk], mask) == 0 then
-				--[[ A sub-struct the patch did not touch, and nothing to fall back on. See
-				     `NO_BASELINE`: the whole struct would be absent from the merged value. ]]
 				if base == nil then
+					--[[ A sub-struct the patch did not touch, and nothing to fall back on. Either
+					     that is the whole of it — see `buildBlank` — or it is the hole `NO_BASELINE`
+					     describes: the struct would be absent from the merged value. ]]
+					if blank then
+						return blank(), true
+					end
+
 					Buffer.reject(NO_BASELINE)
 				end
 
@@ -427,10 +503,21 @@ function buildMerger(node: Node): Merger
 	     touch is legitimately nil against no baseline; anything else is a hole. ]]
 	local required = inner.kind ~= "optional"
 
+	--[[ And what an absent one reads as, where the state named a value for that. The differ calls
+	     absent and the default one value, so a change against nothing never carries a field that
+	     holds its default, and what this endpoint has to put there is what `Serdes`' reader puts
+	     there for a clear bit. Returning nil instead handed a listener a field its declaration
+	     types as never nil — on the first packet for the subject, with nothing refused. ]]
+	local default = inner.default
+
 	return function(base: any, flags: Flags): (any, boolean)
 		if band(flags[chunk], mask) == 0 then
-			if required and base == nil then
-				Buffer.reject(NO_BASELINE)
+			if base == nil then
+				if required then
+					Buffer.reject(NO_BASELINE)
+				elseif default ~= nil then
+					return default, true
+				end
 			end
 
 			return base, false

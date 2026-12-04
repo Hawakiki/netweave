@@ -591,6 +591,265 @@ end
 
 do
 	--[[
+		**The same arrival, one level down, which could never happen.**
+
+		`{ n = 1, extra = {} }` where `extra` holds only optionals: the differ finds nothing inside
+		`extra`, so its bit stays clear, and the merger read a clear bit against no baseline as a hole
+		and refused the packet. Through the tick that is a client giving the channel up, asking again,
+		and being sent the same two bytes — one channel resend per `resyncTicks`, on a value the
+		schema accepts (`PLAN-M6`, found while fixing the resync loop;
+		`tests/replication_runtime.luau` counts the asks).
+
+		The reader was the side that was wrong, so **the bytes are pinned here as well as the value**:
+		a later repair that set the bit instead would change what a v1 writer produces, and this is
+		the assertion that says so.
+	]]
+	local optional = t.optional(t.u8)
+
+	local function arrive(schema: any, value: any): (any, string?, buffer)
+		local delta = Delta.build(Ir.lower(schema))
+
+		Buffer.take()
+		Buffer.load(nil)
+		check("a value against nothing is written", delta.write(nil, value))
+
+		local packed = Buffer.take()
+
+		Buffer.beginRead(packed, nil)
+
+		local arrived, refused = delta.apply(nil)
+
+		check("and read to its end", Buffer.remaining() == 0)
+		Buffer.load(nil)
+
+		return arrived, refused, packed
+	end
+
+	local schema = t.struct({ n = t.u8, extra = t.struct({ a = optional }) })
+	local arrived, refused, packed = arrive(schema, { n = 1, extra = {} })
+
+	equals("a nested struct with nothing set is not a reason to refuse the subject", refused, nil)
+	check("the subject arrives", deepEquals(arrived, { n = 1, extra = {} }))
+	check("with the nested struct there", arrived ~= nil and type(arrived.extra) == "table")
+	equals("and nothing in it", if arrived then next(arrived.extra) else 0, nil)
+
+	equals("it is the two bytes it always was", buffer.len(packed), 2)
+	equals("the root's bit and the scalar's, and not the nested struct's", buffer.readu8(packed, 0), 0x11)
+
+	--[[ What was built is a baseline like any other: the next change folds into it, in both
+	     directions. ]]
+	local delta = Delta.build(Ir.lower(schema))
+
+	local filled, held = roundTrip(delta, arrived, { n = 1, extra = { a = 4 } })
+	check("a field arriving inside it is a change", filled)
+	check("that merges", deepEquals(held, { n = 1, extra = { a = 4 } }))
+
+	local emptied, back = roundTrip(delta, held, { n = 1, extra = {} })
+	check("and so is it going away again", emptied)
+	check("leaving the struct, empty", deepEquals(back, { n = 1, extra = {} }) and back.extra ~= nil)
+
+	--[[ Two arrivals through one `Delta` are two tables. The client freezes what it is handed, and a
+	     shared one would be one table under every subject on the channel. ]]
+	local function once(n: number): any
+		Buffer.load(nil)
+		delta.write(nil, { n = n, extra = {} })
+
+		local sent = Buffer.take()
+
+		Buffer.beginRead(sent, nil)
+
+		local value = delta.apply(nil)
+
+		Buffer.load(nil)
+		return value
+	end
+
+	local second, third = once(2), once(3)
+
+	check(
+		"each arrival builds its own",
+		second ~= nil and third ~= nil and not rawequal(second.extra, third.extra)
+	)
+
+	--[[ Two levels, and a blank struct beside a field that did move — the nested bit set, the one
+	     below it clear. ]]
+	local deep, deepRefused =
+		arrive(t.struct({ n = t.u8, extra = t.struct({ deep = t.struct({ a = optional }) }) }), {
+			n = 1,
+			extra = { deep = {} },
+		})
+
+	equals("two levels of nothing are not refused either", deepRefused, nil)
+	check("and both arrive", deepEquals(deep, { n = 1, extra = { deep = {} } }) and deep.extra.deep ~= nil)
+
+	local mixed =
+		t.struct({ n = t.u8, extra = t.struct({ a = optional, deep = t.struct({ b = optional }) }) })
+	local beside, besideRefused = arrive(mixed, { n = 1, extra = { a = 3, deep = {} } })
+
+	equals("nor a blank struct under one that moved", besideRefused, nil)
+	check(
+		"which arrives beside the field that did",
+		deepEquals(beside, { n = 1, extra = { a = 3, deep = {} } }) and beside.extra.deep ~= nil
+	)
+
+	--[[ Absent and present-and-empty are two values where the struct is itself optional, and stay
+	     two: that field is replaced whole, with its own presence bit, and never reaches the case
+	     above. ]]
+	local maybe = t.struct({ n = t.u8, extra = t.optional(t.struct({ a = optional })) })
+	local without, _, withoutBytes = arrive(maybe, { n = 1 })
+	local with, _, withBytes = arrive(maybe, { n = 1, extra = {} })
+
+	equals("an optional struct that is absent arrives absent", without.extra, nil)
+	check("and one that is there and empty arrives there", with.extra ~= nil and next(with.extra) == nil)
+	check("as different bytes", buffer.readu8(withoutBytes, 0) ~= buffer.readu8(withBytes, 0))
+
+	--[[ The controls: inside an array, a map or a union a struct is written whole by `Serdes`, which
+	     has no bit meaning "untouched". These passed before, and are here so the shape is covered. ]]
+	local rows = arrive(t.struct({ n = t.u8, list = t.array(t.struct({ a = optional }), 0, 4) }), {
+		n = 1,
+		list = { {}, {} },
+	})
+	check(
+		"empty structs in an array arrive",
+		deepEquals(rows, { n = 1, list = { {}, {} } }) and #rows.list == 2
+	)
+
+	--[[ Through `any` at the struct, as the map in the list at the top is: a field that is `any` is
+	     not a netweave type to `t.struct`'s own payload function. ]]
+	local keyed = arrive(
+		(t.struct :: any)({ n = t.u8, by = (t.map :: any)(t.string(0, 4), t.struct({ a = optional })) }),
+		{ n = 1, by = { k = {} } }
+	)
+	check("and in a map", deepEquals(keyed, { n = 1, by = { k = {} } }) and keyed.by.k ~= nil)
+
+	local chosen =
+		arrive(t.struct({ n = t.u8, act = t.union({ idle = t.struct({ a = optional }), go = t.u8 }) }), {
+			n = 1,
+			act = { tag = "idle", value = {} },
+		})
+	check("and in a union", chosen ~= nil and chosen.act.tag == "idle" and type(chosen.act.value) == "table")
+
+	--[[
+		**An optional with a default is the same question, and had the other wrong answer.** Absent
+		and the default are one value to the differ, so a change against nothing never carries the
+		field — and the merger answered nil where `Serdes` answers the default. Not refused: handed
+		to a listener whose declaration types the field as never nil.
+	]]
+	local defaulted = t.struct({ hp = t.u8, speed = t.optional(t.u8, 16), on = t.optional(t.boolean, false) })
+	local codec = Serdes.fromSchema(defaulted)
+
+	Buffer.load(nil)
+	codec.write({ hp = 1 })
+
+	local whole = Buffer.take()
+
+	Buffer.beginRead(whole, nil)
+
+	local plain: any = codec.read()
+
+	Buffer.load(nil)
+
+	local unset = arrive(defaulted, { hp = 1 })
+
+	equals("a default nobody set arrives as the default", unset.speed, 16)
+	equals("a falsy one too", unset.on, false)
+	check("which is what the whole-value reader makes of the same value", deepEquals(unset, plain))
+
+	local set = arrive(defaulted, { hp = 1, speed = 16, on = false })
+	check("and written out as the default, it is the same arrival", deepEquals(set, unset))
+
+	local inside =
+		arrive(t.struct({ n = t.u8, extra = t.struct({ speed = t.optional(t.u8, 16), a = optional }) }), {
+			n = 1,
+			extra = {},
+		})
+	check("a blank struct carries its defaults", deepEquals(inside, { n = 1, extra = { speed = 16 } }))
+
+	--[[
+		The refusal the blank must not swallow. One required leaf anywhere below and a clear bit
+		against nothing is the hole it always was — here two levels down, under a struct whose other
+		field is an optional.
+	]]
+	suite.failing()
+
+	local guarded = Delta.build(Ir.lower(t.struct({
+		n = t.u8,
+		extra = t.struct({ a = optional, deep = t.struct({ x = t.u8 }) }),
+	})))
+
+	Buffer.load(nil)
+	check(
+		"a patch that leaves a sub-struct alone is written",
+		guarded.write({ n = 1, extra = { deep = { x = 1 } } }, { n = 2, extra = { deep = { x = 1 } } })
+	)
+
+	local partial = Buffer.take()
+
+	Buffer.beginRead(partial, nil)
+
+	local holed, missing = guarded.apply(nil)
+
+	equals("a sub-struct with a required field below is still nothing against no baseline", holed, nil)
+	check("and still refused", missing ~= nil)
+
+	--[[ The inner one alone untouched, under a struct the patch did reach. ]]
+	Buffer.load(nil)
+	guarded.write({ n = 1, extra = { deep = { x = 1 } } }, { n = 1, extra = { a = 5, deep = { x = 1 } } })
+
+	local reached = Buffer.take()
+
+	Buffer.beginRead(reached, nil)
+
+	local _, below = guarded.apply(nil)
+	check("and so is the one under a struct the patch did reach", below ~= nil)
+
+	Buffer.beginRead(reached, nil)
+
+	local merged, clean = guarded.apply({ n = 1, extra = { deep = { x = 1 } } })
+
+	equals("while the same patch over its own baseline merges", clean, nil)
+	check("into the value it describes", deepEquals(merged, { n = 1, extra = { a = 5, deep = { x = 1 } } }))
+
+	suite.passing()
+
+	--[[
+		What it costs, stated rather than hidden. A patch written against a baseline this endpoint has
+		lost, which happens to carry every required field, cannot be told from a snapshot — so where
+		everything it left alone is optional, it merges. That was already true of a top-level optional
+		(the first pair) and is now true of a struct of them (the second). `PLAN-M6` lists the same
+		limit from the other side, as a snapshot folded into a baseline still held.
+	]]
+	local flat = Delta.build(Ir.lower(t.struct({ n = t.u8, a = optional })))
+
+	Buffer.load(nil)
+	flat.write({ n = 1, a = 5 }, { n = 2, a = 5 })
+
+	local stale = Buffer.take()
+
+	Buffer.beginRead(stale, nil)
+
+	local thin, thinRefused = flat.apply(nil)
+
+	equals("a patch carrying every required field merges into nothing", thinRefused, nil)
+	equals("without the optional it left alone", if thin then thin.a else 0, nil)
+
+	Buffer.load(nil)
+	delta.write({ n = 1, extra = { a = 5 } }, { n = 2, extra = { a = 5 } })
+
+	local staleNested = Buffer.take()
+
+	Buffer.beginRead(staleNested, nil)
+
+	local hollow, hollowRefused = delta.apply(nil)
+
+	equals("and so does one that left a struct of optionals alone", hollowRefused, nil)
+	check("as that struct with nothing in it", hollow ~= nil and next(hollow.extra) == nil)
+
+	Buffer.load(nil)
+end
+
+do
+	--[[
 		**A patch against a baseline that is not there is refused.**
 
 		The bits at the front of a patch say which fields it carries; the rest are "unchanged", which

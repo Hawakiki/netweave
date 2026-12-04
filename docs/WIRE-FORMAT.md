@@ -246,6 +246,16 @@ baseline for a subject therefore accepts only a change that carries every field 
 which is exactly the change written against nothing above. Anything else is a refusal, at `parse`,
 and the recovery is the packet below. Found by fuzzing the client side in M4 phase 6.
 
+**A nested struct is not itself such a field.** Its bit says something below it moved, and a change
+against nothing sets it only when something below was written — so a struct whose fields are all
+optional, with none of them there, goes out with its bit clear. A receiver with no baseline reads
+that clear bit as the struct with every optional absent (or at its default), and refuses it only
+where a field below is required. No byte changed to say this: it is what a v1 writer has always
+sent, and the reader that refused it was the defect — the client gave the channel up, asked again
+and was sent the same bytes, once per `resyncTicks` (`PLAN-M6`). What the format cannot do is tell
+that packet from a patch, written against a baseline the receiver has lost, that left such a struct
+alone; the two are the same bytes, as they already were for an optional at the top level.
+
 The peer that *refused* the packet is the one that knows, so it says so, on the reserved control id:
 
 ```
@@ -523,7 +533,9 @@ The kinds added in `PLAN-M5` phase 5, each measured the same way:
     when the bit is set. A clear bit reads as the default, and the writer clears the bit for the
     default as well as for nil, so the default is never on the wire. It reaches the hash with its
     type (`default=number:16`); in a patch, absent and the default are one value to the differ, and
-    a change back to it merges as the default rather than as nil.
+    a change back to it merges as the default rather than as nil. So does a change against nothing,
+    which never carries a field at its default: the receiver puts the default there (`PLAN-M6`;
+    until then it put nil, in a field the declaration types as never nil).
 
 ### Instances
 
