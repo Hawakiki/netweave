@@ -181,8 +181,9 @@ export type Sink = {
 	     did not read at all. (M6 audit TRANSPORT-11, TRACK-2, CODEC-7, REPL-10.) ]]
 	change: (channel: any, subject: any, bytes: number, instanceEnd: number) -> boolean,
 	reply: (channel: any, call: number, status: number, value: any?, bytes: number) -> (),
-	--[[ A peer's protocol hash, off a control packet. Once per session per peer, in the first batch
-	     it sends — and `bytes` is what the whole control packet cost, so a mismatch is reported with
+	--[[ A peer's protocol hash, off a control packet. Once per session per peer, ~~in the first batch
+	     it sends~~ in a batch of its own that is the first remote call it makes (`Outbound.hello`,
+	     since the M6 audit's TRANSPORT-4) — and `bytes` is what the whole control packet cost, so a mismatch is reported with
 	     the same accounting as any other refusal. ]]
 	hello: (hash: number, bytes: number) -> (),
 	--[[ A peer asking for a replicated channel in full, because it can no longer read the changes.
@@ -211,7 +212,8 @@ export type NamespaceDigest = { name: string, hash: number }
 
 	The control kinds carried on channel id 0, which is reserved (`WIRE-FORMAT.md` §3).
 
-	`HELLO` is a peer announcing the hash of its own declarations, once, in its first batch.
+	`HELLO` is a peer announcing the hash of its own declarations, once, in a batch of its own that
+	leaves before anything else it sends.
 ]=]
 --[[
 	A control packet carries its body length, and an unknown kind is skipped rather than fatal.
@@ -612,9 +614,10 @@ end
 
 	The handshake packet, on reserved channel id 0.
 
-	Written once per session, as the first packet this peer sends, so the peer on the other end
-	learns whether it is talking to a build it agrees with before it has read anything else in the
-	batch (`WIRE-FORMAT.md` §4).
+	Written once per session, ~~as the first packet this peer sends~~ as a batch of its own that
+	leaves before anything else this peer sends that peer (`Outbound.hello`, since the M6 audit's
+	TRANSPORT-4), so the peer on the other end learns whether it is talking to a build it agrees with
+	before it has read anything else ~~in the batch~~ (`WIRE-FORMAT.md` §4).
 ]=]
 function Batch.writeHello(hash: number)
 	Batch.begin()

@@ -17,6 +17,10 @@
 	A held value is superseded, never dropped and never reported; `nw.diagnostics()` counts what was
 	held per channel so a game that over-sends can see it without a refusal (`PLAN-M5` D-6).
 
+	A held value is checked when it is held, by encoding it: one the schema refuses raises at the
+	`:send` that supplied it, as a value that goes out at once always did, and what the frame step
+	does later cannot raise over it (M6 audit TRANSPORT-12).
+
 	Internal. `Driver` builds one for the client and asks it once a frame, before the flush.
 ]=]
 
@@ -55,16 +59,26 @@ local SELF = table.freeze({})
 	@function new
 	@param push (channel: any, value: any) -> () -- what a send that is admitted does
 	@param clock (() -> number)? -- injectable for tests; `os.clock` otherwise
+	@param keep ((channel: any, value: any) -> ())? -- encodes a value that is about to be held, and raises if the schema refuses it
+	@param pushKept ((channel: any) -> ())? -- puts what `keep` last encoded for the channel on the wire; must not raise
 	@return Pacer
-	@error "(whatever `push` raises)" -- from `send`, at the caller's line, when the value is pushed at once; from `tick`, a frame or more later and on the caller of `tick`, when it was held first
+	@error "(whatever `push` raises)" -- from `send`, at the caller's line, when the value is pushed at once
+	@error "(whatever `keep` raises)" -- from `send`, at the caller's line, when the value is over the rate and would have been held. Nothing is held for that send, and a value held before it stays
 
 	:::caution
-	A held value is not checked against the schema when it is held. If `push` refuses it, the raise
-	comes out of `tick` — under `Driver` that is the `PostSimulation` step, before the flush — and
-	the value is gone: it was taken off the waiting list before the push.
+	`keep` and `pushKept` come as a pair, and `Driver` passes both (`Outbound.hold`,
+	`Outbound.pushHeld`). Without them a held value is not checked when it is held: `tick` hands it
+	to `push`, and if `push` refuses it the raise comes out of `tick` with the value already taken
+	off the waiting list. That is the pacer as it was, kept for a rig that counts pushes and has no
+	encoder; it is not a way to run a client.
 	:::
 ]=]
-function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)?): Pacer
+function Pacer.new(
+	push: (channel: any, value: any) -> (),
+	clock: (() -> number)?,
+	keep: ((channel: any, value: any) -> ())?,
+	pushKept: ((channel: any) -> ())?
+): Pacer
 	local budget = Budget.new(clock)
 
 	--[[ The newest value per channel that is waiting for a token, and the channels waiting, as an
@@ -125,12 +139,14 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 			      becomes the channel's held value, replacing any held before, and false is
 			      returned.
 			Effects: takes a token from this pacer's own `Budget`, keyed by channel. Pushing drops
-			         whatever was held for the channel, as older. Holding writes `held[channel]`,
-			         adds the channel to `waiting` and `slots` if it was not there, and counts one
-			         in `Observer.pace` under the channel's name. A replaced value is not reported.
-			On error: raises whatever `push` raises when the value is pushed now — the encoder's
-			          error, for a value the schema forbids. Holding never raises, valid value or
-			          not.
+			         whatever was held for the channel, as older. Holding calls `keep`, which
+			         encodes the value; then writes `held[channel]`, adds the channel to `waiting`
+			         and `slots` if it was not there, and counts one in `Observer.pace` under the
+			         channel's name. A replaced value is not reported.
+			On error: raises whatever `push` raises when the value is pushed now, and whatever
+			          `keep` raises when it would have been held — the encoder's error, for a value
+			          the schema forbids, either way at this call. A `keep` that raises leaves the
+			          pacer as it was: what was held before is still held, and nothing is counted.
 			Requires: `channel` declares a `rate`; without one every send is pushed at once. `value`
 			          may be nil, where the channel's payload is optional: it is held like any other.
 		]]
@@ -141,6 +157,12 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 
 				push(channel, value)
 				return true
+			end
+
+			--[[ First, and before anything here changes: this is where a value the schema refuses
+			     raises, and the game's `:send` is the frame it should raise in. ]]
+			if keep then
+				keep(channel, value)
 			end
 
 			if slots[channel] == nil then
@@ -157,11 +179,13 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 			Does: pushes the held value of every waiting channel whose bucket has a token again, and
 			      stops holding it. Channels still without a token keep waiting.
 			Effects: for each channel that goes out: a token is taken, `held`, `waiting` and `slots`
-			         lose the channel, and `push` is called with the held value, nil included —
-			         under `Driver`, a packet appended to the batch for the server.
-			On error: raises whatever `push` raises, for a held value the schema forbids. The value
-			          has been released by then and is not retried, and the channels not yet walked
-			          wait for the next tick.
+			         lose the channel, and `pushKept(channel)` is called — under `Driver`, the
+			         bytes `keep` encoded at the send, appended to the batch for the server. Without
+			         a `pushKept`, `push` is called with the held value, nil included.
+			On error: none with `keep` and `pushKept`, which is how `Driver` builds it: the value
+			          was encoded when it was held. Without them it raises whatever `push` raises
+			          for a held value the schema forbids; the value has been released by then and
+			          is not retried, and the channels not yet walked wait for the next tick.
 			Requires: called once a frame, before the flush that should carry these packets.
 		]]
 		tick = function()
@@ -172,11 +196,21 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 				if budget.admit(channel, SELF, 0) == nil then
 					local value = held[channel]
 					release(channel)
-					push(channel, value)
+
+					--[[ A local, because neither solver narrows a captured parameter. ]]
+					local sendKept = pushKept
+
+					if sendKept then
+						sendKept(channel)
+					else
+						push(channel, value)
+					end
 				end
 			end
 		end,
 
+		--[[ The value as the game handed it over, kept for this and for a pacer built without
+		     `keep`. With one, what goes out is what `keep` encoded at the send. ]]
 		held = function(channel: any): (any?, boolean)
 			return held[channel], slots[channel] ~= nil
 		end,

@@ -45,8 +45,6 @@ local attempt: (...any) -> ...any = Batch.writeBody
 local attemptPacket: (...any) -> ...any = Batch.writePacket
 local attemptRequest: (...any) -> ...any = Batch.writeRequest
 local attemptReply: (...any) -> ...any = Batch.writeReply
-local attemptHello: (...any) -> ...any = Batch.writeHello
-local attemptDigest: (...any) -> ...any = Batch.writeDigest
 local attemptChange: (...any) -> ...any = Batch.writeChange
 local attemptResync: (...any) -> ...any = Batch.writeResync
 
@@ -110,6 +108,11 @@ export type Outbound = {
 	request: (channel: any, call: number, value: any) -> (),
 	reply: (channel: any, destination: any, call: number, status: number, value: any?) -> (),
 	hello: (destination: any, hash: number, namespaces: { Batch.NamespaceDigest }?) -> (),
+	--[[ An intent the pacer is holding: `hold` encodes it now, so a value the schema refuses raises
+	     at the send that supplied it, and `pushHeld` puts those bytes on the wire later without
+	     running the encoder again. ]]
+	hold: (channel: any, value: any) -> (),
+	pushHeld: (channel: any, destination: any) -> (),
 	flush: () -> (),
 	forget: (destination: any) -> (),
 }
@@ -165,6 +168,51 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	local unreliable: Buffer.Save = Buffer.emptySave()
 
 	--[[
+		Per intent channel, the packet the pacer is holding for it, already encoded: the id, the
+		frame and the payload, without a version byte, as `scratch` holds a fan-out's.
+
+		Bytes and not the value, because of when a value can be refused. The pacer used to keep the
+		value and encode it on the frame it had a token for, so a value the schema forbids raised a
+		frame or more after the `:send` that supplied it — out of `Driver`'s frame step, with no
+		line of the game's in the traceback and past any `pcall` the game had put around its send —
+		and took that frame's flush with it (M6 audit TRANSPORT-12, DOC-7). Encoded at the send,
+		the raise is the send's, and what is left for the frame is a copy, which cannot refuse
+		anything. It is also what the game sent: a table the game goes on changing after `:send`
+		used to go out as it stood a frame later.
+
+		One record per channel that has ever been held, refilled in place. `spare` is the record an
+		encode is tried in, so that one which raises leaves the value held before it untouched; a
+		successful one trades places with the channel's.
+	]]
+	local kept: { [any]: Buffer.Save } = {}
+	local spare: Buffer.Save = Buffer.emptySave()
+
+	--[[
+		Whether a batch for a named destination — a player, or on a client the server — may hold
+		bytes this frame. Set by `switchTo`, cleared by `flush`. True is "may": a write that was
+		rolled back leaves it set, and all that costs is a flush made earlier than it had to be.
+
+		It is what keeps one recipient's packets in the order they were sent across two
+		destinations (M6 audit TRANSPORT-8). A broadcast is parked under `EVERYONE` and a publish
+		under its player, so one player's traffic for a frame is two batches, and `flush` walked
+		`parked` in table order — a player's key hashes by address, so which batch left first was
+		decided by nothing, and changed between two runs of one probe: `owned 8` to a player and
+		then `spawned 8` to everyone arrived as `spawned 8`, `owned 8`.
+
+		Two rules restore it, and neither adds a table. `flush` sends `EVERYONE` first, so every
+		broadcast precedes every per-player packet of the same flush. And a broadcast written while
+		this is set flushes first, so the per-player packets sent *before* it leave before it does.
+		Between them a frame's batches leave in an order that agrees with the order of the sends,
+		for each recipient.
+
+		What it costs is remote calls, and only in a frame that interleaves: a broadcast, a
+		publish, a broadcast and a publish again is four calls where it was two — which is what
+		four raw remote calls would have been, and never more than that. A frame of broadcasts, a
+		frame of publishes, and a frame that broadcasts and then publishes are what they were.
+	]]
+	local named = false
+
+	--[[
 		Does: puts the loaded destination's batch back in its parked record, and records that no
 		      destination is loaded. Does nothing when none is.
 		Effects: `Buffer.saveInto` overwrites the loaded record with the outgoing buffer's current
@@ -189,7 +237,7 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		Effects: parks the batch that was loaded, then loads the destination's parked record. A
 		         destination seen for the first time gets a new record in `parked`, which stays —
 		         with the buffer behind it — until `forget(destination)`. Sets `loaded` and
-		         `loadedRecord`.
+		         `loadedRecord`, and `named` for any destination but `EVERYONE`.
 		On error: raises "table index is nil" for a nil destination while another one is loaded.
 		          With nothing loaded a nil destination returns without loading anything, and the
 		          next write lands in whatever buffer was last current. Neither is wire data: a
@@ -219,6 +267,10 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 
 		loaded = destination
 		loadedRecord = record
+
+		if destination ~= EVERYONE then
+			named = true
+		end
 	end
 
 	--[[
@@ -231,8 +283,7 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		On error: re-raises the writer's error unchanged (level 0). It is caused by a value game
 		          code supplied — a payload, or a handler's answer — never by wire data. Of the
 		          callers that run on the receive path's behalf, `Query` catches it around a reply,
-		          and the hello and the resync are written from numbers and names, not from a value
-		          a schema can refuse.
+		          and the resync is written from a number, not from a value a schema can refuse.
 		Requires: the destination's batch is loaded (`switchTo`) before the call.
 
 		A packet whose value the schema forbids raises, and that is the encode-side posture. What it
@@ -265,7 +316,7 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		      `link.send` with no destination for `SERVER`, `link.send` to the player otherwise.
 		Effects: one remote call. No state here changes.
 		On error: raises whatever the link raises — a destination that is not a `Player`, for one.
-		          `flush`, the only caller, runs it under `pcall`.
+		          Both callers, `sendParked` and `hello`, run it under `pcall`.
 		Requires: none
 
 		The three destinations behind one call, so `flush` can put a `pcall` around the send without
@@ -282,36 +333,17 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 	end
 
 	--[[
-		Does: writes `value` as a batch of one packet and fires it on the unreliable remote now,
-		      without waiting for `flush`: to every client when `all` is true, to the server when
-		      `destination` is `SERVER`, to that player otherwise. A batch over the ceiling — the
-		      `unreliableBytes` limit, never more than 908 — is not sent: it is reported at `send`.
-		Effects: parks the loaded reliable batch, so `loaded` is nil afterwards and the next reliable
-		         write reloads its destination. Writes into the `unreliable` scratch record, takes
-		         an exact-size copy of it and leaves the record empty. One remote call, or one
-		         report.
-		On error: re-raises the encoder's error for a value the schema forbids, with the scratch
-		          emptied first. A raise from the link is not caught and reaches the game's call.
-		          Neither is wire data.
-		Requires: when `all` is false, `destination` is `SERVER` or a connected player.
-
-		An unreliable packet is a batch of one, written into a buffer nobody else is using so that
-		taking it cannot disturb a reliable batch mid-accumulation.
+		Does: fires the batch of one that the `unreliable` scratch record holds on the unreliable
+		      remote, now: to every client when `all` is true, to the server when `destination` is
+		      `SERVER`, to that player otherwise. A batch over the ceiling — the `unreliableBytes`
+		      limit, never more than 908 — is not sent: it is reported at `send`.
+		Effects: takes an exact-size copy of the scratch and leaves the record empty. One remote
+		         call, or one report.
+		On error: a raise from the link is not caught. Not wire data.
+		Requires: the `unreliable` record is the loaded outgoing buffer and holds one whole batch;
+		          when `all` is false, `destination` is `SERVER` or a connected player.
 	]]
-	local function pushUnreliable(channel: any, destination: any, value: any, all: boolean)
-		park()
-		Buffer.load(unreliable)
-
-		local ok, failure = pcall(attemptPacket, channel, value)
-
-		if not ok then
-			--[[ Taken and saved so the record is empty again, then re-raised for the reason
-			     `guarded` gives. ]]
-			Buffer.take()
-			Buffer.saveInto(unreliable)
-			error(failure, 0)
-		end
-
+	local function fireUnreliable(channel: any, destination: any, all: boolean)
 		local packed, instances = Buffer.take()
 		Buffer.saveInto(unreliable)
 		local size = buffer.len(packed)
@@ -343,6 +375,91 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			link.send(false, nil, packed, instances)
 		else
 			link.send(false, destination, packed, instances)
+		end
+	end
+
+	--[[
+		Does: writes `value` as a batch of one packet and fires it on the unreliable remote now,
+		      without waiting for `flush` (`fireUnreliable`).
+		Effects: parks the loaded reliable batch, so `loaded` is nil afterwards and the next reliable
+		         write reloads its destination. Writes into the `unreliable` scratch record and
+		         leaves it empty. One remote call, or one report.
+		On error: re-raises the encoder's error for a value the schema forbids, with the scratch
+		          emptied first. A raise from the link is not caught and reaches the game's call.
+		          Neither is wire data.
+		Requires: when `all` is false, `destination` is `SERVER` or a connected player.
+
+		An unreliable packet is a batch of one, written into a buffer nobody else is using so that
+		taking it cannot disturb a reliable batch mid-accumulation.
+	]]
+	local function pushUnreliable(channel: any, destination: any, value: any, all: boolean)
+		park()
+		Buffer.load(unreliable)
+
+		local ok, failure = pcall(attemptPacket, channel, value)
+
+		if not ok then
+			--[[ Taken and saved so the record is empty again, then re-raised for the reason
+			     `guarded` gives. ]]
+			Buffer.take()
+			Buffer.saveInto(unreliable)
+			error(failure, 0)
+		end
+
+		fireUnreliable(channel, destination, all)
+	end
+
+	--[[
+		Does: sends one parked batch: an exact-size copy of the record's bytes and instances goes
+		      out in one reliable remote call, and the record is left empty.
+		Effects: parks whatever batch is loaded first. Loads the record, takes its bytes and saves
+		         the now-empty record back — before the send, so a send that raises cannot leave
+		         the bytes to be sent again. A send that raises is reported at `send` under the
+		         channel name "?", which runs the game's observers.
+		On error: none raised. A failed send is a report.
+		Requires: `record` is `parked[destination]` and holds something.
+	]]
+	local function sendParked(destination: any, record: Buffer.Save)
+		--[[
+			Parked here, and not once before the walk, because the walk calls game code: a send
+			that raises is reported, and an observer may send. What it writes becomes the loaded
+			batch, and loading the next record over it lost that packet and left `loaded` naming
+			a destination whose bytes were no longer the outgoing buffer — so that destination's
+			next packet was written into another destination's buffer, and at the next park the
+			two shared one. One nil test for every batch that is not that.
+		]]
+		park()
+		Buffer.load(record)
+
+		local packed, instances = Buffer.take()
+
+		--[[
+			`take` left the buffer empty at the size it had grown to; the record keeps it so the
+			destination does not regrow it next frame — and it happens **before** the send, not
+			after.
+
+			After the send it happened only when the send returned. A `link.send` that raised left
+			the record holding the same bytes and the same `used`, so the next frame loaded them,
+			sent them, raised again, and the loop never reached the destinations iterated after
+			it: one bad recipient stopped delivery to a subset of players permanently, with an
+			error every frame. `nw.audience.select` hands back whatever the game returned, so a
+			single non-Player entry was enough (`PLAN-M3` phase 9).
+		]]
+		Buffer.saveInto(record)
+
+		local ok, failure = pcall(deliver, destination, packed, instances)
+
+		if not ok then
+			--[[ Reported rather than raised: this is one frame's traffic to one destination, and
+			     taking the flush down with it would cost every other player theirs. There is no
+			     channel to name — a batch is many. ]]
+			Observer.emit(
+				"?",
+				if destination == EVERYONE or destination == SERVER then nil else destination,
+				"send",
+				`the batch did not go out: {tostring(failure)}`,
+				buffer.len(packed)
+			)
 		end
 	end
 
@@ -527,9 +644,11 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			Does: writes one packet for every connected player. An unreliable channel's goes out at
 			      once on the unreliable remote; any other is appended to the batch parked under
 			      `EVERYONE`, which `flush` sends with one `link.sendAll`.
-			Effects: the `EVERYONE` batch becomes the loaded one and grows by a packet.
+			Effects: the `EVERYONE` batch becomes the loaded one and grows by a packet. When a batch
+			         for a player may hold bytes (`named`), a reliable broadcast runs `flush` first:
+			         everything parked leaves now, in remote calls made inside this call.
 			On error: raises the encoder's "[netweave]" error for a value the schema forbids, with
-			          the batch as it was before the call.
+			          the batch as it was before the call — after the early flush, if there was one.
 			Requires: on a server.
 
 			Every player, in one call. Parked like any other destination so it batches with the
@@ -539,6 +658,12 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 			if isUnreliable(channel) then
 				pushUnreliable(channel, nil, value, true)
 				return
+			end
+
+			--[[ What was sent to a player before this has to reach that player before this does,
+			     and `flush` sends `EVERYONE` first — so those batches go now (`named`). ]]
+			if named then
+				self.flush()
 			end
 
 			switchTo(EVERYONE)
@@ -604,88 +729,189 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		end,
 
 		--[[
-			Does: appends a HELLO control packet carrying `hash` to `destination`'s batch, and behind
-			      it a DIGEST of `namespaces` when that is given.
-			Effects: the destination's batch becomes the loaded one and grows by the two packets; a
-			         destination with no parked record gets one. Nothing is sent until `flush`.
-			On error: none expected — a hash and a list of names and hashes, nothing a schema can
-			          refuse. A raise would be re-raised by `guarded`.
-			Requires: `destination` is `SERVER` on a client, or a connected player on a server. To
-			          be the first packet of a batch, it has to be called before anything else is
-			          written to that destination this frame.
+			Does: sends a HELLO control packet carrying `hash` to `destination`, and behind it a
+			      DIGEST of `namespaces` when that is given — now, as a reliable batch of their own,
+			      not parked for `flush`.
+			Effects: parks the loaded batch, so `loaded` is nil afterwards. Writes into the `scratch`
+			         record and leaves it empty. One reliable remote call; a call that raises is
+			         reported at `send` under the channel name "?". No parked batch is touched, so
+			         what was already waiting for `destination` leaves behind the hello.
+			On error: none raised. Nothing a schema can refuse is written — a hash and a list of
+			          names and hashes — and a link that raises is a report.
+			Requires: `destination` is `SERVER` on a client, or a connected player on a server. Not
+			          inside `publish`'s fan-out, which is using `scratch`; the callers are the
+			          opening step and the read phase, and neither is.
 
-			The handshake, on reserved id 0. Parked like any other packet rather than sent alone, so
-			it rides out in front of whatever provoked it — which is what makes the peer's *first*
-			batch carry the hash, and what lets the packets behind it in that same batch be refused
-			if the hash does not match.
+			The handshake, on reserved id 0.
+
+			~~Parked like any other packet rather than sent alone, so it rides out in front of
+			whatever provoked it — which is what makes the peer's *first* batch carry the hash.~~
+			First in the batch is first on the reliable remote and no more than that. An
+			`unreliable` packet is a batch of its own and leaves at the send, while the batch that
+			held the hello waited for the frame's flush: a stale client whose first sends were
+			unreliable had them read under the server's schema, with nothing yet to refuse them by
+			— `lean x = -1, -2, -3` handed to the server's handler as 127, 126, 125 (M6 audit
+			TRANSPORT-4). And a server's answer to a mismatch, parked under its player, left in
+			table order with that frame's broadcast, so the client could be handed one more batch
+			to misread after the server knew (API-6).
+
+			So it goes at once, in front of everything this endpoint has yet to send that peer on
+			either remote. That is an order of remote calls. Whether a real connection can deliver
+			an unreliable packet ahead of a reliable one fired before it is not something this
+			code decides, and is not measured (`WIRE-FORMAT.md` §4).
 		]]
 		hello = function(destination: any, hash: number, namespaces: { Batch.NamespaceDigest }?)
-			switchTo(destination)
-			guarded(attemptHello, hash)
+			park()
+			Buffer.load(scratch)
+			Buffer.rollback(0, 0)
+
+			Batch.writeHello(hash)
 
 			--[[ Beside the hello, never alone: the digest is what lets the peer name a mismatch, and
 			     a mismatch is decided by the hello. Optional so a rig that hands in no namespaces
 			     keeps its hello the size it was. ]]
 			if namespaces then
-				guarded(attemptDigest, namespaces)
+				Batch.writeDigest(namespaces)
+			end
+
+			local packed, instances = Buffer.take()
+			Buffer.saveInto(scratch)
+
+			local ok, failure = pcall(deliver, destination, packed, instances)
+
+			if not ok then
+				Observer.emit(
+					"?",
+					if destination == SERVER then nil else destination,
+					"send",
+					`the hello did not go out: {tostring(failure)}`,
+					buffer.len(packed)
+				)
+			end
+		end,
+
+		--[[
+			Does: encodes `value` as the packet the pacer holds for intent `channel`, replacing the
+			      one held before. Nothing is sent.
+			Effects: parks the loaded batch, so `loaded` is nil afterwards. Encodes into `spare`; on
+			         success that record becomes `kept[channel]` and the one it replaces becomes
+			         the spare. A channel held for the first time adds one record, kept for the
+			         life of this `Outbound`.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, on the
+			          game's own `:send`. `kept[channel]` is then what it was: the value held
+			          before stays the one that goes out.
+			Requires: on a client, from the pacer, for a value that is over the channel's rate. Not
+			          wire data.
+		]]
+		hold = function(channel: any, value: any)
+			park()
+			Buffer.load(spare)
+			Buffer.rollback(0, 0)
+
+			local ok, failure = pcall(attempt, channel, value)
+
+			Buffer.saveInto(spare)
+
+			if not ok then
+				error(failure, 0)
+			end
+
+			local filled = spare
+
+			spare = kept[channel] or Buffer.emptySave()
+			kept[channel] = filled
+		end,
+
+		--[[
+			Does: puts the packet `hold` encoded for `channel` on the wire: appended to
+			      `destination`'s batch for a reliable channel, fired at once as a batch of one for
+			      an unreliable one. Does nothing for a channel nothing was held for.
+			Effects: as `push`, without running the encoder: the bytes and instances are copied out
+			         of `kept[channel]`, which keeps them. An unreliable packet over the ceiling is
+			         reported at `send`, and so is a link that raises.
+			On error: none raised. It runs on the frame step, where a raise would name no line of
+			          the game's.
+			Requires: `hold(channel, ...)` returned since the value was last superseded;
+			          `destination` is `SERVER`. The pacer calls it once per held value.
+		]]
+		pushHeld = function(channel: any, destination: any)
+			local record = kept[channel]
+
+			if not record then
+				return
+			end
+
+			local source = record.buffer
+			local body = record.used
+			local carried = record.instances
+			local instanceCount = record.instanceCount
+
+			if isUnreliable(channel) then
+				park()
+				Buffer.load(unreliable)
+			else
+				switchTo(destination)
+			end
+
+			Batch.begin()
+			Buffer.writeBuffer(source, body)
+
+			for entry = 1, instanceCount do
+				Buffer.writeInstance(carried[entry])
+			end
+
+			if isUnreliable(channel) then
+				local ok, failure = pcall(fireUnreliable, channel, destination, false)
+
+				--[[ The scratch is empty either way: `fireUnreliable` takes the bytes and saves the
+				     record before it calls the link. ]]
+				if not ok then
+					Observer.emit(
+						channel.qualified,
+						nil,
+						"send",
+						`the packet did not go out: {tostring(failure)}`,
+						body
+					)
+				end
 			end
 		end,
 
 		--[[
 			Does: sends every parked batch that holds anything, one reliable remote call per
-			      destination, and leaves each batch empty.
-			Effects: parks the loaded batch, so `loaded` is nil afterwards. For each non-empty
-			         record: loads it, takes an exact-size copy of its bytes and its instances,
-			         saves the now-empty record back — before the send, so a send that raises
-			         cannot leave the bytes to be sent again — and fires the remote. A send that
-			         raises is reported at `send` under the channel name "?". Empty records are
-			         kept, with the buffers they grew to.
+			      destination, and leaves each batch empty: the batch for `EVERYONE` first, then
+			      each named destination's, in no particular order among themselves.
+			Effects: parks the loaded batch, so `loaded` is nil afterwards, and clears `named`. Each
+			         non-empty record goes through `sendParked`. Empty records are kept, with the
+			         buffers they grew to.
 			On error: none raised. One destination's failed send is a report, and the rest still go.
 			Requires: called once a frame, after everything that writes — `Driver` calls it last in
-			          `PostSimulation`. Unreliable packets never wait for it.
+			          `PostSimulation`. `broadcast` calls it too, in the middle of a frame, when a
+			          player's batch is waiting. Unreliable packets never wait for it.
 
 			Once a frame. Everything accumulated goes out as one call per destination, which is the
 			difference between a batching library's ~126 remote invocations a second and raw's
 			~6,400 (`bench/RESULTS.md`).
+
+			`EVERYONE` first is half of what keeps one recipient's packets in order; `named` is
+			the other half and says why.
 		]]
 		flush = function()
 			park()
 
+			--[[ Before the walk and not after: a report from inside it runs observers, and one that
+			     sends to a player sets it again for the flush after this. ]]
+			named = false
+
+			local everyone = parked[EVERYONE]
+
+			if everyone and everyone.used > 0 then
+				sendParked(EVERYONE, everyone)
+			end
+
 			for destination, record in parked do
-				if record.used > 0 then
-					Buffer.load(record)
-
-					local packed, instances = Buffer.take()
-
-					--[[
-						`take` left the buffer empty at the size it had grown to; the record keeps
-						it so the destination does not regrow it next frame — and it happens
-						**before** the send, not after.
-
-						After the send it happened only when the send returned. A `link.send` that
-						raised left the record holding the same bytes and the same `used`, so the
-						next frame loaded them, sent them, raised again, and the loop never reached
-						the destinations iterated after it: one bad recipient stopped delivery to a
-						subset of players permanently, with an error every frame. `nw.audience.select`
-						hands back whatever the game returned, so a single non-Player entry was
-						enough (`PLAN-M3` phase 9).
-					]]
-					Buffer.saveInto(record)
-
-					local ok, failure = pcall(deliver, destination, packed, instances)
-
-					if not ok then
-						--[[ Reported rather than raised: this is one frame's traffic to one
-						     destination, and taking the flush down with it would cost every other
-						     player theirs. There is no channel to name — a batch is many. ]]
-						Observer.emit(
-							"?",
-							if destination == EVERYONE or destination == SERVER then nil else destination,
-							"send",
-							`the batch did not go out: {tostring(failure)}`,
-							buffer.len(packed)
-						)
-					end
+				if destination ~= EVERYONE and record.used > 0 then
+					sendParked(destination, record)
 				end
 			end
 		end,

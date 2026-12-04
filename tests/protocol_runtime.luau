@@ -1535,6 +1535,10 @@ end
 	here over a real `Outbound` and a link that keeps what it is handed — so what is asserted is the
 	first batch's bytes, read back the way a server reads them.
 
+	Since the M6 audit the hello is a batch of its own, sent by the step itself (TRANSPORT-4, below):
+	where these cases said `hello digest deliver` in one batch they say `hello digest` and then
+	`deliver`. What issue #10 fixed is asserted as it was — the hello is owed to the protocol.
+
 	The defect: the hello went out from the call that *sealed*, and `nw.protocol()` and
 	`nw.signature()` seal too. A client that printed its hash before its first packet was found
 	sealed and never said hello, so a server on another build had nothing to refuse it by.
@@ -1628,13 +1632,16 @@ do
 	local frames, outbound, open = endpointOf(false)
 
 	open()
+	equals("an untouched client's step sends its hello before it returns", #frames, 1)
+
 	outbound.push(shot, Outbound.SERVER, { seq = 1 })
 	outbound.flush()
 
-	equals("an untouched client's first send is one batch", #frames, 1)
-	check("on the reliable remote", frames[1].reliable)
-	equals("opening with its hello and digest", kindsOf(frames[1].packed), "hello digest deliver")
+	equals("its first send is the hello and then one batch", #frames, 2)
+	check("the hello on the reliable remote", frames[1].reliable)
+	equals("a batch of its own, with its digest", kindsOf(frames[1].packed), "hello digest")
 	equals("carrying this build's hash", packetsOf(frames[1].packed)[1].value, Namespace.protocol().hash)
+	equals("and the packet behind it", if frames[2] then kindsOf(frames[2].packed) else "", "deliver")
 end
 
 do
@@ -1663,12 +1670,17 @@ do
 		outbound.push(shot, Outbound.SERVER, { seq = 2 })
 		outbound.flush()
 
-		equals(`a client that called {name} first still sends one batch`, #frames, 1)
+		equals(`a client that called {name} first still greets, then sends one batch`, #frames, 2)
 		check(`{name} first: on the reliable remote`, #frames >= 1 and frames[1].reliable)
 		equals(
-			`{name} first: the first reliable batch opens with the hello`,
+			`{name} first: the first reliable batch is the hello`,
 			if frames[1] then kindsOf(frames[1].packed) else "",
-			"hello digest deliver"
+			"hello digest"
+		)
+		equals(
+			`{name} first: and its packet is the batch behind`,
+			if frames[2] then kindsOf(frames[2].packed) else "",
+			"deliver"
 		)
 		equals(
 			`{name} first: and the hello carries the hash that call returned`,
@@ -1714,7 +1726,8 @@ do
 
 	local first = Namespace.protocol().hash
 
-	equals("the first batch greets", kindsOf(frames[1].packed), "hello digest deliver")
+	equals("the first batch greets", kindsOf(frames[1].packed), "hello digest")
+	equals("and the send follows it", if frames[2] then kindsOf(frames[2].packed) else "", "deliver")
 
 	--[[ Every later send and receive, and a game asking for its hash again in between. ]]
 	for seq = 2, 4 do
@@ -1726,10 +1739,14 @@ do
 		outbound.flush()
 	end
 
-	equals("three more sends are three more batches", #frames, 4)
+	equals("three more sends are three more batches", #frames, 5)
 
-	for index = 2, 4 do
-		equals(`batch {index} does not greet a second time`, kindsOf(frames[index].packed), "deliver")
+	for index = 3, 5 do
+		equals(
+			`batch {index} does not greet a second time`,
+			if frames[index] then kindsOf(frames[index].packed) else "",
+			"deliver"
+		)
 	end
 
 	--[[ The same declarations again. Sealed by the step itself this time. ]]
@@ -1740,14 +1757,24 @@ do
 	outbound.push(shot, Outbound.SERVER, { seq = 5 })
 	outbound.flush()
 
-	equals("after a reset the next protocol greets again", kindsOf(frames[5].packed), "hello digest deliver")
-	equals("with the same hash for the same declarations", packetsOf(frames[5].packed)[1].value, first)
+	--[[ Read while this protocol is the sealed one: a batch is read back against the numbering. ]]
+	local function kindsAt(index: number): string
+		return if frames[index] then kindsOf(frames[index].packed) else ""
+	end
+
+	local function hashAt(index: number): any
+		return if frames[index] then packetsOf(frames[index].packed)[1].value else nil
+	end
+
+	equals("after a reset the next protocol greets again", kindsAt(6), "hello digest")
+	equals("with the same hash for the same declarations", hashAt(6), first)
+	equals("ahead of the send that provoked it", kindsAt(7), "deliver")
 
 	open()
 	outbound.push(shot, Outbound.SERVER, { seq = 6 })
 	outbound.flush()
 
-	equals("and once for that one too", kindsOf(frames[6].packed), "deliver")
+	equals("and once for that one too", kindsAt(8), "deliver")
 
 	--[[ Other declarations, sealed by `nw.protocol()` before the step sees them: the two things the
 	     old driver could not do at once. ]]
@@ -1765,17 +1792,14 @@ do
 	outbound.push(wider, Outbound.SERVER, { seq = 7 })
 	outbound.flush()
 
-	equals(
-		"a protocol sealed by nw.protocol() after a reset greets",
-		kindsOf(frames[7].packed),
-		"hello digest deliver"
-	)
-	equals("with its own hash, not the last one's", packetsOf(frames[7].packed)[1].value, second)
+	equals("a protocol sealed by nw.protocol() after a reset greets", kindsAt(9), "hello digest")
+	equals("with its own hash, not the last one's", hashAt(9), second)
+	equals("and its packet follows", kindsAt(10), "deliver")
 
 	open()
 	outbound.flush()
 
-	equals("and a step with nothing to say sends nothing", #frames, 7)
+	equals("and a step with nothing to say sends nothing", #frames, 10)
 end
 
 do
@@ -1871,7 +1895,7 @@ do
 		validation has nothing to object to. Without the hello the three packets are not refused at
 		all — they arrive, well formed, as numbers the client never sent.
 	]]
-	local function batchFrom(sealFirst: boolean): buffer
+	local function batchFrom(sealFirst: boolean): { buffer }
 		Namespace.reset()
 
 		local shot = Namespace.declare("skew", {
@@ -1892,7 +1916,14 @@ do
 		outbound.flush()
 		Namespace.reset()
 
-		return frames[1].packed
+		--[[ The hello, sent by the first `open()`, and then the frame's batch. ]]
+		local batches: { buffer } = {}
+
+		for _, frame in frames do
+			table.insert(batches, frame.packed)
+		end
+
+		return batches
 	end
 
 	local untouched = batchFrom(false)
@@ -1945,16 +1976,20 @@ do
 		agreement = agreement,
 	})
 
-	local function refusedAtProtocol(name: string, packed: buffer)
+	local function refusedAtProtocol(name: string, batches: { buffer })
 		local player = { name = name }
 
 		table.clear(stages)
 		table.clear(delivered)
 		announced = 0
 
-		local survived = pcall(inbound.receive, packed, nil, player)
+		local survived = true
 
-		check(`{name}: the batch does not raise`, survived)
+		for _, packed in batches do
+			survived = pcall(inbound.receive, packed, nil, player) and survived
+		end
+
+		check(`{name}: no batch raises`, survived)
 		equals(`{name}: nothing it sent reaches the handler`, table.concat(delivered, ","), "")
 		--[[ The hello, the digest naming the namespace, and the three packets behind them. ]]
 		equals(
@@ -1974,10 +2009,256 @@ do
 
 	check(
 		"and the two clients put the same bytes on the wire",
-		buffer.tostring(sealedFirst) == buffer.tostring(untouched)
+		#sealedFirst == 2
+			and #untouched == 2
+			and buffer.tostring(sealedFirst[1]) == buffer.tostring(untouched[1])
+			and buffer.tostring(sealedFirst[2]) == buffer.tostring(untouched[2])
 	)
 
 	shot.handler = nil
+	Observer.reset()
+	Namespace.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- The hello leaves before anything else does, on either remote (M6 audit TRANSPORT-4, API-6)
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		The hello was the first packet of the first *reliable batch*, and that batch waits for the
+		frame's flush. An `unreliable` packet is a batch of its own and leaves at the send. So a stale
+		client whose first sends were unreliable had them on the wire before its hello, and the
+		server, with nothing to refuse them by, read them as its own schema said: `lean x = -1, -2,
+		-3` against `t.u8` reached the handler as 127, 126, 125 — issue #10's outcome by another
+		route.
+
+		The link here keeps the remote calls in the order they were made, which is the best case for
+		the hello and all that this code decides; what a real connection does with two remotes is the
+		Studio half's to measure (`WIRE-FORMAT.md` §4).
+
+		Confirmed to fail against the pre-fix `Outbound.hello`, which parked the hello in the server's
+		batch — the old body put back, and this file run:
+
+			FAIL  the step sends the hello before it returns: expected 1, got 0
+			FAIL  the frame is five remote calls: expected 5, got 4
+			FAIL  the first remote call is the reliable one: the hello
+			FAIL  and it is the hello and its digest: expected hello digest, got deliver
+			FAIL  call 4 is an unreliable send, behind it
+			FAIL  and the reliable batch is last
+			FAIL  a stale client's unreliable sends never reach the handler: expected , got 125
+			FAIL  every packet it sent is refused at protocol: expected protocol protocol protocol protocol protocol protocol, got protocol protocol protocol
+
+		125 and not all three: `lean` is an intent, and the tick hands over the newest. The same run
+		failed twenty-three assertions of the issue #10 cases above, which is those cases saying
+		where the hello is.
+	]]
+	local function declareMove(field: any): (any, any)
+		Namespace.reset()
+
+		--[[ Through `any`: the field's type arrives in a parameter, and a schema the type functions
+		     cannot read is one they refuse. What is under test is the bytes. ]]
+		local data = (t.struct :: any)({ x = field })
+
+		local declared = Namespace.declare("move", {
+			lean = (nw.intent :: any)({ data = data, rate = 60, unreliable = true }),
+			step = (nw.signal :: any)({ data = data, rate = 60 }),
+		})
+
+		return declared.channels.lean, declared.channels.step
+	end
+
+	--[[ The stale client: one frame, three unreliable sends and then a reliable one. ]]
+	local lean, step = declareMove(t.i8)
+	local frames, outbound, open = endpointOf(false)
+
+	open()
+	equals("the step sends the hello before it returns", #frames, 1)
+
+	for x = 1, 3 do
+		open()
+		outbound.push(lean, Outbound.SERVER, { x = -x })
+	end
+
+	open()
+	outbound.push(step, Outbound.SERVER, { x = -4 })
+	outbound.flush()
+
+	equals("the frame is five remote calls", #frames, 5)
+	check("the first remote call is the reliable one: the hello", #frames >= 1 and frames[1].reliable)
+	equals(
+		"and it is the hello and its digest",
+		if frames[1] then kindsOf(frames[1].packed) else "",
+		"hello digest"
+	)
+
+	for index = 2, 4 do
+		check(
+			`call {index} is an unreliable send, behind it`,
+			frames[index] ~= nil and not frames[index].reliable
+		)
+	end
+
+	check("and the reliable batch is last", frames[5] ~= nil and frames[5].reliable)
+
+	--[[ The server, on the other build, reading the calls in the order they were made. ]]
+	local serverLean, serverStep = declareMove(t.u8)
+
+	local stages: { string } = {}
+	local delivered: { number } = {}
+
+	Observer.reset()
+	Observer.observe(function(rejection)
+		table.insert(stages, rejection.stage)
+	end)
+
+	serverLean.handler = function(_ctx, value)
+		table.insert(delivered, value.x)
+	end
+
+	serverStep.handler = function(_ctx, value)
+		table.insert(delivered, value.x)
+	end
+
+	local agreement = Protocol.new({
+		hash = function(): number
+			return Namespace.protocol().hash
+		end,
+
+		announce = function() end,
+
+		namespaces = function()
+			return Namespace.protocol().namespaces
+		end,
+
+		isServer = true,
+	})
+
+	local inbound = Inbound.new({
+		resolve = Namespace.channelById,
+
+		admit = function(): string?
+			return nil
+		end,
+
+		isServer = true,
+		agreement = agreement,
+	})
+
+	local stale = { name = "stale" }
+
+	for _, frame in frames do
+		inbound.receive(frame.packed, nil, stale)
+	end
+
+	inbound.tick()
+
+	equals("a stale client's unreliable sends never reach the handler", table.concat(delivered, ","), "")
+	--[[ The hello, the digest naming the namespace, three leans and the step. ]]
+	equals(
+		"every packet it sent is refused at protocol",
+		table.concat(stages, " "),
+		"protocol protocol protocol protocol protocol protocol"
+	)
+
+	serverLean.handler = nil
+	serverStep.handler = nil
+	Observer.reset()
+	Namespace.reset()
+end
+
+do
+	--[[
+		The other direction's half that the code decides (API-6). A server's answer to a mismatched
+		hello was parked under its player, and that frame's broadcast under "everyone"; the flush
+		walked the two in table order, so the client could be handed one more batch to misread after
+		the server already knew. The answer leaves at once now, from inside the read that judged the
+		hello, so nothing the server sends that client afterwards is ahead of it.
+
+		What this does not close is the round trip before the server has heard the client at all:
+		`WIRE-FORMAT.md` §4 says so, and that sentence is the fix for it.
+
+		Confirmed to fail against the pre-fix `Outbound.hello`:
+
+			FAIL  the answer has left by the time the read returns: expected 1, got 0
+			FAIL  the answer is the first call, on the reliable remote, to that player
+			FAIL  a hello and a digest: expected hello digest, got
+	]]
+	Namespace.reset()
+
+	local declared = Namespace.declare("skew", {
+		shot = nw.signal({ data = t.struct({ seq = t.u8 }), rate = 100 }),
+		tell = nw.event({ data = t.struct({ seq = t.u8 }), audience = nw.audience.everyone }),
+	})
+
+	type Call = { reliable: boolean, to: any, packed: buffer }
+
+	local calls: { Call } = {}
+
+	local outbound = Outbound.new({
+		send = function(reliable, destination, packed, _instances)
+			table.insert(calls, { reliable = reliable, to = destination, packed = packed })
+		end,
+
+		sendAll = function(reliable, packed, _instances)
+			table.insert(calls, { reliable = reliable, to = "everyone", packed = packed })
+		end,
+
+		receive = function() end,
+	}, nobody)
+
+	local agreement = Protocol.new({
+		hash = function(): number
+			return Namespace.protocol().hash
+		end,
+
+		announce = function(who: any?)
+			local protocol = Namespace.protocol()
+			outbound.hello(who, protocol.hash, protocol.namespaces)
+		end,
+
+		namespaces = function()
+			return Namespace.protocol().namespaces
+		end,
+
+		isServer = true,
+	})
+
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local inbound = Inbound.new({
+		resolve = Namespace.channelById,
+
+		admit = function(): string?
+			return nil
+		end,
+
+		isServer = true,
+		agreement = agreement,
+	})
+
+	local stale = { name = "stale" }
+
+	Buffer.load(nil)
+	Batch.writeHello(bit32.bxor(Namespace.protocol().hash, 1))
+	inbound.receive(Buffer.take(), nil, stale)
+
+	equals("the answer has left by the time the read returns", #calls, 1)
+	check(
+		"the answer is the first call, on the reliable remote, to that player",
+		calls[1] ~= nil and calls[1].reliable and calls[1].to == stale
+	)
+	equals("a hello and a digest", if calls[1] then kindsOf(calls[1].packed) else "", "hello digest")
+
+	--[[ The same frame's broadcast, which is the batch the table order used to put first. ]]
+	outbound.broadcast(declared.channels.tell, { seq = 9 })
+	outbound.flush()
+
+	equals("the broadcast is the call behind it", #calls, 2)
+	check("to everyone", calls[2] ~= nil and calls[2].to == "everyone")
+
+	Observer.setSink(nil)
 	Observer.reset()
 	Namespace.reset()
 end

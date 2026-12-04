@@ -73,7 +73,7 @@ try {
 	# The one lune script whose last line is coloured, and is not `OK      <name>`.
 	Add-Step "bench/check" @("lune", "run", "bench/check") "\d+ files compile$"
 
-	foreach ($script in @("bench/pace", "bench/residue", "bench/crossover", "bench/resync", "bench/fused")) {
+	foreach ($script in @("bench/pace", "bench/residue", "bench/crossover", "bench/resync", "bench/fused", "bench/queue")) {
 		Add-Step $script @("lune", "run", $script) (Get-EndPattern (Split-Path -Leaf $script))
 	}
 

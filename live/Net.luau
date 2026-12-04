@@ -25,7 +25,9 @@
 	frame (the recipient walk that has never been measured with more than one player).
 ]]
 
+local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local nw = require(ReplicatedStorage.netweave.src.netweave)
 local t = require(ReplicatedStorage.netweave.src.types)
@@ -112,7 +114,57 @@ local live = nw.namespace("live", {
 	}),
 })
 
+--[[
+	The skew probe: one client on another build, to measure the two windows the hello leaves open
+	(`docs/WIRE-FORMAT.md` §4, "When the hello travels"; M6 audit TRANSPORT-4 and API-6).
+
+	**Written 2026-12-04 and not yet run.** Nothing below has been in Studio; the first run is the
+	check of the probe as much as of the library, as the first run of this place was.
+
+	Start with **three** players. The third (`UserId` -3 in a local test) declares the one field
+	below as `t.i8` where everyone else, the server included, declares `t.u8` — so its protocol hash
+	differs, the server refuses it at `protocol` from its hello on, and its console fills with
+	refusals of everything the server sends once the server's answer has arrived. That is the probe
+	working. A two-player run is not changed by any of this.
+
+	What is being measured is what gets through *before* each side knows:
+
+	- `early` — the first thing every client does is send thirty-two of these, unreliable, in the
+	  frame its hello is fired in. The hello is fired first and travels on the reliable remote; these
+	  travel on the other one. The server prints how many reached its handler from each player. From
+	  the stale client the right number is **0**; anything else is an `UnreliableRemoteEvent`
+	  overtaking a `RemoteEvent` fired before it, read under the server's schema, and is the residual
+	  `WIRE-FORMAT` §4 says has not been measured. An honest client's count is the control: near
+	  thirty-two, less whatever the unreliable path lost.
+	- `tell` — the server publishes one to each player every frame for their first three seconds,
+	  always `n = 200`. A client prints how many its listener was handed and how many of those were
+	  not 200. On the stale client every one handed over is a server packet decoded under the wrong
+	  schema before the server's answer landed (200 read as an `i8` is -56), and the count is how
+	  wide that window is in packets.
+
+	Through `any`, because one field's type is chosen at run time and the type functions refuse a
+	schema they cannot read. What is under test is the bytes.
+]]
+local stale = RunService:IsClient() and Players.LocalPlayer.UserId <= -3
+local field: any = if stale then t.i8 else t.u8
+
+local skew = (nw.namespace :: any)("skew", {
+	early = (nw.signal :: any)({
+		data = (t.struct :: any)({ n = field }),
+		rate = 60,
+		burst = 64,
+		unreliable = true,
+	}),
+
+	tell = (nw.event :: any)({
+		data = (t.struct :: any)({ n = field }),
+		audience = nw.audience.owner,
+	}),
+})
+
 return {
 	ns = live,
 	scores = scores,
+	skew = skew,
+	stale = stale,
 }

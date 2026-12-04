@@ -44,6 +44,13 @@ local Inbound = {}
 	**A full queue drops the oldest and says so.** Growing without bound turns a forgotten `:listen`
 	into a memory leak that looks like a networking library, and the packets worth keeping when a
 	handler finally attaches are the recent ones, not the ones from a minute ago.
+
+	~~The oldest~~ **The oldest packet of whoever holds the most** (M6 audit TRANSPORT-5). That
+	sentence weighed old against new and not one sender against another, and the queue is one per
+	channel for every sender: alice and bob sent a packet each, mallory sent 256 inside her declared
+	burst, and the listener that attached afterwards was handed 256 of mallory's and none of theirs —
+	with both reports naming mallory, the sender of the packet that *arrived*, and nothing naming
+	the players whose packets were gone. See `Queue`.
 ]]
 --[[ A default rather than a constant since M3: `nw.configure` moves it, and it is read when a
      queue is first created so a game that raises it before declaring gets the queue it asked for.
@@ -74,8 +81,13 @@ local RESYNC_AT_CLIENT = "a RESYNC arrived at a client, and only a client asks t
      which allocated a string per dropped packet to print a number three times — the repeat
      suppression caps the console at three lines per stage, and `nw.observe` sees every one and can
      count them itself (M3 phase 9). ]]
-local QUEUE_FULL = "no handler is attached and the queue is full, so the oldest was dropped. "
-	.. "Attach a :listen, or raise the queueCapacity limit"
+local QUEUE_FULL = "no handler is attached and the queue is full, so the oldest packet of the sender "
+	.. "holding the most of it was dropped. Attach a :listen, or raise the queueCapacity limit"
+
+--[[ What a packet from the server is queued under on a client, where the sender is nil and nil is
+     not a table key. Never a player, and never handed to a handler or a report: both are given the
+     nil it stands for. ]]
+local THE_SERVER: any = table.freeze({})
 
 --[[
 	A query with no handler, said on the server (issue #6).
@@ -232,10 +244,73 @@ type Unseen = {
 	due: number,
 }
 
+--[[
+	One sender's packets in a queue: the slots of its oldest and its newest, and how many. A slot is
+	an index into the queue's arrays and 0 is "none". Three numbers, and the only thing a queue
+	holds per sender, so what a sender costs here does not grow with what it sends.
+]]
+type Lane = {
+	head: number,
+	tail: number,
+	count: number,
+}
+
+--[[
+	What arrived on a channel before its handler was attached: at most `capacity` packets over every
+	sender, and **no sender able to push another's out** (M6 audit TRANSPORT-5).
+
+	It was one ring: a full queue stepped over its oldest entry, whoever had sent it. So the limit
+	was fair between old and new and not between senders, and one client inside its declared rate
+	owned the queue — 256 packets in a burst, or 30 a second for nine seconds, and every other
+	player's packets were gone when the listener attached.
+
+	Now a full queue drops the oldest packet **of the sender holding the most**. A sender at or over
+	an even share of the queue — the capacity over the senders in it — pays for its next packet
+	with its own oldest; a sender under that share is given a slot by whoever holds the most. So a
+	flood takes what nobody else is using and no more, a sender within an even share loses nothing,
+	and the drop is reported against the sender whose packet was lost, with that packet's bytes.
+
+	**The limit a game configures keeps its shape**: `queueCapacity` is still packets per channel,
+	and memory is still bounded per channel, not per sender. A limit per sender was the other fix,
+	and it multiplies what a channel can hold by the number of players for the sake of a queue that
+	exists for one late frame; a share of one total does not.
+
+	To drop from the middle and still deliver in arrival order, the packets sit in slots threaded
+	onto two lists: `older`/`newer` is every packet in arrival order, which `drain` walks; `after`
+	is the next packet of the same sender, which makes a sender's oldest one read away. Dropping
+	any packet is a constant number of writes. The arrays grow to the most packets ever held at
+	once and a freed slot is reused before a new one is taken, so a queue holding three packets is
+	three slots however many have passed through it.
+
+	What that costs is in `bench/queue`, measured under lune for a queue of 256 bare numbers, to
+	the eighth of a kilobyte its instrument resolves: 1.3 KB holding one packet and 25.9 KB full
+	from one sender; about 260 bytes for each further sender, which is its lane and its place in
+	`lanes` — 91.1 KB for one packet from each of 256. The ring was two arrays of 256 made with the
+	queue, 8,192 bytes of slots from its first packet on (arithmetic, not a reading). So three
+	times the ring when full, a sixth of it for the one late frame it exists for, and all of it
+	given back when the listener attaches (`drain`), where the ring was kept for the life of the
+	endpoint.
+]]
 type Queue = {
+	--[[ Per slot: the decoded payload, what its packet cost on the wire, and the sender's key. ]]
 	values: { any },
-	senders: { any },
-	read: number,
+	sizes: { number },
+	owners: { any },
+	--[[ Per slot: the same sender's next packet, or 0. A free slot's is the next free slot. ]]
+	after: { number },
+	--[[ Per slot: its neighbours in arrival order, or 0 at either end. ]]
+	older: { number },
+	newer: { number },
+	oldest: number,
+	newest: number,
+	--[[ The first free slot, or 0; and how many slots have ever been taken. ]]
+	free: number,
+	top: number,
+	--[[ By sender. A record stays once made, empty or not, until `forget` or `drain`: making one
+	     per packet would be an allocation at a rate the sender chooses. `senders` counts the ones
+	     that hold something. ]]
+	lanes: { [any]: Lane },
+	senders: number,
 	count: number,
 	capacity: number,
 	dropped: number,
@@ -1143,17 +1218,58 @@ function Inbound.new(config: Config): Inbound
 	end
 
 	--[[
-		Does: keeps one decoded packet for a channel that has no handler yet, in that channel's ring
-		      queue, in arrival order. A full queue drops its oldest packet to make room.
-		Effects: creates `queues[channel]` on the channel's first packet, sized by the
-		         `queueCapacity` limit as it is at that moment and never resized after. Holds `value`
-		         and `who` until `drain` delivers them or `forget` removes that sender's. A drop is
-		         counted on the queue and reported at `queue`.
+		Does: takes the packet in `slot` out of a queue: off the arrival list, and the slot onto the
+		      free list.
+		Effects: rewrites the neighbours' `older`/`newer` and the queue's `oldest`/`newest`; clears
+		         the slot's value and owner; threads the slot onto `free` through `after`; takes one
+		         from `queue.count`. It does not touch the sender's lane.
+		On error: none
+		Requires: `slot` holds a packet. The caller has read `queue.after[slot]` if it needs it, and
+		          puts the lane right itself.
+	]]
+	local function unlink(queue: Queue, slot: number)
+		local before = queue.older[slot]
+		local behind = queue.newer[slot]
+
+		if before == 0 then
+			queue.oldest = behind
+		else
+			queue.newer[before] = behind
+		end
+
+		if behind == 0 then
+			queue.newest = before
+		else
+			queue.older[behind] = before
+		end
+
+		--[[ Cleared rather than left: a queued value holds every table and Instance the packet
+		     decoded into, and the owner is a `Player`. ]]
+		queue.values[slot] = nil
+		queue.owners[slot] = nil
+
+		queue.after[slot] = queue.free
+		queue.free = slot
+		queue.count -= 1
+	end
+
+	--[[
+		Does: keeps one decoded packet for a channel that has no handler yet, in arrival order. A
+		      full queue first drops one packet to make room: the oldest of the arriving sender if
+		      that sender holds an even share of the queue or more, the oldest of the sender
+		      holding the most otherwise (`Queue`).
+		Effects: creates `queues[channel]` on the channel's first packet, with the `queueCapacity`
+		         limit as it is at that moment and never resized after; creates the sender's lane
+		         on that sender's first packet. Holds `value` and `who` until `drain` delivers them,
+		         `forget` removes that sender's, or a later packet drops them. A drop is counted on
+		         the queue and reported at `queue` — after the new packet is in, under the sender
+		         whose packet was dropped, with that packet's bytes.
 		On error: none. A full queue is a report, and the new packet is still kept.
 		Requires: the read phase; the caller has checked that `channel.handler` is nil. A replicated
 		          channel never comes here: `Batch.read` hands it to `sink.change`, and its queue is
 		          the baseline. Reached by any client that sends on a channel nobody listens to yet,
-		          at the rate the channel's budget allows.
+		          at the rate the channel's budget allows: a constant number of table writes for a
+		          sender at its share, and one walk of the senders in the queue for one under it.
 
 		A channel nobody is listening to yet. The packets are kept rather than dropped, because a
 		handler attached one frame late is an ordering accident and losing the traffic to it is a
@@ -1163,34 +1279,126 @@ function Inbound.new(config: Config): Inbound
 		local queue = queues[channel]
 
 		if not queue then
-			local capacity = Settings.limitOf("queueCapacity") or DEFAULT_QUEUE_CAPACITY
-
 			queue = {
-				values = table.create(capacity),
-				senders = table.create(capacity),
-				capacity = capacity,
-				read = 0,
+				values = {},
+				sizes = {},
+				owners = {},
+				after = {},
+				older = {},
+				newer = {},
+				oldest = 0,
+				newest = 0,
+				free = 0,
+				top = 0,
+				lanes = {},
+				senders = 0,
 				count = 0,
+				capacity = Settings.limitOf("queueCapacity") or DEFAULT_QUEUE_CAPACITY,
 				dropped = 0,
 			}
 
 			queues[channel] = queue
 		end
 
-		if queue.count == queue.capacity then
-			--[[ Drop the oldest and step the read cursor past it. Reported once per drop so a
-			     forgotten `:listen` is visible rather than merely quiet. ]]
-			queue.read = (queue.read + 1) % queue.capacity
-			queue.count -= 1
-			queue.dropped += 1
+		local key: any = if who == nil then THE_SERVER else who
+		local lane = queue.lanes[key]
 
-			report(channel, who, "queue", QUEUE_FULL, bytes)
+		if not lane then
+			lane = { head = 0, tail = 0, count = 0 }
+			queue.lanes[key] = lane
 		end
 
-		local slot = (queue.read + queue.count) % queue.capacity
-		queue.values[slot + 1] = value
-		queue.senders[slot + 1] = who
+		local loser: any = nil
+		local lost = 0
+		local dropped = false
+
+		if queue.count == queue.capacity then
+			--[[
+				Who gives up a slot. At or over an even share, the sender that is arriving: its
+				own oldest, found without looking at anybody else, so what a flood costs here is
+				what one packet costs. Under it, whoever holds the most — and somebody holds more
+				than this sender does, because the queue is full and this sender has less than the
+				average.
+
+				The walk is over the senders that have used this queue, once per packet from a
+				sender under its share. A sender cannot make it happen more often than it is
+				allowed to send, and cannot make it happen at all once it holds its share.
+			]]
+			local victimKey: any = key
+			local victim = lane
+
+			if lane.count < queue.capacity // queue.senders then
+				local most = 0
+
+				for candidateKey, candidate in queue.lanes do
+					if candidate.count > most then
+						most = candidate.count
+						victimKey = candidateKey
+						victim = candidate
+					end
+				end
+			end
+
+			local slot = victim.head
+
+			loser = victimKey
+			lost = queue.sizes[slot]
+			dropped = true
+
+			victim.head = queue.after[slot]
+			victim.count -= 1
+
+			if victim.count == 0 then
+				victim.tail = 0
+				queue.senders -= 1
+			end
+
+			unlink(queue, slot)
+			queue.dropped += 1
+		end
+
+		local slot = queue.free
+
+		if slot == 0 then
+			slot = queue.top + 1
+			queue.top = slot
+		else
+			queue.free = queue.after[slot]
+		end
+
+		queue.values[slot] = value
+		queue.sizes[slot] = bytes
+		queue.owners[slot] = key
+		queue.after[slot] = 0
+		queue.older[slot] = queue.newest
+		queue.newer[slot] = 0
+
+		if queue.newest == 0 then
+			queue.oldest = slot
+		else
+			queue.newer[queue.newest] = slot
+		end
+
+		queue.newest = slot
+
+		if lane.count == 0 then
+			lane.head = slot
+			queue.senders += 1
+		else
+			queue.after[lane.tail] = slot
+		end
+
+		lane.tail = slot
+		lane.count += 1
 		queue.count += 1
+
+		--[[ Last, with the queue whole again: a report runs the game's observers. Reported once per
+		     drop so a forgotten `:listen` is visible rather than merely quiet, and under the sender
+		     that lost the packet — it named the sender of the packet that arrived, which told
+		     alice's operator nothing while her packets went. ]]
+		if dropped then
+			report(channel, if loser == THE_SERVER then nil else loser, "queue", QUEUE_FULL, lost)
+		end
 	end
 
 	--[[ One string per class rather than one per packet.
@@ -1755,8 +1963,10 @@ function Inbound.new(config: Config): Inbound
 				its handler as a well-formed payload. A wrong payload arriving successfully is worse
 				than no payload, and it is the failure `PLAN-M3` D-7 is written against.
 
-				Checked per packet rather than per batch because the hello is *in* the first batch:
-				the packets behind it in that same batch are the first ones that must not land.
+				Checked per packet rather than per batch because ~~the hello is *in* the first batch~~
+				a hello can share a batch with the packets behind it — netweave's own did until the M6
+				audit (TRANSPORT-4) sent it alone, and a peer is not obliged to: the packets behind it
+				in that same batch are the first ones that must not land.
 			]]
 			if agreement then
 				local disagreement = agreement.verdict(sender)
@@ -2550,7 +2760,9 @@ function Inbound.new(config: Config): Inbound
 			      packet in the channel's queue, in arrival order. Returns at once when the channel
 			      has no handler; for a replicated channel on a server or without `baselines`; and
 			      when there is no queue.
-			Effects: empties `queues[channel]`; the queue record itself stays. A replicated channel's
+			Effects: removes `queues[channel]`, every sender's lane with it; a channel whose handler
+			         is detached later builds a new queue, with the `queueCapacity` limit as it
+			         is then. A replicated channel's
 			         baselines are read, not changed. Takes a pending list and dispatches it, so
 			         game code runs and may yield. The kept-back subjects in `unseen` are not
 			         delivered.
@@ -2607,25 +2819,30 @@ function Inbound.new(config: Config): Inbound
 
 			local list = claim()
 
-			while queue.count > 0 do
-				local slot = queue.read
+			--[[ Arrival order, across every sender: the one list all of them are threaded on. ]]
+			local slot = queue.oldest
+
+			while slot ~= 0 do
 				local count = list.count + 1
+				local owner = queue.owners[slot]
 
 				list.count = count
 				list.channels[count] = channel
-				list.senders[count] = queue.senders[slot + 1]
-				list.values[count] = queue.values[slot + 1]
+				list.senders[count] = if owner == THE_SERVER then nil else owner
+				list.values[count] = queue.values[slot]
 				list.sizes[count] = 0
 				--[[ Never a query: a request with no handler is refused rather than queued, so
 				     nothing in a queue was ever waiting on an answer. ]]
 				list.calls[count] = 0
 				list.statuses[count] = -1
 
-				queue.values[slot + 1] = nil
-				queue.senders[slot + 1] = nil
-				queue.read = (slot + 1) % queue.capacity
-				queue.count -= 1
+				slot = queue.newer[slot]
 			end
+
+			--[[ Dropped whole, before any handler runs: a channel that has its listener has no
+			     use for a queue, and the record held six arrays the size of the most it ever
+			     kept. One that loses its handler again builds another on its next packet. ]]
+			queues[channel] = nil
 
 			dispatch(list)
 		end,
@@ -2788,8 +3005,8 @@ function Inbound.new(config: Config): Inbound
 			Does: drops what this endpoint holds for a player who left.
 			Effects: removes `resyncs[who]`, their entries in `owed`, their waiting intents in
 			         `coalescedValue` and `coalescedBytes`, and every packet of theirs still in a
-			         queue — each queue is compacted in place, keeping the order of the rest, and a
-			         queue that lost any reports the count at `queue`. Every entry of theirs that a
+			         queue, with their lane — the rest of each queue keeps its order, and a queue
+			         that lost any reports the count at `queue`. Every entry of theirs that a
 			         walk parked on a yielding handler has not reached yet is cleared, so the walk
 			         skips it, and reported at `queue`. Then `Context.forget(who)`.
 			         Not touched: ~~a pending list a dispatch is still walking,~~ the `unseen` records,
@@ -2827,41 +3044,34 @@ function Inbound.new(config: Config): Inbound
 				`ctx.character == nil`, and `Context.acquire` built a fresh record for the departed
 				`Player` to run it against, which nothing would ever forget again.
 
-				Compacted in place rather than rebuilt: the ring is walked in arrival order and the
-				survivors are written back from `read`, so the entry being written is always at or
-				behind the entry being read and the order the queue exists to preserve is kept.
+				~~Compacted in place rather than rebuilt: the ring is walked in arrival order and the
+				survivors are written back from `read`.~~ Their packets are a list of their own
+				since the M6 audit (`Queue`), so each is unlinked where it sits and nobody else's
+				moves: the order the queue exists to preserve is the arrival list, which an unlink
+				closes up.
 			]]
 			for channel, queue in queues do
-				if queue.count == 0 then
+				local lane = queue.lanes[who]
+
+				if not lane then
 					continue
 				end
 
-				local kept = 0
+				local dropped = lane.count
+				local slot = lane.head
 
-				for index = 0, queue.count - 1 do
-					local slot = (queue.read + index) % queue.capacity
-					local from = queue.senders[slot + 1]
+				while slot ~= 0 do
+					--[[ Read first: `unlink` threads the slot onto the free list through `after`. ]]
+					local following = queue.after[slot]
 
-					if from ~= who then
-						local target = (queue.read + kept) % queue.capacity
-						queue.values[target + 1] = queue.values[slot + 1]
-						queue.senders[target + 1] = from
-						kept += 1
-					end
+					unlink(queue, slot)
+					slot = following
 				end
 
-				--[[ The tail the survivors no longer reach. Nil'd rather than left, because a
-				     queued value holds every table and Instance the packet decoded into. ]]
-				for index = kept, queue.count - 1 do
-					local slot = (queue.read + index) % queue.capacity
-					queue.values[slot + 1] = nil
-					queue.senders[slot + 1] = nil
-				end
-
-				local dropped = queue.count - kept
-				queue.count = kept
+				queue.lanes[who] = nil
 
 				if dropped > 0 then
+					queue.senders -= 1
 					report(channel, who, "queue", `dropped {dropped} queued packets; the sender left`, 0)
 				end
 			end

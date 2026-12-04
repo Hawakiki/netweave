@@ -45,11 +45,10 @@ local endpointHeld = false
 	@within Driver
 	@function opening
 	@param isServer boolean
-	@param outbound Outbound -- where a client's hello is written
+	@param outbound Outbound -- what a client's hello is sent through
 	@return () -> () -- run before every send and every receive
 	@private
-	@error "the server stage of a policy on ... raised" -- from the returned step, on the server, the first time it runs: a policy's server stage raised
-	@error "the server stage of a policy on ... yielded" -- the same, for a stage that did not finish synchronously
+	@error "(none from a policy's server stage)" -- ~~"the server stage of a policy on ... raised" and "... yielded", from the returned step the first time it runs~~ since the M6 audit's API-3 (M6-31) a stage that raises or yields does not raise out of the seal, so nothing of it leaves this step
 
 	Builds the step that opens the wire: it fixes the numbering, then on the server runs every
 	policy's server stage, and on a client says hello — once for each protocol, whoever sealed it.
@@ -60,10 +59,15 @@ local endpointHeld = false
 	:::caution
 	The returned step is not free of side effects. Its first run seals the numbering, after which no
 	namespace can be declared. On the server that run also calls game code — every policy's server
-	stage — and a stage that raises does so out of whichever send or receive came first; on the
-	receive path that batch is then not read, and nothing reports it through the observer. On a
-	client it writes a hello and a digest into the batch for the server, which makes that batch the
-	loaded outgoing buffer, once for each protocol it sees.
+	stage, through [Namespace.runStages] — ~~and a stage that raises does so out of whichever send
+	or receive came first; on the receive path that batch is then not read, and nothing reports it
+	through the observer~~ and since the M6 audit's API-3 (M6-31) a stage that raises or yields
+	does not raise out of this step: the channels whose policy carries it are closed with a deny,
+	and each closed channel is reported once, under its own name, at `handler`. So the send or receive that came first goes on,
+	and the batch behind it is read. On a client it ~~writes a hello and a digest into the batch
+	for the server, which makes that batch the loaded outgoing buffer~~ sends a hello and a digest
+	to the server, at once and as a reliable batch of their own — one remote call, made inside the
+	step — once for each protocol it sees.
 	:::
 ]=]
 function Driver.opening(isServer: boolean, outbound: Outbound.Outbound): () -> ()
@@ -122,12 +126,83 @@ function Driver.opening(isServer: boolean, outbound: Outbound.Outbound): () -> (
 		greeted = protocol
 
 		--[[
-			Here, before anything else this peer will send for this protocol. Being first in the
-			buffer is what makes the hash the first packet of the first batch — so a server that
-			disagrees can refuse the rest of that same batch rather than accepting one batch of
-			payloads that decode as the wrong channels.
+			Here, before anything else this peer will send for this protocol.
+
+			~~Being first in the buffer is what makes the hash the first packet of the first batch
+			— so a server that disagrees can refuse the rest of that same batch.~~ First in the
+			reliable batch was not first on the wire: an `unreliable` packet is a batch of its own
+			and leaves at the send, so a stale client whose first sends were unreliable had them
+			read under the server's schema before the batch holding the hello had left (M6 audit
+			TRANSPORT-4). `outbound.hello` sends it now, as a batch of its own, so the remote call
+			that carries it is made before any other this peer makes for this protocol.
 		]]
 		outbound.hello(Outbound.SERVER, protocol.hash, protocol.namespaces)
+	end
+end
+
+--[[
+	What a raise inside a frame step is re-raised as: the message and where it was raised, so the
+	line the engine prints is the one that failed and not the re-raise below it.
+]]
+local function trace(message: any): string
+	return debug.traceback(tostring(message), 2)
+end
+
+--[=[
+	@within Driver
+	@function frame
+	@param steps { () -> () } -- everything the frame does before the flush, in order
+	@param flush () -> () -- what sends the frame's batches
+	@return () -> () -- run once a frame
+	@private
+	@error "(what a step raised, with its traceback)" -- from the returned function, after every step has been run and the flush has been made
+
+	Builds the once-a-frame function: each step in order, then the flush — whatever the steps did.
+
+	Separate from [Driver.install] for the reason [Driver.opening] is: this needs no `RunService`,
+	so the one property it exists for can be tested under lune.
+
+	:::caution
+	A step that raises does not stop the frame. The steps behind it still run, the flush is still
+	made, and only then is the error raised again, with the traceback of where it happened; when
+	more than one step raised, the tracebacks are joined, first one first. A step may yield, and
+	then the steps behind it and the flush wait for it.
+	:::
+]=]
+function Driver.frame(steps: { () -> () }, flush: () -> ()): () -> ()
+	--[[
+		The flush is the step everybody else's traffic leaves by, and it used to be the last line
+		of one unguarded function: a raise in any step before it ended the callback there, so a
+		frame's commands, replies and query requests waited a frame for a mistake that was not
+		theirs. Measured with a held intent the schema refused — `yaw = 999` against `t.u8`, over
+		the rate — a `fire` parked in that frame left a frame late (M6 audit TRANSPORT-12). That
+		raise is gone, the value being checked at the send now (`Pacer`); this is for the next one,
+		which will not announce itself either.
+
+		Re-raised, not reported: a raise here is game code's — an `audience.select` on the
+		replication tick, a caller resumed with its answer — or a defect of netweave's own, and
+		either should reach the console as an error with its line, which is what the engine does
+		with a raise out of a connection. `xpcall` with a function of its own and no closure, so
+		a frame in which nothing raises allocates nothing for the guard.
+	]]
+	return function()
+		local failure: string? = nil
+
+		for _, step in steps do
+			--[[ Widened, because `xpcall` of a function that returns nothing is typed as returning
+			     the boolean alone, and the error could not be taken out of it. ]]
+			local ok, raised = xpcall(step :: (...any) -> ...any, trace)
+
+			if not ok then
+				failure = if failure then `{failure}\n{raised}` else raised
+			end
+		end
+
+		flush()
+
+		if failure then
+			error(failure, 0)
+		end
 	end
 end
 
@@ -148,9 +223,11 @@ end
 	On a client it **yields** until the remotes replicate. It takes this side's endpoint on the
 	remotes (the claim [Link.roblox] returns) and never gives it back; it connects to both remotes, to
 	`RunService.PostSimulation` and, on the server, to `Players.PlayerRemoving`, and none of those
-	is ever disconnected. The frame step is one function with no guard of its own, in the order
-	`inbound.tick`, `query.tick`, the replication tick, `pacer.tick`, `outbound.flush`: a raise that
-	leaves one step skips the steps after it for that frame, and the flush is last.
+	is ever disconnected. The frame step is ~~one function with no guard of its own~~ built by
+	[Driver.frame], in the order `inbound.tick`, `query.tick`, the replication tick, `pacer.tick`,
+	`outbound.flush`: ~~a raise that leaves one step skips the steps after it for that frame, and the
+	flush is last~~ a raise that leaves one step is held until the steps after it and the flush have
+	run, and is raised again then.
 	:::
 ]=]
 function Driver.install()
@@ -193,9 +270,16 @@ function Driver.install()
 	--[[ A client's intent sends, held to the declared rate (`PLAN-M5` D-6). Built on the server too,
 	     where nothing ever calls `send`, because one code path is cheaper to be right about than
 	     two; an empty pacer's tick is one `#` on an empty array. ]]
-	local pacer = Pacer.new(function(channel: any, value: any)
-		outbound.push(channel, Outbound.SERVER, value)
-	end)
+	local pacer = Pacer.new(
+		function(channel: any, value: any)
+			outbound.push(channel, Outbound.SERVER, value)
+		end,
+		nil,
+		outbound.hold,
+		function(channel: any)
+			outbound.pushHeld(channel, Outbound.SERVER)
+		end
+	)
 
 	--[[
 		`task.spawn` is passed in rather than reached for inside `Query`, which keeps that module
@@ -295,25 +379,31 @@ function Driver.install()
 		it was provoked by, rather than waiting for the next one. Reversing them would add a frame
 		of latency to every response, invisibly.
 	]]
-	RunService.PostSimulation:Connect(function()
-		inbound.tick()
+	local steps: { () -> () } = {
+		inbound.tick,
 
 		--[[ Between the dispatch and the flush, so that a call giving up this frame can retry in it
 		     rather than waiting a frame to be sent. A caller resumed with a failure is game code
 		     like any other and often does exactly that. ]]
-		query.tick()
+		query.tick,
+	}
 
-		--[[ After the handlers have run, so a change provoked by this frame's traffic goes out in
-		     this frame's batch rather than the next one — and before the flush, for the same
-		     reason. ]]
-		if replicate then
-			replicate()
-		end
+	--[[ After the handlers have run, so a change provoked by this frame's traffic goes out in
+	     this frame's batch rather than the next one — and before the flush, for the same
+	     reason. ]]
+	if replicate then
+		steps[#steps + 1] = replicate
+	end
 
-		--[[ Held intent values whose channel has a token again go out in this frame's batch. ]]
-		pacer.tick()
+	--[[ Held intent values whose channel has a token again go out in this frame's batch. ]]
+	steps[#steps + 1] = pacer.tick
 
-		outbound.flush()
+	local frame = Driver.frame(steps, outbound.flush)
+
+	--[[ A function of its own rather than `frame` itself: the signal hands its listener the frame's
+	     length, and a listener typed as taking nothing is not what `Connect` is typed to accept. ]]
+	RunService.PostSimulation:Connect(function()
+		frame()
 	end)
 
 	if isServer then
@@ -341,12 +431,13 @@ function Driver.install()
 			Does: what a client view's `:send` ends in. Runs the opening step, then hands an `intent`
 			      to the pacer, which sends it now or holds it to the declared rate, and writes any
 			      other class into the batch for the server.
-			Effects: the first call seals the numbering and puts this client's hello in front of the
-			         packet. Then a packet appended to the server's batch, or a value held by the
-			         pacer.
+			Effects: the first call seals the numbering and sends this client's hello, ahead of the
+			         packet and in a remote call of its own. Then a packet appended to the server's
+			         batch, or a value held by the pacer.
 			On error: raises the encoder's "[netweave]" error for a value the schema forbids, with
-			          the batch as it was — except for an intent that is held, which is not checked
-			          until the pacer pushes it on a later frame (`Pacer`).
+			          the batch as it was — ~~except for an intent that is held, which is not checked
+			          until the pacer pushes it on a later frame~~ an intent that is held included:
+			          it is encoded when it is held (`Pacer`, `Outbound.hold`).
 			Requires: on a client; the value is the game's, never wire data.
 		]]
 		send = function(channel: any, value: any)
@@ -367,9 +458,10 @@ function Driver.install()
 			      writes the packet for each recipient.
 			Effects: the first call seals the numbering and runs every policy's server stage. Then
 			         everything `outbound.publish` does.
-			On error: raises the encoder's "[netweave]" error for a value the schema forbids; what
-			          the game's `audience.select` raises; and, on the first call only, what a
-			          policy's server stage raises.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids, and
+			          what the game's `audience.select` raises. ~~And, on the first call only,
+			          what a policy's server stage raises~~: since M6-31 a stage that raises
+			          closes its channels and is reported, and does not raise here.
 			Requires: on the server.
 		]]
 		publish = function(channel: any, subject: any, value: any)
@@ -381,8 +473,9 @@ function Driver.install()
 			Does: what a server view's `:broadcast` ends in: the opening step, then one packet for
 			      every player (`outbound.broadcast`).
 			Effects: as `publish`, with no audience to resolve.
-			On error: raises the encoder's "[netweave]" error for a value the schema forbids, and on
-			          the first call only, what a policy's server stage raises.
+			On error: raises the encoder's "[netweave]" error for a value the schema forbids.
+			          ~~And on the first call only, what a policy's server stage raises~~: not
+			          since M6-31, as `publish`.
 			Requires: on the server.
 		]]
 		broadcast = function(channel: any, value: any)
@@ -394,7 +487,7 @@ function Driver.install()
 			Does: what a client view's `:invoke` ends in: the opening step, then `query.invoke`,
 			      which writes the request and parks the calling thread until the answer, a
 			      refusal or the channel's timeout. Returns the answer, or nil and a reason.
-			Effects: the first call seals the numbering and writes this client's hello. Yields the
+			Effects: the first call seals the numbering and sends this client's hello. Yields the
 			         calling thread.
 			On error: raises when the calling thread cannot yield, and the encoder's "[netweave]"
 			          error when `args` does not satisfy the schema; in both cases nothing is left

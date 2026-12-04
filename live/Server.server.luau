@@ -8,6 +8,10 @@
 		[live] 5s  players 2  ping 10 (0 refused)  hover 297 pkts (0 refused, newest slot 6)  whisper 10 sent
 		[live]     markers 200 x 300 frames: publish loop 1.84 ms/frame  refusals by stage: {}
 
+	And, for the skew probe (`live/Net.luau`, three players; not yet run), totals since the start:
+
+		[live]     skew early, packets that reached the handler: -1 = 32, -2 = 32, -3 = 0 (0 read from the stale build's bytes)
+
 	And on every join and leave, the count of baselines the server holds afterwards is not visible
 	from here — `Baseline` lives inside the driver — so what is printed instead is that the leave ran
 	without an error line above it, and that a rejoining player gets the scores snapshot again.
@@ -22,6 +26,7 @@ local nw = require(ReplicatedStorage.netweave.src.netweave)
 local Live = require(ReplicatedStorage.LiveNet)
 
 local live = Live.ns
+local skew = Live.skew
 local scores = Live.scores
 
 local MARKERS = 200
@@ -60,6 +65,57 @@ end)
 live.server.hover:listen(function(_ctx, hover)
 	hovers += 1
 	newestSlot = hover.slot
+end)
+
+--[[
+	The skew probe (`live/Net.luau`). `early` is counted per player for the life of the server: from
+	the client on the other build the right count is 0, and a packet whose value is 157 or more was
+	written by that build and decoded by this one.
+
+	`tell` goes to each player every frame for their first three seconds, counted from the join —
+	which is before the client has loaded, so the first of them are waiting on the remote when its
+	netweave connects, and a stale client reads them before it has said anything.
+]]
+local TELL_SECONDS = 3
+
+local earlyFrom: { [number]: number } = {}
+local earlyMisread = 0
+local joinedAt: { [Player]: number } = {}
+
+skew.server.early:listen(function(ctx: any, value: any)
+	local userId = (ctx.player :: Player).UserId
+
+	earlyFrom[userId] = (earlyFrom[userId] or 0) + 1
+
+	if value.n >= 157 then
+		earlyMisread += 1
+	end
+end)
+
+local function telling(player: Player)
+	joinedAt[player] = os.clock()
+end
+
+for _, player in Players:GetPlayers() do
+	telling(player)
+end
+
+Players.PlayerAdded:Connect(telling)
+
+Players.PlayerRemoving:Connect(function(player)
+	joinedAt[player] = nil
+end)
+
+RunService.PostSimulation:Connect(function()
+	local now = os.clock()
+
+	for player, at in joinedAt do
+		if now - at > TELL_SECONDS then
+			joinedAt[player] = nil
+		else
+			skew.server.tell:publish(player, { n = 200 })
+		end
+	end
 end)
 
 --[[ Two hundred parts in two rings — half within fifty studs of spawn and half well outside — so a
@@ -164,6 +220,19 @@ task.spawn(function()
 			`[live]     markers {MARKERS} x {frames} frames, unreliable and reliable: publish loop `
 				.. `{string.format("%.2f", if frames > 0 then publishSeconds / frames * 1000 else 0)} ms/frame  `
 				.. `refusals by stage: \{{table.concat(stages, ", ")}}`
+		)
+
+		local early = {}
+
+		for userId, count in earlyFrom do
+			table.insert(early, `{userId} = {count}`)
+		end
+
+		table.sort(early)
+
+		print(
+			`[live]     skew early, packets that reached the handler: {table.concat(early, ", ")} `
+				.. `({earlyMisread} read from the stale build's bytes)`
 		)
 
 		pings, hovers, whispers = 0, 0, 0

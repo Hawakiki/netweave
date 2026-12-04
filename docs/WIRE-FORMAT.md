@@ -431,8 +431,9 @@ Both peers derive ids from their own copy of the declarations. If those disagree
 a partial deploy — every packet decodes as the wrong channel.
 
 Each peer computes a 32-bit FNV-1a hash over its own declarations, and the client sends it on
-reserved id 0 as the **first packet of its first batch**. A peer whose hash differs is refused from
-that point, before decode, at stage `protocol`.
+reserved id 0 ~~as the **first packet of its first batch**~~ **in a reliable batch of its own, which
+is the first remote call the client makes** (see "When the hello travels", below). A peer whose hash
+differs is refused from that point, before decode, at stage `protocol`.
 
 ```
 control := 0:varint  kind:u8  length:varint  body
@@ -445,7 +446,7 @@ stepped over rather than fatal. Three bytes of overhead, once per session, again
 the batch version to add a control message.
 
 **The digest** (kind 3, `PLAN-M5` D-7) rides beside every hello: a client's first packet, and the
-server's answer to a mismatch. It lists the peer's namespaces ~~in name order~~ **in channel order —
+server's answer to a mismatch — the same batch as the hello in both cases. It lists the peer's namespaces ~~in name order~~ **in channel order —
 the order each namespace's first channel id falls in — and a reader must not rely on the order at
 all**, each with an FNV-1a
 hash over that namespace's channel signatures in id order, so the peer that refuses this one can say
@@ -521,6 +522,50 @@ against the schema it claims to share.
 authorization boundary, and treating it as one would be theatre — a hostile client omits the hello
 and is then held to exactly the same per-field validation as one that sent it. Refusing a silent
 peer would only turn a dropped packet into a player who cannot play.
+
+### When the hello travels
+
+~~The hello is the first packet of the client's first batch.~~ That was true of the *reliable* batch
+and of nothing else, and it left two windows (M6 audit TRANSPORT-4 and API-6, `PLAN-M6`). No byte of
+the format changed in closing the first and narrowing the second; what changed is which remote call
+carries the hello.
+
+**Client to server.** A reliable batch leaves at the frame's flush, and an `unreliable` packet is a
+batch of its own that leaves at the send. So a client whose first sends were on an `unreliable`
+channel fired those before the batch holding its hello, and a stale client's packets reached the
+server ahead of the only thing that would have had them refused: they were decoded under the
+server's schema and handed to its handler as well-formed wrong values
+(`tests/protocol_runtime.luau`, "The hello leaves before anything else does"). The hello and its
+digest are now sent **at once**, as a reliable batch of their own, by the first send or the first
+receive — one more remote call per session, and the first one on either remote.
+
+**Server to client.** The server does not announce unprompted; it answers a hello that disagrees.
+That answer used to wait in the player's batch for the frame's flush, behind whatever the server
+sent that player in the same frame, and now leaves at once, during the read that found the
+mismatch.
+
+Two things this does **not** close, stated so that nobody reads the paragraph above as more than it
+is:
+
+- **The two remotes are not ordered against each other.** The hello is fired first; whether an
+  `UnreliableRemoteEvent` fired after a `RemoteEvent` can be *delivered* before it on a real
+  connection is not something a lune test can show, and it has not been measured in Studio — this
+  sentence is inference, not measurement. If it can, a stale client's first unreliable packets are
+  read under the server's schema exactly as before, for as long as the hello is in flight. `live/`
+  carries the probe that would show it (`Net.luau`, the `skew` namespace): a second client on a
+  different declaration whose first sends are unreliable, and a count on the server of how many
+  reached a handler.
+- **A stale client reads the server's packets under its own schema until the server's answer
+  arrives.** The client says hello at its first send or first receive, and learns that the two
+  builds disagree from the answer — a round trip later. Every batch the server sends it in that
+  time is decoded by the stale build: per-field validation refuses what its schema refuses, and
+  what it accepts reaches the client's listeners as a well-formed wrong value. Closing that means
+  the server announcing first, to every player, before anything else it sends them; that is a
+  change to what the server writes and was not made in M6.
+
+Both follow from the sentence that ends the section above: the handshake diagnoses deploy skew, and
+a diagnosis that arrives one round trip late is still a diagnosis. Neither is a route to anything a
+peer could not already do by sending no hello at all.
 
 ## 5. Payload layout
 

@@ -68,14 +68,27 @@ and on the sending end it is the programmer's error to see, not the peer's.
 
 Sends are batched per frame and flushed on `PostSimulation`, into one buffer per recipient. A packet
 is a channel id, an optional length prefix, and the payload; a batch is a version byte and packets.
-On a reliable channel, packets from one peer arrive in the order they were sent; an `unreliable`
-one promises neither order nor arrival, which is what makes it cheap. The length prefix is what
+~~On a reliable channel, packets from one peer arrive in the order they were sent~~ On a reliable
+channel, what one peer sends another arrives in the order it was sent — whichever of `:send`,
+`:publish` and `:broadcast` sent it, so a `:publish` to one player and a `:broadcast` behind it reach
+that player in that order. (They did not always: a broadcast used to leave in a remote call of its
+own, ahead of everything addressed to a player in the same frame. A frame that interleaves the two
+now costs an extra flush instead.) An `unreliable` channel promises neither order nor arrival, which
+is what makes it cheap. And an `intent` is not *delivered* in send order even when it is reliable,
+because of what the class is: the server keeps the newest per player and hands it to the handler
+once a tick, so an intent can reach its handler after a `command` the client sent behind it, and a
+client sending faster than the declared rate has its newest held for a later frame. The length
+prefix is what
 lets a refused packet be skipped and the one behind it decoded, which is guarantee G5 and the one
 byte netweave pays on small payloads that the generators do not (`docs/WIRE-FORMAT.md` §2).
 
 A handler attached *after* traffic arrived still receives it: what arrived before `:listen` is
 queued, bounded by the `queueCapacity` limit, and delivered when the handler is attached, so the
-order your modules happen to require in is not a source of lost packets.
+order your modules happen to require in is not a source of lost packets. The limit is for the
+channel, across every sender, and a full queue drops the oldest packet of **whichever sender holds
+the most of it** — so one player sending a queue's worth before the listener attaches loses their
+own oldest, not everybody else's — and reports the drop at stage `queue` against the player whose
+packet it was.
 
 ## What does not type-check
 

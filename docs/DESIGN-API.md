@@ -397,6 +397,24 @@ the packet's size, which is never nil, and the pacer by the channel's place in i
 and that sequence delivers `7`, `nil`, `nil`. Optional intents were not forbidden instead: the
 declaration is honest, and the defect was in the bookkeeping.
 
+**A held value is checked when it is held, and is the value as it was then.** The pacer kept the
+table the game passed and encoded it in the frame step, a frame or more later. So a value the schema
+refuses raised there instead of at the `:send` that passed it: out of netweave's `PostSimulation`
+listener, naming no line of the game's, with that frame's flush skipped behind it — everything every
+other channel had batched that frame waited for the next — and the value gone (M6 audit
+TRANSPORT-12). A held value is now encoded at the `:send`, into bytes kept per channel, so the
+refusal raises where every other send's does and nothing is held for a send that raised; and the
+frame step copies bytes rather than reading the game's table again, so a table the game goes on
+writing to after the send is sent as it was when it was passed. Separately, the frame step no
+longer lets one of its parts take the others with it: each runs guarded, the flush runs whatever
+they did, and what they raised is raised afterwards (`Driver.frame`).
+
+**An intent is delivered by the tick, not in send order** — also when it is reliable. The handler
+runs once per player per tick with the newest value, so an intent can reach its handler after a
+`command` the client sent behind it in the same frame, and a client-side held value leaves in a
+later frame than the sends around it. That is the class, not a defect; the tutorial's sentence about
+order used to promise otherwise (M6 audit TRANSPORT-8) and now says this.
+
 ### Internally there are three primitives, not six
 
 ```
@@ -1323,7 +1341,8 @@ the same rule reports it, at the same severity (M6-45).
 declaration — a considered exception, written down, which is the shape the rule exists to produce.
 
 Limits are not all read at the same moment. `queueCapacity` is read when a channel's queue is first
-created, so a queue that already exists keeps the depth it was made with; `unreliableBytes` and
+created, so a queue that already exists keeps the depth it was made with (a queue is dropped when
+its listener attaches, so one built again later takes the limit as it is then); `unreliableBytes` and
 `repeatsPerDiagnostic` are read at the point of use and take effect immediately. Configuring before
 the first channel is declared makes all three behave alike, which is why that is the advice rather
 than the rule. `unreliableBytes` can only be *lowered*: ~~908 is Roblox's ceiling~~ 908 is the ceiling

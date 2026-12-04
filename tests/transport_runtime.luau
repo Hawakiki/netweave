@@ -20,6 +20,7 @@ local Channel = require("../src/api/Channel")
 local Buffer = require("../src/codec/Buffer")
 local Config = require("../src/api/Config")
 local Context = require("../src/api/Context")
+local Driver = require("../src/transport/Driver")
 local Inbound = require("../src/transport/Inbound")
 local Link = require("../src/transport/Link")
 local Observer = require("../src/api/Observer")
@@ -1645,6 +1646,536 @@ do
 	Observer.reset()
 end
 
+-- ---------------------------------------------------------------------------------------------
+-- One recipient's packets, in the order they were sent, across two destinations (M6 audit)
+-- ---------------------------------------------------------------------------------------------
+
+suite.passing()
+
+--[[ What one player was sent, in the order the remote calls were made: the values of field `a` in
+     every batch addressed to them or to everyone. ]]
+local function heardBy(log: { Sent }, who: any, from: number?): string
+	local heard: { string } = {}
+
+	for index = from or 1, #log do
+		local entry = log[index]
+
+		if entry.destination == who or entry.destination == "everyone" then
+			table.clear(seen)
+			Batch.read(entry.packed, entry.instances :: any, sink)
+
+			for _, record in seen do
+				table.insert(heard, tostring(record.value.a))
+			end
+		end
+	end
+
+	table.clear(seen)
+	return table.concat(heard, ",")
+end
+
+do
+	reset()
+
+	--[[
+		A broadcast is parked under "everyone" and a publish under its player, so one player's
+		reliable traffic for a frame is two batches — and the flush walked them in table order. A
+		player's key hashes by address, so which left first was decided by nothing: `owned 8` to
+		alice and then `spawned 8` to everyone reached her client as `spawned 8`, `owned 8`, and
+		which of the two frames below came out reversed changed between two runs of one probe (M6
+		audit TRANSPORT-8). `docs/tutorial/step4-send-and-listen.md` says a reliable channel keeps
+		the order of its sends.
+
+		Both orders in one test, because the table order is fixed for one `Outbound`: before the
+		fix exactly one of the two frames is reversed, whichever it is.
+
+		Confirmed to fail against the pre-fix `Outbound` — `flush` walking `parked` as it comes and
+		`broadcast` not flushing — where this run printed:
+
+			FAIL  a publish and then a broadcast reach her in that order: expected 3,4, got 4,3
+			FAIL  broadcast, publish, broadcast, publish: all four in order: expected 5,6,7,8, got 5,7,6,8
+			FAIL  which is four remote calls, as four raw remote calls would be: expected 4, got 2
+			FAIL  a fan-out and then a broadcast: alice hears her copy first: expected 9,10, got 10,9
+			FAIL  a fan-out and then a broadcast: bob hears his copy first: expected 9,10, got 10,9
+	]]
+	local link, log = linkOf()
+	local out = Outbound.new(link, roster)
+	local owned = outboundChannel(60, t.struct({ a = t.u8 }), { class = "event" })
+	local spawned =
+		outboundChannel(61, t.struct({ a = t.u8 }), { class = "event", audience = Audience.everyone })
+	byId[60] = owned
+	byId[61] = spawned
+
+	out.broadcast(spawned, { a = 1 })
+	out.push(owned, alice, { a = 2 })
+	equals("a broadcast and then a publish wait for the flush", #log, 0)
+	out.flush()
+
+	equals("and are the two calls they always were", #log, 2)
+	equals("a broadcast and then a publish reach her in that order", heardBy(log, alice), "1,2")
+
+	local before = #log
+
+	out.push(owned, alice, { a = 3 })
+	out.broadcast(spawned, { a = 4 })
+	out.flush()
+
+	equals("a publish and then a broadcast reach her in that order", heardBy(log, alice, before + 1), "3,4")
+	equals("a publish before a broadcast leaves in a call of its own, ahead of it", #log, before + 2)
+
+	before = #log
+
+	out.broadcast(spawned, { a = 5 })
+	out.push(owned, alice, { a = 6 })
+	out.broadcast(spawned, { a = 7 })
+	out.push(owned, alice, { a = 8 })
+	out.flush()
+
+	equals(
+		"broadcast, publish, broadcast, publish: all four in order",
+		heardBy(log, alice, before + 1),
+		"5,6,7,8"
+	)
+	equals("which is four remote calls, as four raw remote calls would be", #log - before, 4)
+
+	--[[ A fan-out is per-player batches like any publish. ]]
+	local group = outboundChannel(62, t.struct({ a = t.u8 }), {
+		class = "event",
+		audience = Audience.select(function()
+			return { alice, bob } :: any
+		end),
+	})
+	byId[62] = group
+
+	before = #log
+
+	out.publish(group, nil, { a = 9 })
+	out.broadcast(spawned, { a = 10 })
+	out.flush()
+
+	equals(
+		"a fan-out and then a broadcast: alice hears her copy first",
+		heardBy(log, alice, before + 1),
+		"9,10"
+	)
+	equals("a fan-out and then a broadcast: bob hears his copy first", heardBy(log, bob, before + 1), "9,10")
+	equals(
+		"and carol, who was not in the audience, hears the broadcast",
+		heardBy(log, carol, before + 1),
+		"10"
+	)
+
+	--[[ What the rule must not cost: frames that do not interleave are what they were. ]]
+	before = #log
+
+	for a = 11, 13 do
+		out.broadcast(spawned, { a = a })
+	end
+
+	out.flush()
+	equals("a frame of broadcasts is one call", #log - before, 1)
+
+	before = #log
+	out.broadcast(spawned, { a = 14 })
+	out.push(owned, alice, { a = 15 })
+	out.push(owned, bob, { a = 16 })
+	out.push(owned, alice, { a = 17 })
+	out.flush()
+
+	equals("a broadcast and then publishes to two players is three calls", #log - before, 3)
+	check("the broadcast first", log[before + 1].destination == "everyone")
+	equals("and alice's in order behind it", heardBy(log, alice, before + 1), "14,15,17")
+
+	before = #log
+	out.flush()
+	equals("and a flush with nothing parked sends nothing", #log - before, 0)
+
+	byId[60] = nil
+	byId[61] = nil
+	byId[62] = nil
+end
+
+suite.failing()
+
+do
+	reset()
+
+	--[[
+		Found while changing `flush` for the order above, and not in the audit. A send that raises is
+		reported, a report runs the game's observers, and an observer may send. What it wrote became
+		the loaded batch, and `flush` loaded the next record over it without parking: that packet was
+		lost, and `loaded` went on naming a destination whose bytes were no longer the outgoing
+		buffer. The destination's next packet was then written into another destination's buffer, and
+		at the next park the two records shared one buffer — one player's packet in another player's
+		batch.
+
+		Two destinations whose send raises, so that whatever order the table gives, a record is
+		loaded after the first report.
+
+		Confirmed to fail against the pre-fix walk — `Buffer.load(record)` with no park before it —
+		where this run printed:
+
+			FAIL  alice was sent what the observer sent her, and her own, and nothing else: expected 101,102,7, got 102,7
+
+		That run lost the first packet the observer sent. Which packet is lost, and whether one lands
+		in another player's batch, follows the table order; that one always is, is what the two
+		raising destinations are for.
+	]]
+	local raising: { [any]: boolean } = {}
+	local log: { Sent } = {}
+
+	local link: Link.Link = {
+		send = function(reliable, destination, packed, instances)
+			if raising[destination] then
+				error("this recipient is not a Player")
+			end
+
+			table.insert(
+				log,
+				{ reliable = reliable, destination = destination, packed = packed, instances = instances }
+			)
+		end,
+
+		sendAll = function() end,
+		receive = function() end,
+	}
+
+	local out = Outbound.new(link, roster)
+	local channel = outboundChannel(63, t.struct({ a = t.u8 }), { class = "event" })
+	byId[63] = channel
+
+	local badOne = { name = "bad one" }
+	local badTwo = { name = "bad two" }
+	raising[badOne] = true
+	raising[badTwo] = true
+
+	local reports = 0
+
+	Observer.reset()
+	Observer.setSink(function() end)
+	Observer.observe(function(rejection)
+		if rejection.stage == "send" then
+			reports += 1
+			out.push(channel, alice, { a = 100 + reports })
+		end
+	end)
+
+	out.push(channel, badOne, { a = 1 })
+	out.push(channel, bob, { a = 2 })
+	out.push(channel, badTwo, { a = 3 })
+	out.flush()
+
+	equals("both failed sends were reported", reports, 2)
+
+	out.push(channel, alice, { a = 7 })
+	out.push(channel, bob, { a = 8 })
+	out.flush()
+	out.flush()
+
+	equals(
+		"alice was sent what the observer sent her, and her own, and nothing else",
+		heardBy(log, alice),
+		"101,102,7"
+	)
+	equals("bob was sent his own packets and nothing else", heardBy(log, bob), "2,8")
+
+	byId[63] = nil
+	Observer.setSink(nil)
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A held intent is refused at the send that supplied it, and a step cannot cost the flush (M6 audit)
+-- ---------------------------------------------------------------------------------------------
+
+suite.failing()
+
+do
+	reset()
+
+	--[[
+		The pacer kept a held value as the game handed it over and encoded it on the frame it had a
+		token for. So an intent the schema refuses, sent while over the rate, did not raise at the
+		`:send`: it raised a frame or more later out of the frame step — on netweave's own callback,
+		with no line of the game's in it and past any `pcall` the game put round its send — the value
+		was gone, and the step being unguarded, that frame's flush never ran: a command parked in it
+		left a frame late (M6 audit TRANSPORT-12, DOC-7).
+
+		Built as `Driver.install` builds it: the real `Outbound`, the pacer given `hold` and
+		`pushHeld`, and the frame step from `Driver.frame`.
+
+		Confirmed to fail against the pre-fix code — `Pacer.send` not calling `keep`, `tick` pushing
+		the held value, and the frame step as the one unguarded function it was — where this run
+		printed:
+
+			FAIL  an over-rate value the schema refuses raises at the send
+			FAIL  and names the value: expected a mention of 999
+			FAIL  nothing is held for a send that raised
+			FAIL  nor counted as paced: expected nil, got 1
+			FAIL  the refused one behind it raises too
+			FAIL  a refused value leaves the one held before it held: expected 5, got 999
+			FAIL  the frame with a token does not raise
+			FAIL  that frame's flush ran: one reliable call: expected 1, got 0
+			FAIL  carrying the command parked in it and the held intent: expected 42,5, got
+			FAIL  what goes out is what was sent, not what the table became: expected 7, got 200
+	]]
+	local at = 0
+	local link, log = linkOf()
+	local out = Outbound.new(link, roster)
+
+	local pacer = Pacer.new(
+		function(channel: any, value: any)
+			out.push(channel, Outbound.SERVER, value)
+		end,
+		function()
+			return at
+		end,
+		out.hold,
+		function(channel: any)
+			out.pushHeld(channel, Outbound.SERVER)
+		end
+	)
+
+	local frame = Driver.frame({ pacer.tick }, out.flush)
+
+	local aim = outboundChannel(64, t.struct({ a = t.u8 }), { class = "intent", rate = 30 })
+	local fire = outboundChannel(65, t.struct({ a = t.u8 }), { class = "command" })
+	byId[64] = aim
+	byId[65] = fire
+
+	Observer.reset()
+
+	--[[ Inside the rate a refused value has always raised at the send. The control. ]]
+	local inRate = pcall(pacer.send, aim, { a = 999 })
+	check("inside the rate, a value the schema refuses raises at the send", not inRate)
+
+	--[[ That send took a token before it raised, so twenty-nine more empty the bucket. ]]
+	for _ = 1, 29 do
+		check("a send inside the burst goes out", pacer.send(aim, { a = 1 }))
+	end
+
+	out.flush()
+
+	local ok, failure = pcall(pacer.send, aim, { a = 999 })
+
+	check("an over-rate value the schema refuses raises at the send", not ok)
+	check(
+		"and names the value: expected a mention of 999",
+		string.find(tostring(failure), "999", 1, true) ~= nil
+	)
+	check("nothing is held for a send that raised", not select(2, pacer.held(aim)))
+	equals("nor counted as paced", Observer.diagnostics().paced[aim.qualified], nil)
+
+	check("a valid over-rate value is held", not pacer.send(aim, { a = 5 }))
+	check("the refused one behind it raises too", not pcall(pacer.send, aim, { a = 999 }))
+	equals("a refused value leaves the one held before it held", (pacer.held(aim) :: any).a, 5)
+
+	--[[ The frame the token comes back in, with a command parked for its flush. ]]
+	local before = #log
+
+	at = 1
+	out.push(fire, Outbound.SERVER, { a = 42 })
+
+	check("the frame with a token does not raise", (pcall(frame)))
+	equals("that frame's flush ran: one reliable call", #log - before, 1)
+	equals("carrying the command parked in it and the held intent", heardBy(log, nil, before + 1), "42,5")
+	check("and nothing is held any more", not select(2, pacer.held(aim)))
+
+	--[[ What is held is what was sent. The game goes on using its table. ]]
+	at = 1.001
+
+	for _ = 1, 30 do
+		pacer.send(aim, { a = 1 })
+	end
+
+	out.flush()
+
+	local reused = { a = 7 }
+
+	check("a table sent over the rate is held", not pacer.send(aim, reused))
+	reused.a = 200
+
+	before = #log
+	at = 2
+	frame()
+
+	equals("what goes out is what was sent, not what the table became", heardBy(log, nil, before + 1), "7")
+
+	byId[64] = nil
+	byId[65] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[ The two shapes `pushHeld` has to carry besides a reliable struct: a nil, where the payload is
+	     optional, and an unreliable intent, which is a batch of one sent at the tick. ]]
+	local at = 0
+	local link, log = linkOf()
+	local out = Outbound.new(link, roster)
+
+	local pacer = Pacer.new(
+		function(channel: any, value: any)
+			out.push(channel, Outbound.SERVER, value)
+		end,
+		function()
+			return at
+		end,
+		out.hold,
+		function(channel: any)
+			out.pushHeld(channel, Outbound.SERVER)
+		end
+	)
+
+	local picked = outboundChannel(66, t.optional(t.u8), { class = "intent", rate = 30 })
+	local lean =
+		outboundChannel(67, t.struct({ a = t.u8 }), { class = "intent", rate = 30, unreliable = true })
+	byId[66] = picked
+	byId[67] = lean
+
+	for _ = 1, 30 do
+		pacer.send(picked, 1)
+		pacer.send(lean, { a = 1 })
+	end
+
+	out.flush()
+
+	local before = #log
+
+	pacer.send(picked, 9)
+	check("a nil over the rate is held", not pacer.send(picked, nil))
+	check("an unreliable intent over the rate is held", not pacer.send(lean, { a = 33 }))
+	equals("and neither has left", #log - before, 0)
+
+	at = 1
+	pacer.tick()
+
+	equals("the unreliable one leaves at the tick, a call of its own", #log - before, 1)
+	check("on the unreliable remote", not log[before + 1].reliable)
+	equals("with one version byte in front of it", buffer.len(log[before + 1].packed), 1 + 2)
+
+	out.flush()
+
+	equals("and the reliable one with the flush", #log - before, 2)
+
+	table.clear(seen)
+	Batch.read(log[before + 1].packed, nil, sink)
+	equals("the unreliable packet decodes", seen[1] and seen[1].value.a, 33)
+
+	table.clear(seen)
+	Batch.read(log[before + 2].packed, nil, sink)
+	equals("the held nil is one packet", #seen, 1)
+	equals("on its channel", seen[1] and seen[1].channel, picked.qualified)
+	equals("and is the nil, not the 9 it replaced", seen[1] and seen[1].value, nil)
+
+	--[[ A held unreliable packet whose link raises is a report, not a raise out of the tick. ]]
+	local raisingLink: Link.Link = {
+		send = function()
+			error("the remote is gone")
+		end,
+
+		sendAll = function() end,
+		receive = function() end,
+	}
+
+	local lost = Outbound.new(raisingLink, roster)
+	local now = 0
+
+	local second = Pacer.new(
+		function() end,
+		function()
+			return now
+		end,
+		lost.hold,
+		function(channel: any)
+			lost.pushHeld(channel, Outbound.SERVER)
+		end
+	)
+
+	local stages: { string } = {}
+
+	Observer.reset()
+	Observer.setSink(function() end)
+	Observer.observe(function(rejection)
+		table.insert(stages, `{rejection.channel}@{rejection.stage}`)
+	end)
+
+	for _ = 1, 30 do
+		second.send(lean, { a = 1 })
+	end
+
+	second.send(lean, { a = 2 })
+	now = 1
+
+	check("a link that raises under a held packet does not raise out of the tick", (pcall(second.tick)))
+	equals("it is reported at send, under the channel", table.concat(stages, " "), `{lean.qualified}@send`)
+
+	byId[66] = nil
+	byId[67] = nil
+	Observer.setSink(nil)
+	Observer.reset()
+end
+
+do
+	--[[
+		`Driver.frame` on its own: a step that raises costs neither the steps behind it nor the flush,
+		and is still an error when the frame is over.
+
+		Confirmed to fail against the frame step as it was — the steps and then the flush, in one
+		function with no guard:
+
+			FAIL  the step behind a raise still ran: expected 1, got 0
+			FAIL  and so did the flush: expected 1, got 0
+			FAIL  both raises are in the error
+	]]
+	local ran = 0
+	local flushed = 0
+
+	local frame = Driver.frame({
+		function()
+			error("the first step broke")
+		end,
+
+		function()
+			ran += 1
+		end,
+
+		function()
+			error("and so did the third")
+		end,
+	}, function()
+		flushed += 1
+	end)
+
+	local ok, failure = pcall(frame)
+
+	check("a frame with a step that raises is still an error", not ok)
+	equals("the step behind a raise still ran", ran, 1)
+	equals("and so did the flush", flushed, 1)
+	check(
+		"both raises are in the error",
+		string.find(tostring(failure), "the first step broke", 1, true) ~= nil
+			and string.find(tostring(failure), "and so did the third", 1, true) ~= nil
+	)
+	check(
+		"with where the first was raised",
+		string.find(tostring(failure), "transport_runtime", 1, true) ~= nil
+	)
+
+	local quiet = 0
+	local calm = Driver.frame({
+		function()
+			quiet += 1
+		end,
+	}, function()
+		quiet += 10
+	end)
+
+	check("a frame in which nothing raises does not", (pcall(calm)))
+	equals("and ran its step and its flush", quiet, 11)
+end
+
 suite.passing()
 
 -- ---------------------------------------------------------------------------------------------
@@ -2945,6 +3476,451 @@ do
 
 	channel.handler = nil
 	byId[47] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[
+		The queue is one per channel for every sender, and a full one stepped over its oldest entry
+		whoever had sent it. So one client inside its declared rate owned it: alice and bob sent a
+		packet each, mallory sent a queue's worth, and the listener that attached afterwards was
+		handed 256 of mallory's and none of theirs — with both reports naming mallory, who had lost
+		nothing, and none naming the players whose packets were gone (M6 audit TRANSPORT-5).
+
+		A full queue now drops the oldest packet of the sender holding the most, and reports it
+		against that sender with that packet's bytes.
+
+		Confirmed to fail against the pre-fix ring, where this run printed:
+
+			FAIL  alice's packet is still there: expected 1, got 0
+			FAIL  and bob's: expected 1, got 0
+			FAIL  mallory paid for her own flood: expected 254, got 256
+			FAIL  what arrived first is delivered first: expected 1, got 3
+			FAIL  then the next: expected 2, got 4
+			FAIL  the drop is charged the dropped packet's bytes: expected 5, got 7
+
+		and, in the two cases below this one:
+
+			FAIL  all mallory's
+			FAIL  what is left is each sender's newest four, in arrival order: expected 6,7,8,12,13,14,15,9, got 7,8,11,12,13,14,15,9
+			FAIL  the queue held up over 333 rounds: p7 sent 9: 9 delivered and 7 reported dropped
+	]]
+	local channel = outboundChannel(48, t.struct({ a = t.u16 }), { class = "signal" })
+	local wide = outboundChannel(49, t.struct({ a = t.u16, pad = t.optional(t.u16) }), { class = "signal" })
+	byId[48] = channel
+	byId[49] = wide
+
+	local inbound = inboundOf(true, {})
+	local hog = { name = "mallory" }
+
+	type Drop = { who: any, reason: string, bytes: number }
+
+	local drops: { Drop } = {}
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "queue" then
+			table.insert(
+				drops,
+				{ who = rejection.player, reason = rejection.reason, bytes = rejection.bytes }
+			)
+		end
+	end)
+
+	Batch.writePacket(channel, { a = 1 })
+	inbound.receive(Buffer.take(), nil, alice)
+
+	Batch.writePacket(channel, { a = 2 })
+	inbound.receive(Buffer.take(), nil, bob)
+
+	--[[ A queue's worth in one batch, which a declared burst allows. ]]
+	for index = 1, 256 do
+		Batch.writePacket(channel, { a = 2 + index })
+	end
+
+	inbound.receive(Buffer.take(), nil, hog)
+
+	local got: { number } = {}
+	local from: { [any]: number } = {}
+
+	channel.handler = function(ctx: any, value: any)
+		table.insert(got, value.a)
+		from[ctx.player] = (from[ctx.player] or 0) + 1
+	end
+
+	inbound.drain(channel)
+
+	equals("the queue is still bounded", #got, 256)
+	equals("alice's packet is still there", from[alice] or 0, 1)
+	equals("and bob's", from[bob] or 0, 1)
+	equals("mallory paid for her own flood", from[hog] or 0, 254)
+	equals("what arrived first is delivered first", got[1], 1)
+	equals("then the next", got[2], 2)
+	equals("then mallory's, from the oldest she has left", got[3], 5)
+	equals("to her newest", got[256], 258)
+
+	local inOrder = true
+
+	for index = 2, #got do
+		inOrder = inOrder and got[index] > got[index - 1]
+	end
+
+	check("all of it in arrival order", inOrder)
+	equals("two packets were dropped and two reported", #drops, 2)
+	check("both against the sender who lost them", drops[1].who == hog and drops[2].who == hog)
+
+	channel.handler = nil
+
+	--[[ The report carries the packet that was dropped, not the one that arrived: a short packet
+	     dropped to make room for a longer one is charged as the short one. ]]
+	Config.configure({ limits = { queueCapacity = 2 } })
+	table.clear(drops)
+
+	for index = 1, 2 do
+		Batch.writePacket(wide, { a = index })
+		inbound.receive(Buffer.take(), nil, hog)
+	end
+
+	Batch.writePacket(wide, { a = 3, pad = 9 })
+	inbound.receive(Buffer.take(), nil, hog)
+
+	equals("one drop", #drops, 1)
+	equals("the drop is charged the dropped packet's bytes", drops[1] and drops[1].bytes, 5)
+
+	Config.reset()
+	byId[48] = nil
+	byId[49] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[
+		The rule, at a size that can be read: a sender at an even share of the queue or over it gives
+		up its own oldest; a sender under it is given a slot by whoever holds the most.
+	]]
+	Config.configure({ limits = { queueCapacity = 8 } })
+
+	local channel = outboundChannel(48, t.struct({ a = t.u8 }), { class = "signal" })
+	byId[48] = channel
+
+	local inbound = inboundOf(true, {})
+	local hog = { name = "mallory" }
+	local losers: { any } = {}
+	local reasons: { [string]: boolean } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(losers, rejection.player)
+		reasons[rejection.reason] = true
+	end)
+
+	local function send(who: any, a: number)
+		Batch.writePacket(channel, { a = a })
+		inbound.receive(Buffer.take(), nil, who)
+	end
+
+	for a = 1, 8 do
+		send(hog, a)
+	end
+
+	equals("a queue filling up reports nothing", #losers, 0)
+
+	--[[ Alice arrives at a full queue holding nothing: mallory makes room, four times. ]]
+	for a = 11, 14 do
+		send(alice, a)
+	end
+
+	equals("four packets from a sender under her share are four drops", #losers, 4)
+	check("all mallory's", losers[1] == hog and losers[2] == hog and losers[3] == hog and losers[4] == hog)
+
+	--[[ Four each is the even share of eight between two, so from here each pays for her own. ]]
+	send(alice, 15)
+	check("at her share, alice's next packet costs alice her oldest", losers[5] == alice)
+
+	send(hog, 9)
+	check("and mallory's costs mallory hers", losers[6] == hog)
+
+	local reasonCount = 0
+
+	for _ in reasons do
+		reasonCount += 1
+	end
+
+	equals("every drop is said in the same words, whoever lost and however many", reasonCount, 1)
+
+	local got: { number } = {}
+	local senders: { any } = {}
+
+	channel.handler = function(ctx: any, value: any)
+		table.insert(got, value.a)
+		table.insert(senders, ctx.player)
+	end
+
+	inbound.drain(channel)
+
+	equals(
+		"what is left is each sender's newest four, in arrival order",
+		table.concat(got, ","),
+		"6,7,8,12,13,14,15,9"
+	)
+	check(
+		"each handed over under its own sender",
+		senders[1] == hog and senders[4] == alice and senders[8] == hog
+	)
+
+	inbound.drain(channel)
+	equals("a second drain has nothing to do", #got, 8)
+
+	channel.handler = nil
+
+	--[[ A drained queue starts again: slots are reused and nobody's old share is remembered. ]]
+	table.clear(got)
+	table.clear(losers)
+
+	for a = 21, 30 do
+		send(bob, a)
+	end
+
+	equals("ten into a fresh queue of eight is two drops", #losers, 2)
+
+	channel.handler = function(_ctx: any, value: any)
+		table.insert(got, value.a)
+	end
+
+	inbound.drain(channel)
+	equals("and the newest eight", table.concat(got, ","), "23,24,25,26,27,28,29,30")
+
+	channel.handler = nil
+	Config.reset()
+	byId[48] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[
+		The same queue under everything at once, against what has to hold whatever the order: it is
+		bounded; what a listener is handed is in arrival order; a sender's surviving packets are its
+		newest; every packet is delivered, dropped with a report, or forgotten with its sender; and a
+		sender that lost a packet to the limit was left with an even share of the queue, less one.
+
+		Senders arrive, flood, leave and come back, and the listener attaches and detaches. The queue
+		is two linked lists through one set of slots, and this is what would notice a link put back
+		wrong.
+	]]
+	local CAPACITY = 12
+
+	Config.configure({ limits = { queueCapacity = CAPACITY } })
+
+	local channel = outboundChannel(48, t.struct({ a = t.u16 }), { class = "signal" })
+	byId[48] = channel
+
+	local inbound = inboundOf(true, {})
+
+	local people: { any } = {}
+
+	for index = 1, 7 do
+		people[index] = { name = `p{index}` }
+	end
+
+	--[[ Per sender, since the last drain: what it sent, in order, and how many of those were dropped
+	     with a report or went with a `forget`. ]]
+	local sent: { [any]: { number } } = {}
+	local reportedLost: { [any]: number } = {}
+	local forgotten = 0
+	local limitDrops = 0
+
+	Observer.observe(function(rejection)
+		if rejection.reason == "dropped" then
+			return
+		end
+
+		if string.find(rejection.reason, "the sender left", 1, true) then
+			return
+		end
+
+		limitDrops += 1
+		reportedLost[rejection.player] = (reportedLost[rejection.player] or 0) + 1
+	end)
+
+	local state = 12345
+
+	local function random(below: number): number
+		state = (state * 1103515245 + 12345) % 2147483648
+		return state % below + 1
+	end
+
+	local serial = 0
+	local held = 0
+	local broken: string? = nil
+
+	local function drainAndCheck()
+		local got: { number } = {}
+		local byWho: { [any]: { number } } = {}
+
+		channel.handler = function(ctx: any, value: any)
+			table.insert(got, value.a)
+
+			local mine = byWho[ctx.player]
+
+			if not mine then
+				mine = {}
+				byWho[ctx.player] = mine
+			end
+
+			table.insert(mine, value.a)
+		end
+
+		inbound.drain(channel)
+		channel.handler = nil
+
+		if #got ~= held then
+			broken = broken or `a drain handed over {#got} packets where {held} were held`
+		end
+
+		for index = 2, #got do
+			if got[index] <= got[index - 1] then
+				broken = broken or `out of arrival order at {index}: {got[index - 1]} then {got[index]}`
+			end
+		end
+
+		local present = 0
+
+		for _ in sent do
+			present += 1
+		end
+
+		for who, all in sent do
+			local mine = byWho[who] or {}
+			local lost = reportedLost[who] or 0
+
+			if #mine + lost ~= #all then
+				broken = broken or `{who.name} sent {#all}: {#mine} delivered and {lost} reported dropped`
+			end
+
+			--[[ Its newest, with nothing missing from the middle. ]]
+			for index = 1, #mine do
+				if mine[index] ~= all[#all - #mine + index] then
+					broken = broken or `{who.name} was handed something other than its newest {#mine}`
+				end
+			end
+
+			if lost > 0 and #mine < CAPACITY // present - 1 then
+				broken = broken
+					or `{who.name} lost {lost} and was left {#mine} of {CAPACITY} between {present}`
+			end
+		end
+
+		table.clear(sent)
+		table.clear(reportedLost)
+		held = 0
+	end
+
+	local rounds = 0
+
+	for _ = 1, 4000 do
+		local roll = random(100)
+
+		if roll <= 90 then
+			local who = people[random(#people)]
+			local burst = if random(10) == 1 then random(30) else 1
+
+			for _ = 1, burst do
+				serial += 1
+
+				local mine = sent[who]
+
+				if not mine then
+					mine = {}
+					sent[who] = mine
+				end
+
+				table.insert(mine, serial)
+				Batch.writePacket(channel, { a = serial % 60000 })
+				inbound.receive(Buffer.take(), nil, who)
+
+				held = math.min(held + 1, CAPACITY)
+			end
+
+			--[[ The serial wraps at what a u16 holds; drain before it does, so order is comparable. ]]
+			if serial % 60000 > 59000 then
+				drainAndCheck()
+				serial = 0
+			end
+		elseif roll <= 96 then
+			drainAndCheck()
+			rounds += 1
+		else
+			--[[ A sender leaves. What it held goes with it, and the fairness bound is about a queue
+			     nobody left, so the round is closed first. ]]
+			drainAndCheck()
+
+			local who = people[random(#people)]
+
+			serial += 1
+			Batch.writePacket(channel, { a = serial % 60000 })
+			inbound.receive(Buffer.take(), nil, who)
+			inbound.forget(who)
+			forgotten += 1
+
+			drainAndCheck()
+			rounds += 1
+		end
+	end
+
+	drainAndCheck()
+
+	check(`the queue held up over {rounds} rounds: {broken or "nothing broke"}`, broken == nil)
+	check(`and the limit was reached often enough to mean something: {limitDrops} drops`, limitDrops > 1000)
+	check("and senders left while it ran", forgotten > 50)
+
+	Config.reset()
+	byId[48] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[ On a client the sender is the server, which is nil: queued under a key of its own, and
+	     handed back to the handler and to a report as the nil it is. ]]
+	Config.configure({ limits = { queueCapacity = 3 } })
+
+	local channel = outboundChannel(48, t.struct({ a = t.u8 }), { class = "event" })
+	byId[48] = channel
+
+	local inbound = inboundOf(false, {})
+	local named: { any } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(named, rejection.player or "nobody")
+	end)
+
+	for a = 1, 5 do
+		Batch.writePacket(channel, { a = a })
+		inbound.receive(Buffer.take(), nil, nil)
+	end
+
+	local got: { number } = {}
+	local extra = 0
+
+	channel.handler = function(value: any, ...: any)
+		table.insert(got, value.a)
+		extra += select("#", ...)
+	end
+
+	inbound.drain(channel)
+
+	equals("a client's queue keeps the newest", table.concat(got, ","), "3,4,5")
+	equals("the handler is handed the payload alone", extra, 0)
+	equals("and the two drops name no player", table.concat(named, ","), "nobody,nobody")
+
+	channel.handler = nil
+	Config.reset()
+	byId[48] = nil
 	Observer.reset()
 end
 

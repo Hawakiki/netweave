@@ -81,6 +81,7 @@ bench/                        the benchmark harness, with its own project file
   crossover.luau              where a diff loses to a resend, in bytes, on the real writer
   resync.luau                 what D-18's reader rule costs in asks, resends and bytes, on the real tick
   pace.luau                   the client pacer against the server's bucket
+  queue.luau                  what the listener-less queue holds in memory, per sender and full
   vendor/                     the three competitors, pinned and committed — README.md says which are
                               generated output and which is a source copy, and each carries its
                               upstream MIT licence (§8)
@@ -328,6 +329,7 @@ lune run bench/residue        # the optimisation residue M4 found, one rung per 
 lune run bench/crossover      # where a diff loses to a resend, in bytes, on the real writer
 lune run bench/resync         # what D-18's reader rule costs in asks, resends and bytes; two of its three columns are quoted
 lune run bench/fused          # which route each struct shape takes, and that both write the same bytes
+lune run bench/queue          # the listener-less queue's memory: one packet, full from one sender, one from each
 stylua --check src tests analyze.luau bench spike
 selene src tests
 ```

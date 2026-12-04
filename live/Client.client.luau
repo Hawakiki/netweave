@@ -11,6 +11,10 @@
 
 	`paced` is `nw.diagnostics().paced` for the hover channel: how many sends the client held back to
 	the declared rate rather than putting on the wire.
+
+	And, for the skew probe (`live/Net.luau`, three players; not yet run):
+
+		[live client]     skew: on the server's build; tell handed 690 (0 of them not 200)
 ]]
 
 local Players = game:GetService("Players")
@@ -21,7 +25,34 @@ local nw = require(ReplicatedStorage.netweave.src.netweave)
 local Live = require(ReplicatedStorage.LiveNet)
 
 local live = Live.ns
+local skew = Live.skew
 local me = Players.LocalPlayer
+
+--[[
+	The skew probe's first half, and the first thing this client sends: thirty-two unreliable
+	packets in one frame. The first of them is what makes netweave fire the hello — unless a batch
+	from the server got here first and did — so these are fired directly behind it, on the other
+	remote, which is the race being measured. Before any listener is attached and before anything
+	can yield, so that nothing else is this client's first send.
+
+	The two builds write the same field one byte wide; the values are chosen so the server can tell
+	a packet that reached its handler from the stale build (an `i8` from -99 up reads as a `u8` from
+	157) from an honest one (from 101).
+]]
+for index = 1, 32 do
+	skew.client.early:send({ n = if Live.stale then index - 100 else index + 100 })
+end
+
+local told = 0
+local toldWrong = 0
+
+skew.client.tell:listen(function(value: any)
+	told += 1
+
+	if value.n ~= 200 then
+		toldWrong += 1
+	end
+end)
 
 local REPORT_EVERY = 5
 
@@ -159,6 +190,12 @@ task.spawn(function()
 		print(
 			`[live client]     beside {besideGot}, carried {carriedGot} of {REPORT_EVERY} `
 				.. `({carriedWrong} holding the wrong Part; {missingInstances} missing instance refusals)`
+		)
+
+		--[[ Totals, not per window: the server tells for a client's first three seconds only. ]]
+		print(
+			`[live client]     skew: {if Live.stale then "ON THE STALE BUILD" else "on the server's build"}; `
+				.. `tell handed {told} ({toldWrong} of them not 200)`
 		)
 
 		besideGot, carriedGot, carriedWrong, missingInstances = 0, 0, 0, 0
