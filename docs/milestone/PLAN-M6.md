@@ -316,10 +316,11 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
       cap struck
 - [x] Contract headers (D-15): codec and types, transport, replication and api — three workers —
       `3342d7d` (the rule), `4d0579a`, `aced360`, `c9874c5`
-- [ ] The security audit against `audit/m6-snapshot` (`88e0252`): six auditors, ~~three~~ four verifiers
+- [x] The security audit against `audit/m6-snapshot` (`88e0252`): six auditors, ~~three~~ four verifiers
       that see only the claims, then `docs/SECURITY-REPORT-M6.md` and its tracker here. The fourth took
-      twelve claims the contract-header workers noticed (`DOC-1`…`DOC-12`). Audited and verified; the
-      report is being drafted. Its outputs are kept outside the tree, at `../netweave-audit-m6/`
+      twelve claims the contract-header workers noticed (`DOC-1`…`DOC-12`). Report: `830e1a2`,
+      54 findings (심각 1, 중대 6, 위험 4, 경고 30, 미미 13); its outputs are kept outside the tree, at
+      `../netweave-audit-m6/`
 - [ ] Audit fixes, phase 1 — the findings rated 심각, 중대 or 위험 after verification, four workers:
   - [ ] the read path: an observer that yields (D-16); a nil intent; an agreeing hello re-arming the
         hello and digest bound
