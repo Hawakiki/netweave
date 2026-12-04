@@ -144,6 +144,20 @@ local declared = Namespace.declare("f", {
 		data = t.map(t.enum({ red = true, green = true, blue = true }), t.u8),
 		rate = 100000,
 	}),
+	--[[ Containers with a **minimum**, which the corpus did not carry until the M6 audit found the
+	     one above could not see a table arriving under it (TYPES-5, CODEC-2): with no minimum there
+	     is no count a repeated key can fold beneath, so invariant 2 had nothing to catch. A ranged
+	     map, an exact set, and a map whose values are optional — the second way a table comes up
+	     short, an entry whose value reads as nil. Keys are drawn from eight values so that a
+	     flipped bit lands on a key the packet already holds about as often as not. ]]
+	slotted = nw.signal({ data = t.map(t.u8(0, 7), t.u8, 2, 6), rate = 100000 }),
+	tagged = nw.signal({
+		data = t.struct({
+			tags = t.set(t.u8(0, 7), 3),
+			notes = t.map(t.u8(0, 7), t.optional(t.u8), 1, 4),
+		}),
+		rate = 100000,
+	}),
 	asked = nw.query({
 		args = t.struct({ n = t.u8 }),
 		returns = t.struct({ v = t.u8 }),
@@ -162,6 +176,9 @@ local declared = Namespace.declare("f", {
 			flag = t.boolean,
 			maybe = t.optional(t.u16),
 			pos = t.struct({ x = t.u8, y = t.u8 }),
+			--[[ A set with a minimum, read through `Serdes.nodeCodec`: the replicated reader takes
+			     a container as one leaf, so this is the same reader on the other route to it. ]]
+			tags = t.set(t.u8(0, 7), 2, 4),
 		}),
 		audience = nw.audience.everyone,
 		store = nw.store.of({}),
@@ -182,6 +199,34 @@ local Quantised = declared.channels.quantised
 local Wide = declared.channels.wide
 local Constrained = declared.channels.constrained
 local Keyed = declared.channels.keyed
+local Slotted = declared.channels.slotted
+local Tagged = declared.channels.tagged
+
+--[[ `count` distinct keys out of 0..7, each mapped by `value`. Distinct because a table is: the
+     repeats this corpus is after are the ones a mutation makes, not ones the sender wrote. ]]
+local function drawn(count: number, value: () -> any): { [number]: any }
+	local out: { [number]: any } = {}
+	local held = 0
+
+	while held < count do
+		local key = math.random(0, 7)
+
+		if out[key] == nil then
+			out[key] = value()
+			held += 1
+		end
+	end
+
+	return out
+end
+
+local function member(): any
+	return true
+end
+
+local function byte(): any
+	return math.random(0, 255)
+end
 
 --[[ A stand-in that answers `:IsA`, which is the only thing the instance reader asks of one and
      therefore the only thing a stand-in has to be (`tests/harness.luau`). ]]
@@ -284,6 +329,18 @@ local shapes: { Shape } = {
 			end
 
 			return out
+		end,
+	},
+	{
+		channel = Slotted,
+		make = function()
+			return drawn(math.random(2, 6), byte)
+		end,
+	},
+	{
+		channel = Tagged,
+		make = function()
+			return { tags = drawn(3, member), notes = drawn(math.random(1, 4), byte) }
 		end,
 	},
 }
@@ -918,6 +975,7 @@ local function fresh(): any
 		flag = math.random() < 0.5,
 		maybe = if math.random() < 0.5 then math.random(0, 65535) else nil,
 		pos = { x = math.random(0, 255), y = math.random(0, 255) },
+		tags = drawn(math.random(2, 4), member),
 	}
 end
 
@@ -927,9 +985,11 @@ local function moved(old: any): any
 	local next_ = table.clone(old)
 	next_.pos = table.clone(old.pos)
 
-	local pick = math.random(1, 4)
+	local pick = math.random(1, 5)
 
-	if pick == 1 then
+	if pick == 5 then
+		next_.tags = drawn(math.random(2, 4), member)
+	elseif pick == 1 then
 		next_.n = math.random(0, 255)
 	elseif pick == 2 then
 		next_.flag = not old.flag
@@ -989,7 +1049,12 @@ local healthy = (function(): Sample
 	Buffer.take()
 	Buffer.load(nil)
 
-	Batch.writeChange(Mirrored, 9000, nil, { n = 1, flag = true, maybe = 2, pos = { x = 3, y = 4 } })
+	Batch.writeChange(
+		Mirrored,
+		9000,
+		nil,
+		{ n = 1, flag = true, maybe = 2, pos = { x = 3, y = 4 }, tags = { [1] = true, [2] = true } }
+	)
 
 	local packed, instances = takeAsWire()
 	return { packed = packed, instances = instances }

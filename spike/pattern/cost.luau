@@ -83,3 +83,74 @@ print(string.format(
 		anchored("(.*)@(.*)%.(.*)", string.rep("@", 40))
 	end)
 ))
+
+--[[
+	The M6 audit's half (CODEC-3), added 2026-12-04. The rule above counted `*`, `+` and `-` and
+	called `?` bounded; an optional item is tried with its byte and without, so n of them are 2^n
+	attempts on a value that fails at its last byte. And `%b`, which the rule called linear, scans
+	to the end of the value every time the matcher reaches it. The first table is the curve; the
+	second is the boundary the corrected rule allows — `max^k * 2^q <= 2^16`, with a `%b` counted
+	as one more factor of `max` at the place it stands.
+]]
+print("== optional items: ms per match on n-1 letters and a '!' (n = 3)")
+
+for _, items in { 12, 16, 20, 24 } do
+	print(string.format(
+		"%6d x %%w?  %14s",
+		items,
+		ms(3, function()
+			anchored(string.rep("%w?", items), string.rep("a", items - 1) .. "!")
+		end)
+	))
+end
+
+print("== %b behind one unbounded item: ms per match on n open brackets (n = 3)")
+
+for _, size in { 256, 4096, 16384 } do
+	print(string.format(
+		"%6d B   .-%%b() %14s",
+		size,
+		ms(3, function()
+			anchored(".-%b()", string.rep("(", size))
+		end)
+	))
+end
+
+print("== does t.string accept them?")
+
+for _, case in
+	{
+		{ max = 40, pattern = string.rep("%w?", 24), label = "24 x %w? at 40" },
+		{ max = 65535, pattern = ".-%b()", label = ".-%b() at 65535" },
+	}
+do
+	local admitted = pcall(function()
+		return t.string(0, case.max, { pattern = case.pattern })
+	end)
+
+	print(string.format("%-18s %s", case.label, if admitted then "accepted" else "refused"))
+end
+
+print("== the boundary the corrected rule allows, ms per match (n = 5)")
+
+for _, case in
+	{
+		{ label = "16 x %w? at 40", pattern = string.rep("%w?", 16), value = string.rep("a", 39) .. "!" },
+		{
+			label = "%w* and 8 x %w? at 256",
+			pattern = "%w*" .. string.rep("%w?", 8),
+			value = string.rep("a", 255) .. "!",
+		},
+		{ label = "%a+%a? at 32768", pattern = "%a+%a?", value = string.rep("a", 32767) .. "!" },
+		{ label = ".-%b() at 256", pattern = ".-%b()", value = string.rep("(", 256) },
+		{ label = "[%w_]+ at 65535", pattern = "[%w_]+", value = string.rep("a", 65534) .. "!" },
+	}
+do
+	print(string.format(
+		"%-24s %14s",
+		case.label,
+		ms(5, function()
+			anchored(case.pattern, case.value)
+		end)
+	))
+end

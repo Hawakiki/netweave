@@ -534,7 +534,14 @@ The kinds added in M4 phase 8, each measured in `tests/serdes_runtime.luau`:
   * **componented vectors** — `t.vector3(component)` is three component nodes in x, y, z order,
     each a number node laid out by the rules above, so a `t.vector3(t.i16(-2048, 2048))` is six
     bytes and a quantised direction is three. `unit` is checked on read with a tolerance derived
-    from the step.
+    from the step. Since the M6 audit (DOC-2) the writer asks the same question before it writes —
+    of the vector as its steps will carry it — and refuses a bare vector or cframe component that
+    is not a finite `f32`. No byte moved: every value a writer still accepts is written as it was,
+    and what it now refuses is what a reader refused.
+    A `color3` is three bytes, each channel times 255, rounded and **clamped to 0..255**: a channel
+    above 1 is a legal `Color3` (an overbright light) and arrives as 1, a lossy encoding like a
+    quantised number's and not a refusal — a reader refuses no byte of a `color3`. The one channel
+    a writer refuses, since the same audit, is NaN, which no byte means and which was stored as 0.
   * **string constraints** — `utf8` and `pattern` write nothing; they refuse on both sides and
     reach the hash.
 
@@ -556,6 +563,13 @@ The kinds added in `PLAN-M5` phase 5, each measured the same way:
     declared one, which the reader refuses a claim past and the ceiling is derived from. It is
     hash-visible and **not wire-visible**: it never narrows the count's storage, so
     `map(boolean, V)` still writes two count bytes, and only a declared range changes them.
+  * **a minimum held against the entries, not only the count** (M6 audit, TYPES-5 and CODEC-2) —
+    a reader builds the table by assignment, so a key that appears twice is one entry (the later
+    pair wins) and an entry whose value reads as nil is none. A reader refuses a map or set that
+    then holds fewer entries than `min`. Nothing on the wire changed and the hash does not move;
+    a writer cannot repeat a key it holds once, so the packets this refuses are a hostile peer's
+    — and one honest one: two keys that are distinct to the sender and equal on the wire (an `f32`
+    rounding, one quantised step), under a declared minimum the fold takes the table beneath.
   * **`optional(inner, default)`** — the same presence bit as a plain optional, and the same bytes
     when the bit is set. A clear bit reads as the default, and the writer clears the bit for the
     default as well as for nil, so the default is never on the wire. It reaches the hash with its

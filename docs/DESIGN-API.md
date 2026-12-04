@@ -126,7 +126,7 @@ Everything else on the surface:
 | `nw.observe(fn)` | every rejection, with its stage | ~~attaching one replaces the default console output~~ attaching one adds to the console output and does not replace it (§9.1); it does not make refusals stop |
 | `nw.configure(settings)` | severities per rule, and numeric limits | a severity governs output and never enforcement |
 | `nw.protocol()` / `nw.signature()` | what both peers must agree on, and the text it is hashed from | a mismatched peer is refused at stage `protocol` |
-| `nw.validate(schema, value)` | check a value you already hold | the escape hatch that produces `Trusted<T>` without a wire; it decides by running the encoder, so it is exactly as strict as the encoder is |
+| `nw.validate(schema, value)` | check a value you already hold | the escape hatch that produces `Trusted<T>` without a wire; it decides by running the encoder, so it is exactly as strict as the encoder is — which since the M6 audit includes what the decoder refuses of a bare vector, a direction and a `CFrame` (a NaN, an infinity, a length off 1), and a NaN `Color3` channel; a finite channel outside 0..1 is clamped, not refused |
 | `nw.diagnostics()` | every refusal since the counters were reset, by channel and stage | frozen on read; a rule set to `"off"` still counts |
 
 ### One worked example
@@ -286,6 +286,17 @@ for `t.boolean`, one per variant for an enum, `max - min + 1` for a whole-number
 bound wins, and it is one number in three places: the writer refuses a table past it, the reader
 refuses a claimed count past it before reading an entry, and the ceiling is derived from it. A
 minimum the key cannot reach is refused at declaration, since no table could satisfy it.
+
+**And a third time, on the table rather than on the count** (M6 audit, TYPES-5 and CODEC-2). Both
+bounds above are held against the number a peer wrote. The table is built by assignment, so a key
+sent twice is one entry and an entry whose optional value is absent is none: `01 05 01 06` on
+`t.map(t.u8, t.u8, 2)` claimed two entries and handed a `command` handler one, as `Trusted<T>`, in a
+table `nw.validate` refuses. The reader now counts the entries it stored and refuses a table under the
+declared minimum, in fixed words. A repeated key that leaves the table inside its range is still
+folded, the later pair winning, because an honest sender can repeat one — two float or quantised keys
+that share a level, the line below — and that has a cost worth knowing: with such keys *and* a
+minimum, a table the writer accepted can arrive one short and be refused. Key by something exact
+where the count matters.
 
 The declared range also narrows the count on the wire, as an array's does. The key's bound does
 not: `t.map(t.boolean, V)` keeps the two count bytes it always wrote, so no declaration changed its

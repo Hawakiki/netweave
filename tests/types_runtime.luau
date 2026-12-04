@@ -319,9 +319,162 @@ check("one unbounded item is linear, at any length", (pcall(function()
 	t.string(0, 65535, { pattern = "[%w_]+" })
 end)))
 
-check("and `?` is bounded", (pcall(function()
+--[[ ~~"and `?` is bounded"~~ — the name this check had, and the premise the M6 audit broke
+     (CODEC-3). It still passes, for the reason below rather than that one: six optional items are
+     2^6 ways through, whatever the length. ]]
+check("six optional items are sixty-four ways, at any length", (pcall(function()
 	t.string(0, 65535, { pattern = "a?b?c?d?e?f?" })
 end)))
+
+--[[
+	An optional item is a choice, and the rule counts it (M6 audit, CODEC-3).
+
+	The matcher tries `x?` with its character and then without, so n of them over a value that
+	fails at its last byte are 2^n attempts: twenty-four `%w?` on a 24-byte string was measured at
+	0.25 to 0.39 seconds for one packet. The rule above counted `*`, `+` and `-` and nothing else,
+	so that pattern had no unbounded items and passed at any maximum — and the refusal for too many
+	`*` told its reader to write `[%w]?[%w]?` instead. The product is `max^k * 2^q` now.
+]]
+local function refusal(body: () -> ()): string
+	local ok, message = pcall(body)
+
+	return if ok then "" else tostring(message)
+end
+
+local auditors = refusal(function()
+	t.string(0, 40, { pattern = string.rep("%w?", 24) })
+end)
+
+check("twenty-four optional items are refused at declaration", auditors ~= "")
+check("and the refusal says what it counted", string.find(auditors, "2^24", 1, true) ~= nil)
+check("and names the fix: the length, and one class", string.find(auditors, 'charset = "%w"', 1, true) ~= nil)
+
+check("sixteen optional items are the budget exactly", (pcall(function()
+	t.string(0, 40, { pattern = string.rep("%w?", 16) })
+end)))
+
+rejects("and seventeen are over it", function()
+	t.string(0, 40, { pattern = string.rep("%w?", 17) })
+end)
+
+--[[ Both kinds in one pattern multiply: 256 lengths for the `*`, and two for each `?`. ]]
+check("one unbounded item and eight optional ones at 256", (pcall(function()
+	t.string(0, 256, { pattern = "%w*" .. string.rep("%w?", 8) })
+end)))
+
+rejects("and a ninth optional one", function()
+	t.string(0, 256, { pattern = "%w*" .. string.rep("%w?", 9) })
+end)
+
+rejects("one unbounded item is no longer free once an optional one follows it", function()
+	t.string(0, 65535, { pattern = "%a+%d?" })
+end)
+
+check("and half the length pays for it", (pcall(function()
+	t.string(0, 32768, { pattern = "%a+%d?" })
+end)))
+
+check("the docstring's own example is far inside the budget", (pcall(function()
+	t.string(1, 20, { pattern = "%a+%d?" })
+end)))
+
+--[[
+	`%b` is a scan to the end of the value, made again each time the matcher arrives at it. Behind
+	an unbounded item that is once per length the item tried: `.-%b()` over 65,535 open brackets
+	was measured at two seconds, under the rule that called one unbounded item linear at any
+	length. Found while fixing the above, and the same premise — a construct the count left out.
+]]
+rejects("a %b behind an unbounded item, at the default maximum", function()
+	t.string(0, 65535, { pattern = ".-%b()" })
+end)
+
+check("the same pattern on a short field", (pcall(function()
+	t.string(0, 256, { pattern = ".-%b()" })
+end)))
+
+rejects("and one byte over", function()
+	t.string(0, 257, { pattern = ".-%b()" })
+end)
+
+check("a %b the matcher reaches once is a single pass", (pcall(function()
+	t.string(0, 65535, { pattern = "%b()" })
+end)))
+
+check("so is one in front of the unbounded item", (pcall(function()
+	t.string(0, 65535, { pattern = "%b()%w*" })
+end)))
+
+--[[ Over one byte an unbounded item takes that byte or does not, which is an optional item. It
+     counts as one: `1^k` is 1 for any k, and two hundred `a*` on a one-byte field were accepted —
+     cheap, and past the 200 levels Luau's matcher recurses before it raises "pattern too
+     complex", on the receive path, on a peer's byte. ]]
+rejects("seventeen unbounded items over a single byte", function()
+	t.string(0, 1, { pattern = string.rep("a*", 17) })
+end)
+
+check("sixteen are the budget, as sixteen optional ones are", (pcall(function()
+	t.string(0, 1, { pattern = string.rep("a*", 16) })
+end)))
+
+--[[
+	No refusal recommends a spelling the rule refuses. Every way of going over the budget is asked
+	for its message, and the two spellings the message offers are declared at the longest length
+	there is. The old message's `[%w]?[%w]?` is looked for by name.
+]]
+for _, over in
+	{
+		{ max = 40, pattern = string.rep("%w?", 24) },
+		{ max = 65535, pattern = "(.*)x(.*)y" },
+		{ max = 256, pattern = "%w*" .. string.rep("%w?", 9) },
+		{ max = 65535, pattern = ".-%b()" },
+		{ max = 1, pattern = string.rep("a*", 17) },
+	}
+do
+	local message = refusal(function()
+		t.string(0, over.max, { pattern = over.pattern })
+	end)
+
+	check(`"{over.pattern}" at {over.max} is refused`, message ~= "")
+	check("its refusal does not recommend optional items", string.find(message, "]?", 1, true) == nil)
+	check("and offers the charset", string.find(message, 'charset = "%w"', 1, true) ~= nil)
+	check("and the single repetition", string.find(message, '"%a%d*"', 1, true) ~= nil)
+end
+
+check("the charset it offers is accepted at any length", (pcall(function()
+	t.string(0, 65535, { charset = "%w" })
+end)))
+
+check("and so is the pattern it offers", (pcall(function()
+	t.string(0, 65535, { pattern = "%a%d*" })
+end)))
+
+--[[ The length the message tells its reader to lower the maximum to is one the rule accepts, and
+     one more is not — a number in a refusal that is itself refused sends its reader round twice. ]]
+for _, stated in
+	{
+		{ pattern = "(.*)x(.*)y", length = 256 },
+		{ pattern = "(.*)@(.*)%.(.*)", length = 40 },
+		{ pattern = "%w*%w*%w*%w*", length = 16 },
+		{ pattern = "%a+%d?", length = 32768 },
+		{ pattern = "%w*" .. string.rep("%w?", 9), length = 128 },
+		{ pattern = ".-%b()", length = 256 },
+	}
+do
+	local message = refusal(function()
+		t.string(0, 65535, { pattern = stated.pattern })
+	end)
+
+	check(
+		`"{stated.pattern}" is told {stated.length}`,
+		string.find(message, `Lower the maximum to {stated.length} or fewer`, 1, true) ~= nil
+	)
+	check("which is accepted", (pcall(function()
+		t.string(0, stated.length, { pattern = stated.pattern })
+	end)))
+	rejects("and one more is not", function()
+		t.string(0, stated.length + 1, { pattern = stated.pattern })
+	end)
+end
 
 --[[
 	The set. `charset` is the option that cannot be refused for cost: it is stored as the pattern

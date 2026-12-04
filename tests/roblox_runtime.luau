@@ -536,6 +536,139 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- The writers refuse what the readers refuse
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		M6 audit, DOC-2 (the codec half of REPL-2; M4 report finding 23, left open for the bare
+		datatypes). The hostile bytes above are refused by the readers, and until that audit the
+		writers produced exactly those bytes when game code handed them the value: a NaN, an
+		infinity, a "direction" 400 long, and a colour with a NaN channel went out through
+		`check`, `nw.validate` and `:send` without a word.
+
+		`tests/serdes_runtime.luau` carries the full set and runs here too, against these same
+		engine datatypes. This section is what only the engine can say: that its `Vector3`, `CFrame`
+		and `Color3` hold the bad values in the first place — lune's library will not build a
+		`CFrame` with a NaN rotation, and nothing but Roblox knows whether a `Color3` keeps a
+		channel of 2 or a NaN — and that a value read off the wire is one the writer takes back.
+	]]
+	local NAN = 0 / 0
+
+	local function refused(name: string, descriptor: any, value: any, fragment: string)
+		local message = Serdes.fromSchema(descriptor).check(value)
+
+		if message == nil then
+			fail(`{name}: the writer accepted a value the reader refuses`)
+		elseif not string.find(message, fragment, 1, true) then
+			fail(`{name}: "{message}" does not say "{fragment}"`)
+		end
+	end
+
+	refused("a vector3 holding NaN", t.vector3, Vector3.new(NAN, 1, 2), "not finite")
+	refused("a vector3 holding an infinity", t.vector3, Vector3.new(1, math.huge, 2), "not finite")
+	refused("a vector2 holding NaN", t.vector2, Vector2.new(1, NAN), "not finite")
+	refused("a direction 400 long", t.unitVector3, Vector3.new(400, 0, 0), "length 400")
+	refused("the zero vector as a direction", t.unitVector3, Vector3.zero, "length 0")
+	--[[ What an idle character's facing becomes: the Unit of nothing. ]]
+	refused("the Unit of the zero vector", t.unitVector3, Vector3.new(0, 0, 0).Unit, "not finite")
+	refused("a cframe at NaN", t.cframe, CFrame.new(NAN, 2, 3), "not finite")
+	refused(
+		"a quantised direction that is not one",
+		t.unitVector3(t.quantized(-1, 1, 2 / 254)),
+		Vector3.new(1, 1, 1),
+		"length"
+	)
+
+	--[[ A rotation matrix holding NaN, which the twelve-number constructor is expected to keep. If
+	     the engine ever cleans it, there is nothing to refuse and this says so rather than passing
+	     on a value that was never bad. ]]
+	local spun = CFrame.new(1, 2, 3, NAN, 0, 0, 0, 1, 0, 0, 0, 1)
+	local axis, angle = spun:ToAxisAngle()
+
+	if axis.X * angle ~= axis.X * angle or angle ~= angle then
+		refused("a cframe whose rotation is NaN", t.cframe, spun, "not finite")
+		refused("and its compact spelling", t.cframe(t.i16(-2048, 2048)), spun, "not finite")
+	else
+		print(
+			"        note: CFrame.new kept no NaN in a rotation, so the NaN-rotation writer cases were not asserted"
+		)
+	end
+
+	--[[
+		A colour past the scale is not refused: it is clamped, on whichever side of the wire the
+		engine or the writer does it. An overbright `Color3` is legal and used — a light, neon —
+		and three bytes carry the nearest colour they can, so a game that sends `Color3.new(2, 0, 0)`
+		gets pure red, as it did before the audit. Built through a function because selene reads
+		such a literal in `Color3.new` as a mistake.
+	]]
+	local function colour(r: number, g: number, b: number): Color3
+		return Color3.new(r, g, b)
+	end
+
+	local function clamps(name: string, sent: Color3, expected: Color3)
+		equals(`{name}: check takes it`, Serdes.fromSchema(t.color3).check(sent), nil)
+
+		local value, failure = roundTrip(t.color3, sent)
+		equals(`{name}: decodes`, failure, nil)
+		equals(`{name}: arrives clamped`, value, expected)
+	end
+
+	clamps("an overbright red", colour(2, 0, 0), Color3.fromRGB(255, 0, 0))
+	clamps("a channel of 1.2", colour(1.2, 0.5, 0), Color3.fromRGB(255, 128, 0))
+	clamps("a channel under zero", colour(0, -0.5, 1), Color3.fromRGB(0, 0, 255))
+
+	--[[ NaN is the one channel refused, and it has to reach the writer as a NaN to be: if the
+	     engine's constructor ever cleans it, there is nothing to refuse and this says so. ]]
+	local coloured = t.struct({ tint = t.color3 })
+
+	for index, stained in { colour(NAN, 0, 0), colour(0, NAN, 0), colour(0, 0, NAN) } do
+		if stained.R == stained.R and stained.G == stained.G and stained.B == stained.B then
+			print(
+				`        note: Color3.new kept no NaN in channel {index}, so its writer case was not asserted`
+			)
+		else
+			refused(`a NaN in channel {index}`, t.color3, stained, "channel that is NaN")
+			refused(
+				`and in a field, channel {index}`,
+				coloured,
+				{ tint = stained },
+				'field "tint" holds a color3'
+			)
+		end
+	end
+
+	--[[
+		The other direction of "the same line": whatever a reader hands back, the writer takes. A
+		quantised direction arrives up to a step off the unit sphere, and a relay sends it on as it
+		arrived — so every direction read here is written again, and none may be refused.
+	]]
+	local compact = Serdes.fromSchema(t.unitVector3(t.quantized(-1, 1, 2 / 254)))
+	local turnedAway = 0
+	local random = Random.new(20261204)
+
+	for _ = 1, 2000 do
+		local direction = random:NextUnitVector()
+		local arrived, failure = roundTrip(t.unitVector3(t.quantized(-1, 1, 2 / 254)), direction)
+
+		if failure ~= nil or compact.check(arrived) ~= nil then
+			turnedAway += 1
+		end
+	end
+
+	equals("quantised directions the writer refuses to send on after reading them", turnedAway, 0)
+
+	--[[ And the values the round trips above send are still sent: the checks cost an honest value
+	     nothing. ]]
+	local _, plain = roundTrip(t.vector3, Vector3.new(1e30, -1e30, 0))
+	equals("a large finite vector3 is written and read", plain, nil)
+	local _, facing = roundTrip(t.unitVector3, Vector3.new(3, 4, 0).Unit)
+	equals("a Unit is written and read", facing, nil)
+	local _, tinted = roundTrip(t.color3, Color3.new(1, 0, 0.5))
+	equals("a colour on the scale is written and read", tinted, nil)
+end
+
+-- ---------------------------------------------------------------------------------------------
 -- The datatypes in a schema together
 -- ---------------------------------------------------------------------------------------------
 

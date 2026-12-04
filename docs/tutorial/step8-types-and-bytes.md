@@ -106,9 +106,15 @@ holds two entries, a map keyed by an enum one per variant, `t.set(t.u8(1, 10))` 
 is derived from that and a peer claiming more is refused, whether or not you wrote a range. `utf8`, `charset` and `pattern` write nothing and refuse on both sides.
 A `charset` is what goes between the brackets of a Lua character class, and it is the option to
 reach for first: one class, one repetition, so the check is linear in the string whatever a client
-sends. A `pattern` says more, and is refused at declaration when its worst case is unbounded —
+sends. A `pattern` says more, and is refused at declaration when its worst case is ~~unbounded~~
+more than a packet may cost —
 `"(.*)@(.*)%.(.*)"` against a 65,535 byte string is a way for a client to spend the server's
-frame — and accepted when the number of steps it can take is bounded by the string's own length.
+frame — ~~and accepted when the number of steps it can take is bounded by the string's own
+length~~ and the cost is counted from the pattern: every `*`, `+` or `-` multiplies it by the
+maximum length, every `?` doubles it, and 65,536 is the limit. So `%a+%d?` is fine at twenty bytes,
+two `.*` need a maximum of 256 or less, and twenty-four `%w?` in a row are refused at any length —
+they are sixteen million attempts on a 24-byte string, where `t.string(0, 24, { charset = "%w" })`
+says the same thing in one pass. Say "up to n" with the length, not with the pattern.
 
 ## Roblox datatypes
 
@@ -131,6 +137,16 @@ knows applies per axis. A direction is where the exploit lives — a handler tha
 vector and multiplies by its own range gets an arbitrary displacement out of a magnitude of 400 —
 so `t.unitVector3` refuses a magnitude that is not one, and the quantised spelling widens the
 tolerance by exactly what its step can introduce and no more.
+
+The sender is held to what the receiver refuses. A NaN or an infinity in a vector or a `CFrame`, and
+a "direction" that is not one — the zero vector, or the NaN its `.Unit` is — raise at the `:send`
+that passed them, naming the field:
+`field "aim" holds a vector3 of length 0 where t.unitVector3 declares a direction`. Written and
+refused on arrival, the same value is a report on every client and nothing at the line that made it.
+
+A colour is the exception that is not one. Its three bytes hold 0..1, so a channel outside that is
+clamped — `Color3.new(2, 0, 0)`, an overbright red, arrives as `(1, 0, 0)` — because no receiver
+refuses a colour and losing the excess is what three bytes cost. Only a NaN channel raises.
 
 Instances write nothing to the buffer; they travel beside it in a sidecar the engine replicates,
 and an instance the receiving client cannot see arrives as `nil`, which the reader refuses as a
@@ -163,7 +179,8 @@ in the batch still arrives (Step 5, guarantees G4 and G5):
 - a number outside its declared range, a `NaN` or an infinity in any float, a whole-number type
   carrying a fraction;
 - a string that is not UTF-8 when `utf8` was declared, or that does not match `pattern`, or whose
-  length is outside its bound; an array or map whose count is outside its bound;
+  length is outside its bound; an array or map whose count is outside its bound, and a map or set
+  that holds fewer entries than its minimum once a repeated key has been folded into one;
 - an enum or union tag that names no variant, including the spare values a non-power-of-two tag
   has room for;
 - a unit vector that is not unit, a position outside its component range, a `CFrame` carrying

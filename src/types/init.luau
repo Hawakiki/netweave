@@ -664,9 +664,10 @@ export type TextOptions = {
 	```
 
 	:::note
-	A `pattern` with more than one unbounded item (`*`, `+`, `-`) is refused past a length the
-	matcher can afford, because the matcher backtracks and a peer chooses the bytes. A `charset` is
-	one class and one repetition, so it is never refused for cost.
+	A `pattern` is refused past what the matcher can afford, because the matcher backtracks and a
+	peer chooses the bytes: every unbounded item (`*`, `+`, `-`) multiplies the cost by the
+	maximum length and every optional one (`?`) doubles it, and 65,536 is the most a declaration
+	may reach. A `charset` is one class and one repetition, so it is never refused for cost.
 	:::
 
 	:::caution
@@ -674,7 +675,8 @@ export type TextOptions = {
 	options it cannot honour, each as `[netweave] t.string …`: options that are not a table, an
 	option other than `utf8`, `pattern` and `charset`, a value of the wrong type, `charset` and
 	`pattern` together, an empty one, a charset that is not a character class, a pattern with its
-	own `^` or `$` anchor, and a pattern that is not well formed or uses a back-reference.
+	own `^` or `$` anchor, a pattern that is not well formed or uses a back-reference, and a
+	pattern whose worst case costs more than the note above allows.
 	:::
 ]=]
 export type Text = Type<string> & ((min: number, max: number, options: TextOptions?) -> Type<string>)
@@ -907,15 +909,100 @@ table.freeze(TEXT_OPTIONS)
 	two items at 256 bytes), which a `rate` can budget; the default `max` of 65,535 with two items
 	is 4 × 10^9 steps, 25 seconds, which nothing can. So two unbounded items allow a `max` of 256,
 	three allow 40, four allow 16, and one is linear at any length.
+
+	~~`?` is bounded, so only `*`, `+` and `-` count.~~ **Struck through by the M6 audit (CODEC-3).**
+	The product is over *every item the matcher can take two ways*, and an optional item is one:
+	it is tried with its character and then without. Twenty-four `%w?` in a row over twenty-four
+	bytes that fail at the last one is 2^24 attempts — 0.25 to 0.39 seconds for one packet, measured
+	twice — and the rule above counted none of them, so k was 0 and any `max` passed. Its refusal
+	even recommended the spelling. `patternSteps` is the product with both kinds in it.
 ]]
 local PATTERN_STEPS = 65536
 
 --[[
-	Does: walks a Lua pattern by its grammar without running it, and returns two values: what is
-	      wrong with it, or nil when it is well formed; and how many unbounded items it has (a
-	      single-character class followed by `*`, `+` or `-`), which is zero whenever there is a
-	      problem
+	What `scanPattern` counted, which is everything the cost rule reads.
+
+	`balanceUnbounded` and `balanceOptional` are the same two counts taken at the pattern's last
+	`%b`, so they say how many ways the matcher can arrive there; both are nil when the pattern has
+	none.
+]]
+type PatternShape = {
+	unbounded: number,
+	optional: number,
+	balanceUnbounded: number?,
+	balanceOptional: number?,
+}
+
+--[[ Frozen because every refused pattern gets this one table. The cast is for the solver: a
+     frozen table's fields are read-only to it, and the type is written for the tables
+     `scanPattern` fills in. ]]
+local NO_SHAPE: PatternShape = table.freeze({ unbounded = 0, optional = 0 }) :: any
+
+--[[
+	Does: returns the most attempts the matcher can make with `unbounded` items that each take any
+	      length up to `max` and `optional` items that each take one byte or none:
+	      `max ^ unbounded * 2 ^ optional`, with `max` counted as 2 when it is less
 	Effects: none
+	On error: none. A product past what a double holds is `math.huge`, which compares as intended
+	Requires: `max` is a length, zero or more; the two counts are whole and not negative
+
+	An upper bound, not an estimate: each item is counted as if it could take every length whatever
+	the others took, and the string has only `max` bytes to share between them. It is what
+	`PATTERN_STEPS` was measured against, so the two stay comparable.
+
+	An unbounded item over a value of one byte is an optional item — it takes that byte or it does
+	not — so it counts as two ways and never fewer. Without that, `1 ^ k` is 1 for any k, and the
+	rule would admit two hundred `a*` on a one-byte field: cheap, but Luau's matcher recurses once
+	per item that matched and stops at 200 with a raise, which on the receive path is wire data
+	reaching `error()` (measured under lune: "pattern too complex" at 250 items, none at 150).
+	Sixteen items of either kind is the most this admits at any length.
+]]
+local function patternSteps(max: number, unbounded: number, optional: number): number
+	return math.max(max, 2) ^ unbounded * 2 ^ optional
+end
+
+--[[
+	Does: returns the longest value, in bytes, for which a pattern of this shape stays inside
+	      `PATTERN_STEPS` — the number `t.string`'s refusal tells the author to lower the maximum
+	      to — or nil when no length is short enough, because the optional items alone pass it
+	Effects: none
+	On error: none
+	Requires: the counts are whole and not negative
+
+	Solved from `patternSteps` rather than searched from 65,535 down, then walked to the exact
+	boundary by multiplication: a root taken in floating point can land a hair under the whole
+	number it should be, and a message that says 15 where 16 is accepted sends its reader to lower
+	a maximum twice.
+]]
+local function affordableLength(unbounded: number, optional: number): number?
+	if patternSteps(0, unbounded, optional) > PATTERN_STEPS then
+		return nil
+	end
+
+	if unbounded == 0 then
+		return MAX_LENGTH
+	end
+
+	local length = math.floor((PATTERN_STEPS / 2 ^ optional) ^ (1 / unbounded))
+
+	while patternSteps(length + 1, unbounded, optional) <= PATTERN_STEPS do
+		length += 1
+	end
+
+	while length > 0 and patternSteps(length, unbounded, optional) > PATTERN_STEPS do
+		length -= 1
+	end
+
+	return math.min(length, MAX_LENGTH)
+end
+
+--[[
+	Does: walks a Lua pattern by its grammar without running it, and returns two values: what is
+	      wrong with it, or nil when it is well formed; and its shape — how many unbounded items
+	      it has (a single-character class followed by `*`, `+` or `-`), how many optional ones
+	      (followed by `?`), and the same two counts as they stood at its last `%b`. The shape is
+	      all zeroes whenever there is a problem
+	Effects: none. The shape is a new table, or the shared frozen empty one for a problem
 	On error: never raises; the problem is the first return value, a phrase the caller puts into
 	          its own message. One value is not a phrase: the string "anchor", for a pattern
 	          that starts with `^` or ends with an unescaped `$`, which the caller tests for by
@@ -934,14 +1021,24 @@ local PATTERN_STEPS = 65536
 	Lua, and `%$` at the end is an escaped dollar, not an anchor — the old check read the last
 	character alone and refused it.
 
-	Returns the count of unbounded items — a single-character class followed by `*`, `+` or `-` —
-	which is what the cost rule needs; `?` is bounded and `%b`/`%f` are linear.
+	~~Returns the count of unbounded items — a single-character class followed by `*`, `+` or `-` —
+	which is what the cost rule needs; `?` is bounded and `%b`/`%f` are linear.~~ **Two of those
+	three were wrong** (M6 audit, CODEC-3, and what fixing it measured). An optional item is a
+	choice the matcher makes twice, so it is counted. And `%b` is linear *each time it is
+	reached*: it scans to the end of the value looking for its close, and behind an unbounded item
+	it is reached once per length that item tried — `.-%b()` over 65,535 open brackets is two
+	seconds (measured under lune), with one unbounded item, which the rule called linear at any
+	length. So the counts are also taken at the last `%b`, where they are largest for one. `%f`
+	looks at two bytes and is not counted.
 ]]
-local function scanPattern(pattern: string): (string?, number)
+local function scanPattern(pattern: string): (string?, PatternShape)
 	local length = #pattern
 	local at = 1
 	local depth = 0
 	local unbounded = 0
+	local optional = 0
+	local balanceUnbounded: number? = nil
+	local balanceOptional: number? = nil
 
 	--[[ The index of the ']' closing a set that opens at `open`, or nil. A '^' first negates, a
 	     ']' first (after that) is the literal bracket, and a '%' escapes the character after it. ]]
@@ -963,7 +1060,7 @@ local function scanPattern(pattern: string): (string?, number)
 	end
 
 	if string.sub(pattern, 1, 1) == "^" then
-		return "anchor", 0
+		return "anchor", NO_SHAPE
 	end
 
 	while at <= length do
@@ -976,44 +1073,47 @@ local function scanPattern(pattern: string): (string?, number)
 			item = false
 		elseif char == ")" then
 			if depth == 0 then
-				return "a ')' with no '(' before it", 0
+				return "a ')' with no '(' before it", NO_SHAPE
 			end
 			depth -= 1
 			at += 1
 			item = false
 		elseif char == "$" and at == length then
-			return "anchor", 0
+			return "anchor", NO_SHAPE
 		elseif char == "%" then
 			local next = string.sub(pattern, at + 1, at + 1)
 
 			if next == "" then
-				return "ends in a '%', which has to be followed by a class or the character it escapes", 0
+				return "ends in a '%', which has to be followed by a class or the character it escapes",
+					NO_SHAPE
 			elseif next == "b" then
 				if at + 3 > length then
-					return "'%b' needs the two characters it balances, as in %b()", 0
+					return "'%b' needs the two characters it balances, as in %b()", NO_SHAPE
 				end
 				at += 4
 				item = false
+				balanceUnbounded = unbounded
+				balanceOptional = optional
 			elseif next == "f" then
 				if string.sub(pattern, at + 2, at + 2) ~= "[" then
-					return "'%f' needs a set after it, as in %f[%w]", 0
+					return "'%f' needs a set after it, as in %f[%w]", NO_SHAPE
 				end
 				local close = closeSet(at + 2)
 				if not close then
-					return "a '[' that never closes", 0
+					return "a '[' that never closes", NO_SHAPE
 				end
 				at = close + 1
 				item = false
 			elseif string.match(next, "%d") then
 				return `a back-reference '%{next}', which netweave patterns do not support; spell the repeated text out`,
-					0
+					NO_SHAPE
 			else
 				at += 2
 			end
 		elseif char == "[" then
 			local close = closeSet(at)
 			if not close then
-				return "a '[' that never closes", 0
+				return "a '[' that never closes", NO_SHAPE
 			end
 			at = close + 1
 		else
@@ -1026,16 +1126,23 @@ local function scanPattern(pattern: string): (string?, number)
 				unbounded += 1
 				at += 1
 			elseif quantifier == "?" then
+				optional += 1
 				at += 1
 			end
 		end
 	end
 
 	if depth > 0 then
-		return "a '(' that never closes", 0
+		return "a '(' that never closes", NO_SHAPE
 	end
 
-	return nil, unbounded
+	return nil,
+		{
+			unbounded = unbounded,
+			optional = optional,
+			balanceUnbounded = balanceUnbounded,
+			balanceOptional = balanceOptional,
+		}
 end
 
 --[[
@@ -1089,8 +1196,9 @@ end
 	          are not a table, an option that is not `utf8`, `pattern` or `charset`, a value of
 	          the wrong type, `charset` and `pattern` together, an empty one, a charset that is
 	          not a character class, a pattern that carries its own anchor, a pattern that is not
-	          well formed, and a pattern with more than one unbounded item whose `max ^ items`
-	          passes 65536. Declaration time; never wire data
+	          well formed, and a pattern whose worst case passes 65536 matcher steps — `max ^
+	          unbounded * 2 ^ optional`, or the same product taken at its last `%b` with one more
+	          factor of `max` (`patternSteps`). Declaration time; never wire data
 	Requires: `constrained` is not frozen yet and already has its `max`, which the cost rule
 	          reads. `ranged` calls this before `descriptor` freezes the table
 ]]
@@ -1129,8 +1237,8 @@ local function refineText(constrained: any, options: any)
 		A set is a pattern with one class and one repetition, stored as that pattern: the reader,
 		the writer and the protocol signature then have one attribute to carry, and a peer that
 		spelled the same set as a pattern agrees with one that spelled it as a set. What the option
-		adds is the guarantee — a class with `*` is one unbounded item, which the rule below admits
-		at any length, so a set can never be refused for cost the way a pattern can (M4-1, the
+		adds is the guarantee — a class with `*` is one unbounded item and nothing else, which the
+		rule below admits at any length, so a set can never be refused for cost the way a pattern can (M4-1, the
 		matcher-cost finding; `PLAN-M5` phase 5).
 	]]
 	if charset ~= nil then
@@ -1168,7 +1276,7 @@ local function refineText(constrained: any, options: any)
 			"t.string's `pattern` is empty, which matches only an empty string. Use a length of 0..0 if that is what you meant"
 		)
 
-		local problem, unbounded = scanPattern(pattern)
+		local problem, shape = scanPattern(pattern)
 
 		check(
 			problem ~= "anchor",
@@ -1183,21 +1291,67 @@ local function refineText(constrained: any, options: any)
 				.. `on a peer's string rather than refuse it, so it is refused here`
 		)
 
-		--[[ `max` is the length of the value the matcher runs over, and it is the attacker's choice
-		     up to that bound. The rule is on the product, so a short field keeps its two `.*`. ]]
-		local max = constrained.max
-		local allowed = math.floor(PATTERN_STEPS ^ (1 / math.max(unbounded, 1)))
+		--[[
+			`max` is the length of the value the matcher runs over, and it is the attacker's choice
+			up to that bound. The rule is on the product, so a short field keeps its two `.*`.
 
-		check(
-			unbounded <= 1 or max ^ unbounded <= PATTERN_STEPS,
-			`t.string's \`pattern\` "{pattern}" has {unbounded} unbounded items (*, + or -) over a `
-				.. `value of up to {max} bytes, and the matcher backtracks over every one of them: `
-				.. `about {max}^{unbounded} steps on a hostile string, which is seconds per packet at `
-				.. `the default maximum. `
-				.. `Lower the maximum to {allowed} or fewer for this many items, or rewrite the `
-				.. `pattern so at most one item is unbounded — a character class with a count, `
-				.. `[%w]?[%w]?, or a class instead of '.'`
-		)
+			Two products, and the larger is the cost. The first is every way through the whole
+			pattern. The second is every way of *arriving at* the last `%b`, times the `max` bytes
+			it then scans — one more factor of `max`, which `patternSteps` takes as one more
+			unbounded item. A lone `%b()` is therefore `max`, inside the budget at any length, and
+			`.-%b()` is `max^2`.
+		]]
+		local max = constrained.max
+		local unbounded = shape.unbounded
+		local optional = shape.optional
+		local steps = patternSteps(max, unbounded, optional)
+		local scanning = false
+
+		if shape.balanceUnbounded and shape.balanceOptional then
+			local behind = patternSteps(max, shape.balanceUnbounded + 1, shape.balanceOptional)
+
+			if behind > steps then
+				steps = behind
+				unbounded = shape.balanceUnbounded + 1
+				optional = shape.balanceOptional
+				scanning = true
+			end
+		end
+
+		--[[ The message is only worth building for a pattern that is refused: it is a dozen
+		     interpolations, and `check` takes its message already made. ]]
+		if steps > PATTERN_STEPS then
+			local base = math.max(max, 2)
+			local product = if unbounded > 0 and optional > 0
+				then `{base}^{unbounded} x 2^{optional}`
+				elseif unbounded > 0 then `{base}^{unbounded}`
+				else `2^{optional}`
+
+			local counted = if scanning
+				then `its %b scans to the end of the value every time the matcher reaches it, and `
+					.. `it stands behind {unbounded - 1} unbounded (*, + or -) and {optional} `
+					.. `optional (?) items, so it is reached once for every way through those`
+				else `{unbounded} of its items are unbounded (*, + or -) and try every length, `
+					.. `{optional} are optional (?) and try two, and the matcher tries every `
+					.. `combination before it gives up`
+
+			local allowed = affordableLength(unbounded, optional)
+			local shorter = if allowed
+				then `Lower the maximum to {allowed} or fewer, or say`
+				else `No maximum is short enough for that many, so say`
+
+			check(
+				false,
+				`t.string's \`pattern\` "{pattern}" can cost about {product} matcher steps on a `
+					.. `hostile value as long as the maximum, {max}, and {PATTERN_STEPS} is the most a `
+					.. `declaration may: {counted}. {shorter} "up to n" with the length instead of `
+					.. `with the pattern — one class with one repetition is a single pass at any `
+					.. `length: t.string(0, 3, \{ charset = "%w" \}) for up to three word `
+					.. `characters, or "%a%d*" under a maximum of 4 for a letter and up to three `
+					.. `digits`
+					.. if scanning then `. A %b at the front of the pattern is reached once` else ""
+			)
+		end
 
 		constrained.pattern = pattern
 	end
@@ -1521,12 +1675,25 @@ t.boolean = descriptor({ kind = "boolean" :: Kind }) :: Type<boolean>
 	Both are checked on the way out *and* on the way in: a value the schema forbids is a raise at
 	the `:send` that wrote it, and a peer's is a refused packet.
 
-	A pattern has a **cost**, and a peer chooses the string it runs over. Lua's matcher backtracks,
-	so a pattern with `k` unbounded items (`*`, `+` or `-`) costs about `max^k` steps on a hostile
-	string: `(.*)@(.*)%.(.*)` over the default 65,535 bytes is 34 seconds per packet, inside any
-	`rate`. `t.string` refuses a pattern whose `max^k` passes 2^16 — two unbounded items need a
-	`max` of 256 or less, three need 40, and one unbounded item is linear at any length. Write the
-	shape with bounded classes where you can: `[%w_]+` is one item and costs nothing.
+	A pattern has a **cost**, and a peer chooses the string it runs over. Lua's matcher backtracks:
+	it tries every way an item can match before it gives up. An unbounded item (`*`, `+` or `-`)
+	can match any length, so `k` of them are about `max^k` attempts on a hostile string —
+	`(.*)@(.*)%.(.*)` over the default 65,535 bytes is 34 seconds per packet, inside any `rate`.
+	An optional item (`?`) can match one byte or none, so `q` of them are `2^q`: twenty-four `%w?`
+	in a row are a quarter of a second on a 24-byte string. `t.string` refuses a pattern whose
+	`max^k * 2^q` passes 2^16 — two unbounded items need a `max` of 256 or less, three need 40,
+	sixteen optional items are the most at any length, and each optional item beside an unbounded
+	one halves the `max` it may have. One unbounded item alone is a single pass at any length.
+
+	So say "up to n" with the length, not with the pattern: `t.string(0, 3, { charset = "%w" })`
+	is up to three word characters and costs one pass, where `%w?%w?%w?` is eight attempts.
+	`[%w_]+` is one item and costs nothing.
+
+	`%b` is counted too. It scans to the end of the value each time the matcher reaches it, so
+	behind an unbounded item it costs that item's `max` again: `.-%b()` is held to a `max` of 256,
+	and `%b()` alone, or first in the pattern, is a single pass.
+
+	An unbounded item over a `max` of 1 or 0 counts as an optional one.
 
 	:::caution
 	A pattern is a promise about shape, not about safety. It cannot make a string safe to
@@ -1670,6 +1837,13 @@ t.vector2 =
 	A component schema is the difference between "a Vector3 arrived" and "a Vector3 inside the world
 	arrived". Bare, `1e38` on an `intent` is a legal position; naming the range makes it a refusal at
 	`parse` with the bounds in the message, and pays for itself in bytes.
+
+	:::caution
+	Unbounded is not unchecked: a component that is NaN or an infinity is refused on arrival, and
+	since the M6 audit at the sender as well — `[netweave] field "<path>" holds a vector3 with a
+	component that is not finite` — because a value no receiver takes should fail where game code
+	passed it. [Types.vector2] and [Types.cframe] are held to the same.
+	:::
 ]=]
 t.vector3 =
 	vectored({ kind = "vector3" :: Kind, encoding = "f32" :: Encoding }, "vector3", 3) :: Componented<Vector3>
@@ -1678,10 +1852,17 @@ t.vector3 =
 	@prop unitVector3 Componented<Vector3>
 	@within Types
 
-	A direction: a `Vector3` validated to unit length on arrival.
+	A direction: a `Vector3` validated to unit length on arrival — and where it is sent.
 
 	This is the check a shooter would otherwise write by hand in every handler, and forgetting it
 	once is how a client sends a 10,000-stud "direction".
+
+	:::caution
+	The sender is held to it too. A `:send`, a `nw.validate` or a replicated store holding a
+	vector the receiver would refuse — a zero vector, the NaN its `.Unit` is, a length off 1 by
+	more than 0.001 — raises `[netweave] field "<path>" holds a vector3 of length …` where the
+	value was passed, rather than being written and refused by every peer it reaches.
+	:::
 
 	```lua
 	direction = t.unitVector3(t.quantized(-1, 1, 2 / 254)),   -- three bytes instead of twelve
@@ -1723,7 +1904,18 @@ t.cframe = vectored({ kind = "cframe" :: Kind }, "cframe", 3) :: Componented<CFr
 --[=[
 	@prop color3 Type<Color3>
 	@within Types
-	Three bytes.
+	Three bytes: each channel as 0 to 255.
+
+	:::caution
+	Channels are clamped to 0..1 and carried as bytes. A `Color3` can hold a channel above 1 — an
+	overbright light, neon — and three bytes cannot, so `Color3.new(2, 0, 0)` arrives as
+	`(1, 0, 0)`, and any colour arrives rounded to the nearest 1/255. Send the brightness as its
+	own number if the receiver needs it.
+
+	A NaN channel is the one colour refused: no byte means it, so the send raises
+	`[netweave] field "<path>" holds a color3 with a channel that is NaN` where the value was
+	passed.
+	:::
 ]=]
 t.color3 = descriptor({ kind = "color3" :: Kind }) :: Type<Color3>
 
@@ -2135,7 +2327,17 @@ end
 
 	The count range works as [Types.array]'s does: it narrows the count on the wire, a table outside
 	it is refused when it is sent, and a peer claiming more entries than it allows is refused before
-	one of them is read.
+	one of them is read. The minimum is also held against the table that arrives, not only the
+	count that was claimed: a peer that repeats a key, or sends an entry whose optional value is
+	absent, is refused when what it built holds fewer entries than the minimum.
+
+	:::caution
+	A repeated key that leaves the table inside its range is not refused: the later pair wins. An
+	honest sender only repeats one when two keys it holds apart are the same on the wire — a float
+	stored as `f32`, two values inside one [Types.quantized] step — and with a minimum declared
+	that table can then arrive one short and be refused. Key by a whole number, a string or an enum
+	where the count matters.
+	:::
 
 	:::caution
 	**Say how many.** A map with no range can hold 65535 entries, and the byte ceiling netweave

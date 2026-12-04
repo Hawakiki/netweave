@@ -88,6 +88,22 @@ local function isFinite(value: number): boolean
 	return value == value and value ~= math.huge and value ~= -math.huge
 end
 
+--[[ The largest finite `f32`, which is `Types`' `MAX_F32`: a double past it stores as an infinity. ]]
+local F32_MAX = 3.4028234663852886e38
+
+--[[
+	Whether a double can be stored as an `f32` and come back finite, which is the writer's half of
+	the reader's `isFinite(readF32())`. NaN fails both comparisons.
+
+	The two agree exactly on what a `Vector3` or `CFrame` can hold, because their components are
+	`f32` already. A double strictly between the largest `f32` and the midpoint above it rounds
+	down and would have arrived; it is refused here, as `t.f32`'s own range check refuses it, and
+	only a stand-in under lune can hold one.
+]]
+local function fitsF32(value: number): boolean
+	return value >= -F32_MAX and value <= F32_MAX
+end
+
 local WRITE_NUMBER: { [Encoding]: (value: number) -> () } = {
 	u8 = Buffer.writeU8,
 	u16 = Buffer.writeU16,
@@ -185,6 +201,12 @@ end
      one that cannot see the Instance and the mistake, if it is one, is in the other peer's send. ]]
 local MISSING_INSTANCE =
 	"missing instance: the sidecar holds nil here, which is what Roblox delivers for an Instance this peer cannot see"
+
+--[[ One sentence for every map and set, with no count in it: the refusal is the path a peer takes
+     by repeating a key, at whatever rate it likes, and a reason that varied with the packet would
+     be a string built per refusal (`CLAUDE.md` §9, "count it"). ]]
+local MAP_UNDER_MINIMUM =
+	"map holds fewer entries than its declared minimum: a key repeats, or an entry's value is absent"
 local putU8 = Buffer.putU8
 local putF32 = Buffer.putF32
 local putString = Buffer.putString
@@ -225,6 +247,20 @@ local blocked = false
 export type Fusing = "all" | "flagged" | "none"
 
 local fusing: Fusing = "all"
+
+--[[
+	Where the subtree being built sits in its payload: the dotted names of the struct fields above
+	it, or nil at a payload's root. A build-time flag for the reason `blocked` is one, set by
+	`structWriter` around each field it builds and read only while closures are being made.
+
+	It exists for the writers whose refusal is about a *value* rather than a number — a vector that
+	is not finite, a direction that is not one, a colour with a NaN channel — because
+	"vector3 is not a unit vector" in a schema of forty fields names nothing, and the value was
+	passed by game code that has a field name for it (`Delta.buildWhole` names its missing field
+	the same way, D-14). An array, a map and a union do not add to it: the path is the field, not
+	the element.
+]]
+local fieldPath: string? = nil
 
 local Serdes = {}
 
@@ -487,6 +523,56 @@ end
 -- -------------------------------------------------------------------------------------------------
 -- Writers
 -- -------------------------------------------------------------------------------------------------
+
+--[[
+	Does: says where a value a writer is about to refuse sat, for the front of its message:
+	      `field "<path>"` inside a struct, "this value" at a payload's root or under a caller
+	      that gave `Serdes.nodeCodec` no path
+	Effects: none; it reads the module-level build flag `fieldPath`
+	On error: none
+	Requires: called while a codec is being built, so that `fieldPath` describes this subtree —
+	          the answer is captured by the writer being built, not asked again per value
+]]
+local function placeOf(): string
+	return if fieldPath then `field "{fieldPath}"` else "this value"
+end
+
+--[[
+	Does: raises the message for a vector or cframe its writer has just found the peer's reader
+	      would refuse, or a color3 with a NaN channel, which no byte can carry. `what` is the
+	      kind's name and `problem` the sentence the writer chose
+	Effects: none
+	On error: always raises `[netweave] <place> holds a <what> <problem>`. The value is the
+	          game's; never wire data
+	Requires: the caller's own test has already failed; nothing is tested here
+
+	The cold half of the checks in `buildWriter`, kept out of the closures so the hot half is the
+	comparisons and one branch that is almost never taken — `refuseField`'s trade.
+]]
+local function refuseDatatype(place: string, what: string, problem: string): ()
+	error(`[netweave] {place} holds a {what} {problem}`)
+end
+
+local NOT_FINITE = "with a component that is not finite, which no receiver accepts. A NaN is usually "
+	.. "a division by zero or the Unit of a zero vector, and an infinity a division by something "
+	.. "near it: check the value where it is computed, before it is sent"
+
+--[[
+	Does: builds the sentence for a direction that is not one, with the length the receiver would
+	      measure
+	Effects: none
+	On error: none
+	Requires: none
+]]
+local function notUnit(magnitude: number): string
+	return `of length {magnitude} where t.unitVector3 declares a direction, which no receiver `
+		.. `accepts. Send value.Unit, and decide what a zero vector means before it gets here — `
+		.. `its Unit is NaN`
+end
+
+local NAN_CHANNEL = "with a channel that is NaN, and no byte means that. A NaN is usually a division "
+	.. "by zero: check the colour where it is computed, before it is sent. A channel outside 0..1 "
+	.. "is not this — it is clamped to the scale and sent"
 
 --[[
 	Which encodings cannot hold a fraction.
@@ -2017,8 +2103,10 @@ end
 	      closure when the struct can be unrolled. Otherwise it builds one writer per field and
 	      returns the loop: when called with a table, it reads each field by name in wire order
 	      (sorted names) and hands it to that field's writer with the same `flags`
-	Effects: building reads the module-level `fusing` flag through `routeOf`. Calling the loop
-	         writes whatever the fields' writers write, and passes `flags` on to them
+	Effects: building reads the module-level `fusing` flag through `routeOf`, and for the loop
+	         sets the module-level `fieldPath` to each field's dotted path while that field's
+	         writer is built, then puts back what it held. Calling the loop writes whatever the
+	         fields' writers write, and passes `flags` on to them
 	On error: the loop raises `[netweave] field "<name>" is missing` for a nil field that is not
 	          an optional, and whatever a field's writer raises; a value that is not a table
 	          raises the VM's "attempt to index…". Fields before the bad one are already in the
@@ -2044,11 +2132,19 @@ local function structWriter(node: Node): Writer
 	local writers: { Writer } = sized(count)
 	local required: { boolean } = sized(count)
 
+	--[[ Each field's writer is built with the path down to it, and the path is put back for
+	     whatever is built after this struct. The unrolled routes above build no writer of their
+	     own for a field — their rows are numbers, booleans and enums — so only the loop names. ]]
+	local outerPath = fieldPath
+
 	for index, field in fields do
 		names[index] = field.name
+		fieldPath = if outerPath then `{outerPath}.{field.name}` else field.name
 		writers[index] = buildWriter(field.node)
 		required[index] = field.node.kind ~= "optional"
 	end
+
+	fieldPath = outerPath
 
 	return function(value: any, flags: Flags)
 		for index = 1, count do
@@ -2190,13 +2286,18 @@ end
 	        string    checks the length, then UTF-8 and the anchored pattern when declared;
 	                  writes the length prefix and the bytes
 	        buffer    checks the length; writes the prefix and the bytes
-	        vector2, vector3   bare: two or three `f32`, unchecked. With a component schema: each
-	                  axis through that number's writer, so its range is checked
-	        color3    three bytes, each channel times 255, rounded and clamped to 0..255
-	        cframe    bare: position and axis-angle as six `f32`, unchecked. With a component
-	                  schema: position through the component's writer, then the rotation as a
-	                  quaternion with its largest component dropped — two bits in `flags`
-	                  saying which, and three `i16`
+	        vector2, vector3   bare: checks every component is a finite `f32`, then two or three
+	                  `f32`. With a component schema: each axis through that number's writer,
+	                  so its range is checked. A `unitVector3` also checks its length is 1
+	                  within the tolerance the reader allows — of the value bare or with a float
+	                  component, of the value as its steps will carry it with a quantised one
+	        color3    checks no channel is NaN; then three bytes, each channel times 255,
+	                  rounded and clamped to 0..255 — an infinity is the end of the scale
+	        cframe    bare: checks position and axis-angle are six finite `f32`, then writes
+	                  them. With a component schema: position through the component's writer,
+	                  a check that the rotation is finite, then the rotation as a quaternion
+	                  with its largest component dropped — two bits in `flags` saying which,
+	                  and three `i16`
 	        instance  checks it is an Instance, of the declared class, inside the declared
 	                  container; appends it to the sidecar (`Buffer.writeInstance`), no bytes
 	        enum      `enumWriter`
@@ -2206,7 +2307,8 @@ end
 	                  writer
 	        array, map, struct, union   `arrayWriter`, `mapWriter`, `structWriter`, `unionWriter`
 	Effects: building reads the module-level `blocked` flag, to pick `put*` or `write*` for the
-	         bytes of a string, buffer, vector, color3 and cframe, and builds the writers of every
+	         bytes of a string, buffer, vector, color3 and cframe, reads `fieldPath` into the
+	         vector, color3 and cframe writers' messages, and builds the writers of every
 	         node below. Calling a writer moves the outgoing cursor, may append to the outgoing
 	         sidecar (which then holds the Instance until `Buffer.take` or `Buffer.rollback`), and
 	         changes entries of the `flags` table it is handed
@@ -2216,14 +2318,23 @@ end
 	          range, a string that is not valid UTF-8 or does not match its pattern, a nil or
 	          non-Instance or wrong-class or outside-the-container instance, a value that is not
 	          the literal. A value of the wrong Luau type mostly raises the VM's own error
-	          instead. Three things are not refused here although the peer's reader refuses or
+	          instead. ~~Three things are not refused here although the peer's reader refuses or
 	          changes them: a bare vector or cframe with a non-finite component, a `unitVector3`
 	          that is not unit length, and a color3 channel outside 0..1 (clamped; a NaN channel
-	          is stored as 0, measured under lune). Whatever was written before a raise stays in
-	          the buffer and the caller rewinds. Always the game's value; never wire data
-	Requires: called while a codec is being built (`blocked` set for this subtree), on a node
-	          whose bit positions are assigned. A writer has to be handed the accumulator of the
-	          bitfield its node's bits were assigned into; the kinds with no bits ignore it
+	          is stored as 0, measured under lune).~~ Since the M6 audit (DOC-2) these raise, as
+	          `[netweave] field "<path>" holds a <kind> …` — or `this value holds…` with no
+	          struct above — through `refuseDatatype`: a vector or cframe with a component that
+	          is not finite, a `unitVector3` whose length the reader would refuse, and a color3
+	          with a NaN channel. A finite color3 channel outside 0..1 is still clamped and not
+	          refused: that is a lossy encoding, as a quantised number is, and no reader refuses
+	          a byte of it. Whatever was written before a raise stays in the buffer and the
+	          caller rewinds. Always the game's value; never wire data
+	Requires: called while a codec is being built (`blocked` and `fieldPath` set for this
+	          subtree), on a node whose bit positions are assigned. A writer has to be handed
+	          the accumulator of the bitfield its node's bits were assigned into; the kinds with
+	          no bits ignore it. A `unitVector3` with a quantised component builds a `Vector3`
+	          to measure, so that writer runs only where `Vector3` exists, as every vector
+	          reader does
 ]]
 function buildWriter(node: Node): Writer
 	local kind = node.kind
@@ -2317,16 +2428,86 @@ function buildWriter(node: Node): Writer
 		end
 
 		local f32: (value: number) -> () = if blocked then putF32 else writeF32
+		local place = placeOf()
 
+		--[[
+			**The writer refuses what the reader refuses** (M6 audit DOC-2 and REPL-2; M4 report
+			finding 23, left open for the bare datatypes).
+
+			Bare, this was two `f32` calls and nothing else, and the reader on the other side asks
+			`isFinite` of both. So a NaN — the Unit of a zero vector, a division — passed `check`,
+			passed `nw.validate`, was written, and was refused on arrival by every peer that got it;
+			on a replicated channel the store still held it, so every answer to the resync was
+			refused again. The value came from game code, which is where a bad value is supposed to
+			raise (the header of this file), with the field it sat in.
+
+			A named component needs none of this: it is a number writer, whose range check refuses
+			NaN and both infinities already.
+		]]
 		return function(value: any, _flags: Flags)
-			f32(value.X)
-			f32(value.Y)
+			local x, y = value.X, value.Y
+
+			if not (fitsF32(x) and fitsF32(y)) then
+				refuseDatatype(place, "vector2", NOT_FINITE)
+			end
+
+			f32(x)
+			f32(y)
 		end
 	elseif kind == "vector3" then
 		local component = node.element
+		local unit = node.unit
+		local place = placeOf()
 
 		if component then
 			local axis = buildWriter(component)
+			local step = component.step
+
+			if unit then
+				--[[
+					The same slack the reader allows, asked of the same vector the reader will hold.
+
+					A quantised component does not carry the value it was given: it carries the
+					nearest step, and the reader measures the length of *that*. So the steps are
+					taken here the way `numberWriter` takes them and turned back the way
+					`numberReader` does, and the vector is built and measured the way the reader
+					builds and measures it — a second derivation of "close enough to unit" would
+					agree with the reader everywhere except at the edge, which is where a relayed
+					direction sits: one that arrived a full slack off unit and is sent on unchanged.
+
+					A component that is not quantised arrives as the `f32` a `Vector3` already
+					holds, so the value's own length is the length the reader will measure.
+				]]
+				local slack = UNIT_TOLERANCE + if step then math.sqrt(3) * step / 2 else 0
+				local offset = component.offset :: number
+				local inverse = if step then 1 / step else 1
+				local scale = step or 1
+
+				return function(value: any, flags: Flags)
+					local x, y, z = value.X, value.Y, value.Z
+					local magnitude: number
+
+					if step then
+						magnitude = Vector3.new(
+							math.floor((x - offset) * inverse + 0.5) * scale + offset,
+							math.floor((y - offset) * inverse + 0.5) * scale + offset,
+							math.floor((z - offset) * inverse + 0.5) * scale + offset
+						).Magnitude
+					else
+						magnitude = value.Magnitude
+					end
+
+					--[[ Written so that a NaN length passes: it comes from a NaN component, and the
+					     component's own writer below names that with its range. ]]
+					if math.abs(magnitude - 1) > slack then
+						refuseDatatype(place, "vector3", notUnit(magnitude))
+					end
+
+					axis(x, flags)
+					axis(y, flags)
+					axis(z, flags)
+				end
+			end
 
 			return function(value: any, flags: Flags)
 				axis(value.X, flags)
@@ -2337,18 +2518,68 @@ function buildWriter(node: Node): Writer
 
 		local f32: (value: number) -> () = if blocked then putF32 else writeF32
 
+		if unit then
+			return function(value: any, _flags: Flags)
+				local x, y, z = value.X, value.Y, value.Z
+
+				if not (fitsF32(x) and fitsF32(y) and fitsF32(z)) then
+					refuseDatatype(place, "vector3", NOT_FINITE)
+				end
+
+				--[[ The reader's own question, of the same three `f32`: it builds
+				     `Vector3.new(x, y, z)` from what was written and asks its `Magnitude`. ]]
+				local magnitude = value.Magnitude
+
+				if math.abs(magnitude - 1) > UNIT_TOLERANCE then
+					refuseDatatype(place, "vector3", notUnit(magnitude))
+				end
+
+				f32(x)
+				f32(y)
+				f32(z)
+			end
+		end
+
 		return function(value: any, _flags: Flags)
-			f32(value.X)
-			f32(value.Y)
-			f32(value.Z)
+			local x, y, z = value.X, value.Y, value.Z
+
+			if not (fitsF32(x) and fitsF32(y) and fitsF32(z)) then
+				refuseDatatype(place, "vector3", NOT_FINITE)
+			end
+
+			f32(x)
+			f32(y)
+			f32(z)
 		end
 	elseif kind == "color3" then
 		local u8: (value: number) -> () = if blocked then putU8 else writeU8
+		local place = placeOf()
 
+		--[[
+			Each channel times 255, rounded and clamped to 0..255. The clamp stays: a Roblox
+			`Color3` channel above 1 is legal and used — an overbright light, neon — and three
+			bytes carrying the nearest colour they can is a lossy encoding like a quantised
+			number's, not a value a reader refuses. No reader refuses a byte of a color3, so
+			"the writer refuses what the reader refuses" (DOC-2) asks nothing here, and a game
+			sending `Color3.new(2, 0, 0)` gets pure red on the other side as it always did. An
+			infinity clamps to the end of the scale the same way.
+
+			NaN is the one channel refused, since the M6 audit: no byte means it, and the clamp
+			did not notice — `math.clamp` of a NaN is a NaN, and the byte store made 0 of it,
+			measured under lune. A colour that arrives as something its sender did not hold and
+			could not have predicted is the silent corruption the header of this file gives as
+			the reason writers raise.
+		]]
 		return function(value: any, _flags: Flags)
-			u8(math.clamp(math.round(value.R * 255), 0, 255))
-			u8(math.clamp(math.round(value.G * 255), 0, 255))
-			u8(math.clamp(math.round(value.B * 255), 0, 255))
+			local r, g, b = value.R, value.G, value.B
+
+			if r ~= r or g ~= g or b ~= b then
+				refuseDatatype(place, "color3", NAN_CHANNEL)
+			end
+
+			u8(math.clamp(math.round(r * 255), 0, 255))
+			u8(math.clamp(math.round(g * 255), 0, 255))
+			u8(math.clamp(math.round(b * 255), 0, 255))
 		end
 	elseif kind == "cframe" then
 		local component = node.element
@@ -2358,6 +2589,7 @@ function buildWriter(node: Node): Writer
 			local chunks = node.tagChunks :: { number }
 			local masks = node.tagMasks :: { number }
 			local i16: (value: number) -> () = if blocked then putI16 else writeI16
+			local place = placeOf()
 
 			--[[
 				Smallest three. A unit quaternion's largest component is at least 1/2 in magnitude
@@ -2376,6 +2608,17 @@ function buildWriter(node: Node): Writer
 				local half = angle / 2
 				local s = math.sin(half)
 				local qx, qy, qz, qw = direction.X * s, direction.Y * s, direction.Z * s, math.cos(half)
+
+				--[[ A rotation that is not a number has no largest component to drop: every
+				     comparison below is false, and what the three `i16` then hold is whatever the
+				     store makes of NaN — a rotation nobody sent, or one the reader refuses as not
+				     a unit quaternion. The position is the component writer's to refuse. One sum,
+				     because NaN and an infinity both survive an addition. ]]
+				local sum = qx + qy + qz + qw
+
+				if sum - sum ~= 0 then
+					refuseDatatype(place, "cframe", NOT_FINITE)
+				end
 
 				local ax, ay, az, aw = math.abs(qx), math.abs(qy), math.abs(qz), math.abs(qw)
 				local largest = 0
@@ -2426,19 +2669,38 @@ function buildWriter(node: Node): Writer
 		end
 
 		local f32: (value: number) -> () = if blocked then putF32 else writeF32
+		local place = placeOf()
 
 		return function(value: any, _flags: Flags)
 			local position = value.Position
-			f32(position.X)
-			f32(position.Y)
-			f32(position.Z)
+			local px, py, pz = position.X, position.Y, position.Z
 
 			--[[ Axis times angle: one vector carries the whole rotation, and the identity falls
 			     out as the zero vector rather than needing a special case on either side. ]]
 			local axis, angle = value:ToAxisAngle()
-			f32(axis.X * angle)
-			f32(axis.Y * angle)
-			f32(axis.Z * angle)
+			local rx, ry, rz = axis.X * angle, axis.Y * angle, axis.Z * angle
+
+			--[[ All six before any is written, because the reader refuses the cframe for any one
+			     of them and this is the same question asked at the sender. ]]
+			if
+				not (
+					fitsF32(px)
+					and fitsF32(py)
+					and fitsF32(pz)
+					and fitsF32(rx)
+					and fitsF32(ry)
+					and fitsF32(rz)
+				)
+			then
+				refuseDatatype(place, "cframe", NOT_FINITE)
+			end
+
+			f32(px)
+			f32(py)
+			f32(pz)
+			f32(rx)
+			f32(ry)
+			f32(rz)
 		end
 	elseif kind == "instance" then
 		local class = node.class
@@ -3875,8 +4137,11 @@ end
 	      `lengthReader` for the entry count, holds it against the bytes left in the packet, and
 	      then reads that many key and value pairs into a new table, each key and each value
 	      with a bitfield of its own when it has flags. Two entries with the same key are both
-	      read and the later one replaces the earlier, with no rejection — so the table can end
-	      up with fewer entries than the count that was read, and fewer than the declared minimum
+	      read and the later one replaces the earlier; an entry whose value reads as nil (an
+	      optional with its bit clear and no default) stores nothing. Neither is a rejection by
+	      itself, so the table can hold fewer entries than the count that was read — and when
+	      the node declares a minimum, the entries that were stored are counted and a table
+	      under it is rejected
 	Effects: building builds the key's and the value's readers. Calling the reader moves the
 	         read cursor, allocates the table it returns, and can set the `Buffer.reject` slot
 	On error: never raises. A count outside the node's `min..max` returns `{}` with "length out
@@ -3885,7 +4150,8 @@ end
 	          to "map claims N entries, needing B bytes, and R remain" — a string built per
 	          refusal — and returns `{}`. A key that reads as nil sets "a map key is missing".
 	          Once any rejection is set the loop stops, and the entry that was being read is not
-	          stored
+	          stored. A table left holding fewer entries than the declared minimum sets
+	          `MAP_UNDER_MINIMUM`, a constant
 	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
 	          the packet. A table returned after a rejection is partial and must not reach game
 	          code
@@ -3896,6 +4162,33 @@ local function mapReader(node: Node): Reader
 	local value = node.value :: Node
 	local readKey = readerFor(key)
 	local readValue = readerFor(value)
+
+	--[[
+		**The minimum is held against what was stored, not only against what was claimed.**
+
+		`lengthReader` bounds the count the peer wrote, and D-9 bounded it a second time by how many
+		values the key can take. Both are bounds on a number in the packet. The table is built by
+		assignment, and two things make it smaller than that number without any byte being wrong: a
+		key that repeats, and a value that reads as nil — `result[key] = nil` is no entry. An honest
+		writer produces neither, because a Lua table has one of each key and no nil values, so the
+		only sender of `01 05 01 06` on `t.map(t.u8, t.u8, 2)` is one that wants the handler to
+		hold a map of one where the schema says two (M6 audit, TYPES-5 and CODEC-2: one mechanism,
+		two ways in). `check` refuses that table and the writer raises on it; the reader handed it
+		over as `Trusted<T>`.
+
+		So this is the third bound, and the only one on the table itself. Counted as the entries go
+		in rather than by a second walk, and only when a minimum was declared: with none there is no
+		count a fold can get under, and those maps keep the loop they had. The maximum needs no
+		such care — a table cannot hold more entries than were read.
+
+		A repeated key is still not refused for being repeated. Two keys the game holds apart can
+		meet on the wire — `0.1` and its `f32` rounding under `t.map(t.f32, …)`, two values inside
+		one quantised step — and refusing every repeat would refuse an honest writer's packet for
+		it. Whether that fold should be loud is a separate question; what is closed here is the
+		count a handler can observe.
+	]]
+	local min = node.min :: number
+	local bounded = min > 0
 
 	--[[ A map never had the allocation bug an array had — it starts from `{}` and grows — but the
 	     same bound gives the same refusal, so a claim past the packet is reported the same way
@@ -3917,6 +4210,7 @@ local function mapReader(node: Node): Reader
 		end
 
 		local result: any = {}
+		local stored = 0
 
 		for _ = 1, count do
 			if rejected() then
@@ -3947,10 +4241,20 @@ local function mapReader(node: Node): Reader
 			end
 
 			--[[ A rejected key is a default, and defaults collide: writing them would fabricate an
-			     entry the sender never sent. ]]
-			if not rejected() then
+			     entry the sender never sent. A nil value is skipped rather than assigned, so it can
+			     neither add an entry nor take away one an earlier pair stored, and `stored` stays
+			     the number of entries in the table. ]]
+			if entryValue ~= nil and not rejected() then
+				if bounded and result[entryKey] == nil then
+					stored += 1
+				end
+
 				result[entryKey] = entryValue
 			end
+		end
+
+		if bounded and stored < min and not rejected() then
+			reject(MAP_UNDER_MINIMUM)
 		end
 
 		return result
@@ -4453,10 +4757,10 @@ export type Codec = {
 	:::
 
 	:::caution
-	Building sets two module-level flags for the duration of the call — which primitive family
-	the closures are built against, and which struct routes they may take — and puts back what
-	they held, so it is safe to call from inside another build. It never yields. A build that
-	raises does not put them back.
+	Building sets three module-level flags for the duration of the call — which primitive family
+	the closures are built against, which struct routes they may take, and the field path the
+	datatype writers name in a refusal — and puts back what they held, so it is safe to call from
+	inside another build. It never yields. A build that raises does not put them back.
 	:::
 ]=]
 function Serdes.build(layout: Ir.Layout, route: Fusing?): Codec
@@ -4475,14 +4779,18 @@ function Serdes.build(layout: Ir.Layout, route: Fusing?): Codec
 	]]
 	local outer = blocked
 	local outerFusing = fusing
+	local outerPath = fieldPath
 	blocked = fixedSize ~= nil
 	fusing = route or "all"
+	--[[ A payload's root has no field above it, whatever was being built when this was entered. ]]
+	fieldPath = nil
 
 	local write = writerIn(root, scope)
 	local read = readerIn(root, scope)
 
 	blocked = outer
 	fusing = outerFusing
+	fieldPath = outerPath
 
 	if fixedSize then
 		local inner = write
@@ -4584,6 +4892,7 @@ end
 	@within Serdes
 	@function nodeCodec
 	@param node Node -- a node from a lowered layout, with its bits already assigned
+	@param path string? -- the dotted field path down to the node, for the writer's messages
 	@return (value: any, flags: { number }) -> ()
 	@return (flags: { number }) -> any
 	@private
@@ -4603,6 +4912,12 @@ end
 	layout would write past the block.
 	:::
 
+	:::note
+	`path` is where the node sits in its payload — `"pose.at"` — and is only ever read into a
+	message: a vector, cframe or color3 writer that refuses a value says `field "pose.at" holds…`
+	with it and `this value holds…` without. A struct below the node adds its own field names.
+	:::
+
 	:::caution
 	The pair is the bare [Serdes.build] machinery, without what `build` wraps around it. The
 	writer raises on a value the schema forbids and does not rewind. The reader never raises, and
@@ -4613,14 +4928,17 @@ end
 	written and read here and the argument is ignored.
 	:::
 ]=]
-function Serdes.nodeCodec(node: Ir.Node): (Writer, Reader)
+function Serdes.nodeCodec(node: Ir.Node, path: string?): (Writer, Reader)
 	local outer = blocked
+	local outerPath = fieldPath
 	blocked = false
+	fieldPath = path
 
 	local write = writerFor(node)
 	local read = readerFor(node)
 
 	blocked = outer
+	fieldPath = outerPath
 	return write, read
 end
 

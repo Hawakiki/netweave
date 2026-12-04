@@ -11,8 +11,12 @@
 	(`DESIGN-API` G4, `RESEARCH §3.8-R`). A single `error` here would let one byte from one player
 	abort a batch belonging to everyone.
 
-	`Vector3`, `CFrame`, `Color3` and classed instances are absent because they do not exist under
-	lune. They are covered in the Studio place, which is what `test.project.json` is for.
+	~~`Vector3`, `CFrame`, `Color3` and classed instances are absent because they do not exist under
+	lune.~~ Classed instances are absent under lune and covered in the Studio place, which is what
+	`test.project.json` is for. The three datatypes have one section here, on what their *writers*
+	refuse (M6 audit, DOC-2): lune's `@lune/roblox` supplies real ones — `f32` components, a
+	`Magnitude`, `ToAxisAngle` — and the section installs them as the globals `Serdes` reads, so
+	it runs in both places. Their round trips are still Studio's, in `tests/roblox_runtime.luau`.
 ]]
 
 local Buffer = require("../src/codec/Buffer")
@@ -678,6 +682,119 @@ do
 		bytes(11, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 0, 0),
 		"length out of range"
 	)
+end
+
+do
+	--[[
+		The third bound: on the table, not on the count (M6 audit, TYPES-5 and CODEC-2).
+
+		Every count below is inside its declared range and inside what the key can name, so both
+		earlier bounds pass. What is wrong is that the entries fold: a key that repeats is one entry,
+		and a value that reads as nil is none. An honest writer can send neither — a Lua table has
+		one of each key and no nil values — and before the fix each of these came back accepted, as
+		a table the same schema's `check` refuses.
+	]]
+	local UNDER =
+		"map holds fewer entries than its declared minimum: a key repeats, or an entry's value is absent"
+
+	rejects("an exact map whose two entries share a key", t.map(t.u8, t.u8, 2), bytes(1, 5, 1, 6), UNDER)
+	rejects("an exact set of three, all the same member", t.set(t.u8, 3), bytes(9, 9, 9), UNDER)
+	rejects("a ranged map folded under its minimum", t.map(t.u8, t.u8, 2, 4), bytes(0, 1, 5, 1, 6), UNDER)
+	rejects("a ranged set folded under its minimum", t.set(t.u16, 3, 8), bytes(0, 9, 0, 9, 0, 9, 0), UNDER)
+
+	--[[ The other way in. Each value is its own flag byte, clear: the optional is absent, the reader
+	     answers nil, and three entries are three assignments of nothing. ]]
+	local sparse = t.map(t.u8, t.optional(t.u8), 2, 4)
+	rejects("a map whose values are all absent", sparse, bytes(1, 7, 0, 8, 0, 9, 0), UNDER)
+	rejects("and one with a single value present", sparse, bytes(0, 7, 1, 5, 8, 0), UNDER)
+	trip("an honest map of optionals has every value", sparse, { [7] = 5, [8] = 6 }, 7)
+
+	--[[ With a default the clear bit is a value, so it is an entry: this is what an honest writer
+	     sends for a value equal to the default, and it must keep arriving. ]]
+	trip(
+		"a value equal to its default is still an entry",
+		t.map(t.u8, t.optional(t.u8, 9), 2, 4),
+		{ [1] = 9, [2] = 3 },
+		6
+	)
+
+	--[[
+		What the bound does not refuse, written down so it is a decision and not an accident: a
+		repeat that leaves the table inside its range. The later pair wins, as it always did, and
+		what comes back is a table the schema accepts — which is the property, asked here of `check`
+		rather than assumed.
+	]]
+	local function folds(name: string, descriptor: any, packed: buffer, entries: number)
+		local codec = Serdes.fromSchema(descriptor)
+		local value, failure = decode(codec, packed, {})
+
+		if failure ~= nil or type(value) ~= "table" then
+			fail(`{name}: expected a table, got {describe(value)} and "{tostring(failure)}"`)
+			return
+		end
+
+		local held = 0
+		for _ in value do
+			held += 1
+		end
+
+		equals(`{name}: entries`, held, entries)
+		equals(`{name}: the schema's own check of what was read`, codec.check(value), nil)
+	end
+
+	folds("a repeat that stays at the minimum", t.map(t.u8, t.u8, 2, 4), bytes(1, 1, 5, 1, 6, 2, 7), 2)
+	folds("a repeat on a map with no minimum", t.map(t.u8, t.u8, 0, 4), bytes(2, 1, 5, 1, 6), 1)
+	folds("an absent value on a map with no minimum", t.map(t.u8, t.optional(t.u8), 0, 4), bytes(1, 7, 0), 0)
+	--[[ A present value and then the same key with none: the absent one neither adds an entry nor
+	     takes the first away, so the count the reader kept is the count in the table. ]]
+	folds(
+		"an absent value behind a present one for the same key",
+		t.map(t.u8, t.optional(t.u8), 1, 4),
+		bytes(1, 7, 1, 5, 7, 0),
+		1
+	)
+
+	--[[ The replicated path reads a map through `Serdes.nodeCodec`, which is the bare reader with
+	     nothing around it: the caller asks `Buffer.rejected()`. The same bytes, the same refusal. ]]
+	local _, readNode = Serdes.nodeCodec(Ir.lower(t.map(t.u8, t.u8, 2, 4)).root)
+	Buffer.beginRead(bytes(0, 1, 5, 1, 6), {})
+	local ran = pcall(readNode, {})
+	check("the node reader does not raise on a folded map", ran)
+	equals("and refuses it in the same words", Buffer.rejected(), UNDER)
+
+	Buffer.beginRead(bytes(0, 1, 5, 2, 6), {})
+	local honest = readNode({})
+	equals("the node reader takes the honest map", Buffer.rejected(), nil)
+	check("with both entries", same(honest, { [1] = 5, [2] = 6 }))
+
+	--[[ One reason, however the packet varies. A refusal is the path a peer takes by repeating a
+	     key, at a rate it chooses, so a reason with the count or the key in it is a string built
+	     per packet — counted rather than weighed (`CLAUDE.md` §9). ]]
+	local reasons: { [string]: true } = {}
+	local distinct = 0
+	local wide = Serdes.fromSchema(t.map(t.u8, t.u8, 3, 40))
+
+	for claimed = 3, 40 do
+		for repeated = 1, 5 do
+			local packed = buffer.create(1 + claimed * 2)
+			buffer.writeu8(packed, 0, claimed - 3)
+
+			for entry = 0, claimed - 1 do
+				buffer.writeu8(packed, 1 + entry * 2, repeated + (entry % 2))
+				buffer.writeu8(packed, 2 + entry * 2, entry)
+			end
+
+			local _, failure = decode(wide, packed, {})
+
+			if failure ~= nil and not reasons[failure] then
+				reasons[failure] = true
+				distinct += 1
+			end
+		end
+	end
+
+	equals("190 folded maps are refused for one reason", distinct, 1)
+	check("and it is the fixed one", reasons[UNDER] == true)
 end
 
 do
@@ -2142,6 +2259,448 @@ do
 
 	check("a plain string takes the same bytes", unrefused == nil)
 	equals("and hands them over", through, "\xff\xfe")
+end
+
+do
+	--[[
+		What a declared pattern can cost this reader, on the string a peer would pick (M6 audit,
+		CODEC-3).
+
+		`t.string` refuses a pattern whose worst case passes 2^16 matcher steps, and the claim is
+		that the bound holds for every pattern it admits. So each row is a pattern **at the edge of
+		what the declaration accepts** — one more item or one more byte is refused, which
+		`tests/types_runtime.luau` asserts — read against the worst value its length allows: every
+		byte one the classes take, and a last byte nothing takes, so the matcher tries every way
+		through before it gives up.
+
+		The budget is a wall, not a stopwatch. 2^16 steps measure 0.4 to 1.5 ms under lune on the
+		machine this was written on (`spike/pattern/cost`), and the pattern the audit found took
+		250 to 390 ms; 50 ms is far from both, so a slow runner does not trip it and the defect
+		cannot hide under it. Fastest of three, because the first pass pays for the string.
+	]]
+	local BUDGET = 0.05
+	local REFUSED = "string does not match the declared pattern"
+
+	--[[ The bytes come from the same length range with no pattern on it: a pattern changes what a
+	     string may hold and nothing about how it is laid out, and no patterned writer would write
+	     these. ]]
+	local function hostile(max: number, text: string): buffer
+		Serdes.fromSchema(t.string(0, max)).write(text)
+
+		return (Buffer.take())
+	end
+
+	local function costs(name: string, max: number, pattern: string, text: string)
+		local codec = Serdes.fromSchema(t.string(0, max, { pattern = pattern }))
+		local packed = hostile(max, text)
+		local fastest = math.huge
+		local failure: string? = nil
+
+		for _ = 1, 3 do
+			local started = os.clock()
+			local _, reason = decode(codec, packed, {})
+			fastest = math.min(fastest, os.clock() - started)
+			failure = reason
+		end
+
+		equals(`{name}: refused`, failure, REFUSED)
+
+		if fastest > BUDGET then
+			fail(
+				`{name}: the worst {#text}-byte value took {string.format("%.1f", fastest * 1000)} ms to refuse`
+			)
+		end
+	end
+
+	local letters = function(count: number): string
+		return string.rep("a", count - 1) .. "!"
+	end
+
+	costs("sixteen optional items", 40, string.rep("%w?", 16), letters(40))
+	costs("sixteen optional items, a value as long as the items", 40, string.rep("%w?", 16), letters(16))
+	costs("two unbounded items at 256", 256, "%w*%w*", letters(256))
+	costs("two with captures and literals between", 256, "(.*)x(.*)y", string.rep("x", 256))
+	costs("three at 40", 40, "%w*%w*%w*", letters(40))
+	costs("four at 16", 16, "%w*%w*%w*%w*", letters(16))
+	costs("one unbounded and eight optional at 256", 256, "%w*" .. string.rep("%w?", 8), letters(256))
+	costs("two unbounded and four optional at 64", 64, "%w*%w*" .. string.rep("%w?", 4), letters(64))
+	costs("one unbounded and one optional at 32768", 32768, "%a+%a?", letters(32768))
+	costs("one unbounded item at the longest length there is", 65535, "[%w_]+", letters(65535))
+	costs("a %b behind an unbounded item at 256", 256, ".-%b()", string.rep("(", 256))
+	costs(
+		"a %b behind two optional items and one unbounded at 128",
+		128,
+		"%(?%(?.-%b()",
+		string.rep("(", 128)
+	)
+	costs("a lone %b at the longest length", 65535, "%b()", string.rep("(", 65535))
+	costs("sixteen unbounded items over two bytes", 2, string.rep("a*", 16) .. "b", "aa")
+
+	--[[
+		And the pattern the audit sent, on its own string. The declaration refuses it now, which is
+		the fix; if it is ever accepted again this holds it to the same wall, so the regression is
+		a failure here and not only a missing refusal one file over. Against the rule as it was,
+		the declaration was accepted and this read took a quarter of a second.
+	]]
+	local accepted, schema = pcall(function(): any
+		return t.string(0, 40, { pattern = string.rep("%w?", 24) })
+	end)
+
+	if accepted then
+		local codec = Serdes.fromSchema(schema)
+		local packed = hostile(40, letters(24))
+		local started = os.clock()
+		decode(codec, packed, {})
+		local took = os.clock() - started
+
+		fail(
+			`twenty-four optional items were accepted at declaration, and one 24-byte value took `
+				.. `{string.format("%.1f", took * 1000)} ms to refuse against a budget of {BUDGET * 1000}`
+		)
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- The datatype writers refuse what the datatype readers refuse
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		M6 audit, DOC-2 (and REPL-2's root; M4 report finding 23, left open for the bare datatypes).
+
+		The bare `t.vector2`, `t.vector3`, `t.unitVector3` and `t.cframe` writers were `f32` calls
+		and nothing else, and `t.color3`'s clamped a NaN into a 0. The readers refuse a component that is not
+		finite and a direction that is not one. So a NaN or a 400-stud "direction" passed `check`,
+		passed `nw.validate`, was written, and was refused by every peer it reached — and on a
+		replicated channel, refused again on every answer to the resync that followed.
+
+		Each case is asked from both ends: the writer must refuse the value, and the reader must
+		refuse the bytes the old writer put on the wire for it. The second half is what makes the
+		first one the *same* refusal and not a new rule.
+
+		Under lune the datatypes are `@lune/roblox`'s, installed as the globals a module inside
+		Roblox finds without asking; a required module shares the environment (measured, as
+		`tests/editmode_runtime.luau` records). In Studio they are the engine's, and nothing below
+		knows the difference.
+	]]
+	if typeof(game) ~= "Instance" then
+		local roblox: any = require("@lune/roblox")
+		local environment = (getfenv :: any)(0)
+
+		environment.Vector2 = roblox.Vector2
+		environment.Vector3 = roblox.Vector3
+		environment.CFrame = roblox.CFrame
+		environment.Color3 = roblox.Color3
+	end
+
+	local NAN = 0 / 0
+
+	--[[ What the writer said, or nil when it wrote. `check` is the writer run into a parked
+	     buffer, so asking it is asking both. ]]
+	local function said(descriptor: any, value: any): string?
+		return Serdes.fromSchema(descriptor).check(value)
+	end
+
+	local function refusesWith(name: string, descriptor: any, value: any, ...: string)
+		local message = said(descriptor, value)
+
+		if message == nil then
+			fail(`{name}: the writer accepted a value the reader refuses`)
+			return
+		end
+
+		for _, fragment in { ... } do
+			if not string.find(message, fragment, 1, true) then
+				fail(`{name}: "{message}" does not say "{fragment}"`)
+			end
+		end
+
+		--[[ And `write` itself raises, not only `check`: the two are one function, and this is the
+		     line that would notice if they stopped being. ]]
+		local wrote = pcall(Serdes.fromSchema(descriptor).write, value)
+		Buffer.load(nil)
+		check(`{name}: write raises as check says`, not wrote)
+	end
+
+	local function writes(name: string, descriptor: any, value: any)
+		local codec = Serdes.fromSchema(descriptor)
+		local ok, packed = pcall(encode, codec, value)
+
+		if not ok then
+			fail(`{name}: the writer refused it: {tostring(packed)}`)
+			Buffer.load(nil)
+			return
+		end
+
+		local _, failure = decode(codec, packed :: buffer, {})
+		equals(`{name}: and the reader takes what was written`, failure, nil)
+	end
+
+	local function floats(...: number): buffer
+		local values = { ... }
+		local packed = buffer.create(#values * 4)
+
+		for index, value in values do
+			buffer.writef32(packed, (index - 1) * 4, value)
+		end
+
+		return packed
+	end
+
+	--[[ A colour is built through this rather than written out, because selene reads a literal
+	     outside 0..1 in `Color3.new` as a mistake — which is the point of every colour below. ]]
+	local function colour(r: number, g: number, b: number): Color3
+		return Color3.new(r, g, b)
+	end
+
+	-- Not finite.
+	local nonFinite: { [string]: number } =
+		{ NaN = NAN, ["an infinity"] = math.huge, ["a negative infinity"] = -math.huge }
+
+	for label, bad in nonFinite do
+		refusesWith(`a vector3 holding {label}`, t.vector3, Vector3.new(1, bad, 2), "vector3", "not finite")
+		rejects(`the bytes of a vector3 holding {label}`, t.vector3, floats(1, bad, 2), "non-finite vector3")
+
+		refusesWith(`a vector2 holding {label}`, t.vector2, Vector2.new(bad, 2), "vector2", "not finite")
+		rejects(`the bytes of a vector2 holding {label}`, t.vector2, floats(bad, 2), "non-finite vector2")
+
+		refusesWith(`a cframe at {label}`, t.cframe, CFrame.new(1, 2, bad), "cframe", "not finite")
+		rejects(`the bytes of a cframe at {label}`, t.cframe, floats(1, 2, bad, 0, 0, 0), "non-finite cframe")
+
+		refusesWith(`a direction holding {label}`, t.unitVector3, Vector3.new(bad, 0, 0), "not finite")
+	end
+
+	writes("a finite vector3", t.vector3, Vector3.new(1.5, -2.25, 1024))
+	writes("a finite vector2", t.vector2, Vector2.new(1.5, -2.25))
+	writes("a cframe with a rotation", t.cframe, CFrame.new(1, 2, 3) * CFrame.Angles(0.3, 1, -0.5))
+	writes("the largest f32 there is", t.vector3, Vector3.new(3.4028234663852886e38, 0, 0))
+
+	--[[ A rotation that is not a number, which `@lune/roblox` will not build — its constructor
+	     orthonormalises — and Roblox's will. The writer asks a cframe two things, so a table
+	     answering both stands in; the real one is in `tests/roblox_runtime.luau`. ]]
+	local spun: any = {
+		Position = Vector3.new(1, 2, 3),
+		ToAxisAngle = function(): (Vector3, number)
+			return Vector3.new(NAN, 0, 0), NAN
+		end,
+	}
+
+	refusesWith("a cframe whose rotation is NaN", t.cframe, spun, "cframe", "not finite")
+	rejects("the bytes of one", t.cframe, floats(1, 2, 3, NAN, 0, 0), "non-finite cframe")
+	refusesWith("and the compact spelling", t.cframe(t.i16(-2048, 2048)), spun, "cframe", "not finite")
+	writes(
+		"a compact cframe",
+		t.cframe(t.i16(-2048, 2048)),
+		CFrame.new(1, 2, 3) * CFrame.Angles(0.3, 1, -0.5)
+	)
+
+	-- Not a direction.
+	local UNIT = "vector3 is not a unit vector"
+
+	refusesWith("a direction 400 long", t.unitVector3, Vector3.new(400, 0, 0), "length 400", "value.Unit")
+	rejects("its bytes", t.unitVector3, floats(400, 0, 0), UNIT)
+	refusesWith("the zero vector as a direction", t.unitVector3, Vector3.new(0, 0, 0), "length 0")
+	rejects("its bytes", t.unitVector3, floats(0, 0, 0), UNIT)
+	refusesWith("a direction just past the tolerance", t.unitVector3, Vector3.new(0, 1.002, 0), "unitVector3")
+	rejects("its bytes", t.unitVector3, floats(0, 1.002, 0), UNIT)
+	writes("a direction just inside it", t.unitVector3, Vector3.new(0, 1.0005, 0))
+	writes("a unit vector", t.unitVector3, Vector3.new(0.6, 0, -0.8))
+	writes("a plain vector3 of any length", t.vector3, Vector3.new(400, 0, 0))
+
+	--[[ With a component named. A float component arrives as it was sent; a quantised one arrives
+	     as the nearest step, and it is the length of *that* the reader measures — three bytes, each
+	     the count of steps from -1. ]]
+	local floated = t.unitVector3(t.f32(-1, 1))
+	local quantised = t.unitVector3(t.quantized(-1, 1, 2 / 254))
+
+	refusesWith("a float-component direction that is not one", floated, Vector3.new(0.6, 0.6, 0), "length")
+	rejects("its bytes", floated, floats(0.6, 0.6, 0), UNIT)
+	writes("and one that is", floated, Vector3.new(0.6, 0.8, 0))
+
+	refusesWith("a quantised direction that is not one", quantised, Vector3.new(0.6, 0.6, 0), "length")
+	rejects("its bytes", quantised, bytes(203, 203, 127), UNIT)
+	writes("and one that is", quantised, Vector3.new(0.6, 0.8, 0))
+
+	--[[
+		**The same line, from both sides.** A direction near the edge of the tolerance is where two
+		derivations of "close enough" would part, and a relayed direction lives there: it arrived a
+		step's worth off unit and is sent on as it is. So vectors are drawn across the edge — from
+		well inside the slack to well outside it — and each is asked of the writer and of the
+		reader, the reader through a twin schema that writes the same three components with no
+		vector around them. They have to agree on every one.
+	]]
+	local function edge(name: string, direction: any, component: any, slack: number)
+		local unit = Serdes.fromSchema(direction)
+		--[[ Through `any`: `component` is a schema the analyzer cannot see into from here, and
+		     `t.struct`'s type function refuses a field it cannot. ]]
+		local twin = Serdes.fromSchema((t :: any).struct({ a = component, b = component, c = component }))
+		local parted = 0
+		local taken = 0
+		local turned = 0
+
+		math.randomseed(20261204)
+
+		for _ = 1, 4000 do
+			--[[ A random direction, stretched to a length within three slacks of 1. ]]
+			local x, y, z = math.random() - 0.5, math.random() - 0.5, math.random() - 0.5
+			local length = math.sqrt(x * x + y * y + z * z)
+
+			if length < 1e-3 then
+				continue
+			end
+
+			local stretch = (1 + (math.random() * 6 - 3) * slack) / length
+			local value = Vector3.new(x * stretch, y * stretch, z * stretch)
+
+			--[[ Off the component's own range is the number writer's refusal, not this one. ]]
+			if math.abs(value.X) > 1 or math.abs(value.Y) > 1 or math.abs(value.Z) > 1 then
+				continue
+			end
+
+			local writer = unit.check(value) == nil
+
+			twin.write({ a = value.X, b = value.Y, c = value.Z })
+			local packed = Buffer.take()
+			local _, failure = decode(unit, packed, {})
+			local reader = failure == nil
+
+			if writer ~= reader then
+				parted += 1
+			elseif writer then
+				taken += 1
+			else
+				turned += 1
+			end
+		end
+
+		equals(`{name}: vectors the writer and the reader disagree on`, parted, 0)
+		check(
+			`{name}: the draw crossed the edge ({taken} taken, {turned} refused)`,
+			taken > 400 and turned > 400
+		)
+	end
+
+	edge("a float direction", floated, t.f32(-1, 1), 1e-3)
+	edge("a quantised direction", quantised, t.quantized(-1, 1, 2 / 254), 1e-3 + math.sqrt(3) / 254)
+
+	--[[ The relay itself: a direction is sent, read, and sent on as it was read. What arrives is up
+	     to a step off the unit sphere, and the writer must take every one the reader gave. ]]
+	local relay = Serdes.fromSchema(quantised)
+	local turnedAway = 0
+
+	for _ = 1, 2000 do
+		local x, y, z = math.random() - 0.5, math.random() - 0.5, math.random() - 0.5
+		local length = math.sqrt(x * x + y * y + z * z)
+
+		if length < 1e-3 then
+			continue
+		end
+
+		relay.write(Vector3.new(x / length, y / length, z / length))
+		local arrived, failure = decode(relay, (Buffer.take()), {})
+
+		if failure ~= nil or relay.check(arrived) ~= nil then
+			turnedAway += 1
+		end
+	end
+
+	equals("quantised directions the writer refuses to send on after reading them", turnedAway, 0)
+
+	--[[
+		A colour is the kind the rule above asks least of. No reader refuses a byte of one, so
+		there is nothing for the writer to agree with, and a channel past 1 is a legal `Color3` a
+		game sends on purpose — an overbright light. It is clamped, as it always was, and these
+		hold the clamp in place: the first cut of this fix raised on `Color3.new(2, 0, 0)`, which
+		would have turned a colour that arrived one shade off into an error at `:send`.
+	]]
+	local tint = Serdes.fromSchema(t.color3)
+
+	local function arrives(name: string, sent: Color3, r: number, g: number, b: number)
+		equals(`{name}: check takes it`, tint.check(sent), nil)
+
+		local ok, packed = pcall(encode, tint, sent)
+
+		if not ok then
+			fail(`{name}: the writer refused a colour it should clamp: {tostring(packed)}`)
+			Buffer.load(nil)
+			return
+		end
+
+		local arrived, failure = decode(tint, packed :: buffer, {})
+		equals(`{name}: decodes`, failure, nil)
+		check(`{name}: arrives as ({r}, {g}, {b})`, arrived == Color3.fromRGB(r, g, b))
+	end
+
+	arrives("an overbright red", colour(2, 0, 0), 255, 0, 0)
+	arrives("a channel of 1.2", colour(1.2, 0.5, 0), 255, 128, 0)
+	arrives("a channel under zero", colour(0, -0.5, 1), 0, 0, 255)
+	arrives("a channel one byte over", colour(256 / 255, 0, 0), 255, 0, 0)
+	arrives("an infinite channel, each way", colour(math.huge, -math.huge, 0), 255, 0, 0)
+	arrives("a rounding past each end of the scale", colour(1.0000001, -0.0000001, 1.0019), 255, 0, 255)
+	writes("the whole scale", t.color3, colour(0, 0.5, 1))
+
+	--[[ NaN is the one channel no byte means. The old writer's clamp let it through and the byte
+	     store made 0 of it, so a colour arrived that its sender never held. Each channel in
+	     turn, because the check is three comparisons and two of them could be missing. ]]
+	refusesWith("a NaN red", t.color3, colour(NAN, 0, 0), "this value holds a color3", "NaN")
+	refusesWith("a NaN green", t.color3, colour(0, NAN, 0), "this value holds a color3", "NaN")
+	refusesWith("a NaN blue", t.color3, colour(0, 0, NAN), "this value holds a color3", "NaN")
+
+	-- Where the value sat.
+	local nested = t.struct({ n = t.u8, pose = t.struct({ at = t.vector3, tint = t.color3 }) })
+
+	refusesWith(
+		"a vector two structs down is named by its path",
+		nested,
+		{ n = 1, pose = { at = Vector3.new(NAN, 0, 0), tint = Color3.new() } },
+		'field "pose.at" holds a vector3'
+	)
+	refusesWith(
+		"and the field beside it by its own",
+		nested,
+		{ n = 1, pose = { at = Vector3.new(1, 0, 0), tint = colour(0, NAN, 0) } },
+		'field "pose.tint" holds a color3 with a channel that is NaN'
+	)
+
+	for index, stained in { colour(NAN, 1, 1), colour(1, NAN, 1), colour(1, 1, NAN) } do
+		refusesWith(
+			`a NaN in channel {index} of a nested colour is named by its path`,
+			nested,
+			{ n = 1, pose = { at = Vector3.new(1, 0, 0), tint = stained } },
+			'field "pose.tint" holds a color3'
+		)
+	end
+	refusesWith(
+		"an element of an array is named by the array's field",
+		t.struct({ shots = t.array(t.unitVector3, 0, 4) }),
+		{ shots = { Vector3.new(0, 1, 0), Vector3.new(0, 2, 0) } },
+		'field "shots" holds a vector3'
+	)
+	--[[ Built after the nested struct, so a path that was not put back would show here. ]]
+	refusesWith(
+		"a payload that is the vector has no field to name",
+		t.vector3,
+		Vector3.new(NAN, 0, 0),
+		"this value holds"
+	)
+
+	--[[ The replicated path asks for one node at a time and knows the path itself. ]]
+	local writeNode = Serdes.nodeCodec(Ir.lower(t.unitVector3).root, "pose.facing")
+	local ok, message = pcall(writeNode, Vector3.new(0, 0, 0), {})
+	Buffer.load(nil)
+	check("a node writer refuses the zero direction", not ok)
+	check(
+		"and names the path it was given",
+		string.find(tostring(message), 'field "pose.facing" holds a vector3', 1, true) ~= nil
+	)
+
+	local writeBare = Serdes.nodeCodec(Ir.lower(t.vector3).root)
+	local okBare, bare = pcall(writeBare, Vector3.new(NAN, 0, 0), {})
+	Buffer.load(nil)
+	check(
+		"and without one says so",
+		not okBare and string.find(tostring(bare), "this value holds a vector3", 1, true) ~= nil
+	)
 end
 
 -- ---------------------------------------------------------------------------------------------
