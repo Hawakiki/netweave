@@ -1,5 +1,5 @@
 --!strict
--- netweave:expect 37
+-- netweave:expect 40
 
 --[[
 	The negative controls for the declaration surface. Every statement below **must** fail
@@ -285,6 +285,33 @@ end)
 local _notAPolicy: nw.Policy<{ x: number }> = function() end -- netweave:reject Configured<{ x: number }>
 local _notASnapshot: nw.Snapshot = { rules = "quiet", limits = {} } -- netweave:reject but got 'string'
 local _notAnObserver: nw.Observer = function(_rejection: number) end -- netweave:reject '(Rejection) -> ()'
+
+--[[
+	**A composed policy takes no configuration, and the type says so** (issue #8).
+
+	`nw.all` was typed to return `Policy<T>`, the shape that can be called with a table of options,
+	while the value it builds has no factory to hand them to — so `nw.all(alive)({})` type-checked and
+	raised on every run. It returns `nw.Configured<T>` now, which attaches wherever a policy goes and
+	has no call.
+
+	The second line is the control, and was refused before the first one was: a policy already given
+	its options is the other value of that type, so the two lines have to carry the same diagnostic.
+	If only the first stops erroring, `nw.all`'s return has widened again; if both do, `Configured`
+	has become callable or `any`.
+]]
+local _reconfiguredComposition = nw.all(allow)({}) -- netweave:reject Cannot call a value of type Configured
+local _configuredTwice = allow({})({}) -- netweave:reject Cannot call a value of type Configured
+
+--[[ And the narrower type still carries its payload: a composition over one request is not a policy
+     over another. This is the line that notices if `nw.all`'s return turns into `any`, which would
+     also make the call above an error-free one — two lines, so the two causes read differently. ]]
+local onlyX = nw.policy(function()
+	return function(_ctx: nw.Ctx, _request: { x: number })
+		return nw.allow()
+	end
+end)
+
+local _wrongPayload: nw.Configured<{ y: string }> = nw.all(onlyX) -- netweave:reject Configured<{ y: string }>
 
 --[[
 	**A misspelt key is refused, and so is a key of the wrong type** (M4 report finding 45).

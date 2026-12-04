@@ -91,7 +91,8 @@ local UNCOVERED: { [string]: string } = {}
 	drift from what it lists (`CLAUDE.md` §9).
 ]]
 local FAMILIES: { { values: { string }, type: string } } = {
-	{ values = { "policy", "all" }, type = "Policy" },
+	{ values = { "policy" }, type = "Policy" },
+	{ values = { "all" }, type = "Configured" },
 	{ values = { "allow", "deny" }, type = "Verdict" },
 	{ values = { "validate" }, type = "Trusted" },
 	{ values = { "observe" }, type = "Observer" },

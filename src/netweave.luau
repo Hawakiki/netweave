@@ -422,9 +422,20 @@ export type Settings = Config.Settings
 	@type Policy<T> Policy<T>
 	@within netweave
 
-	What `nw.policy` and `nw.all` return, and what `authorize` takes: a policy over a payload `T`.
+	What `nw.policy` returns: a policy over a payload `T`, attachable as it is or called with a table
+	of options to produce a [Configured].
 ]=]
 export type Policy<T> = Policy.Policy<T>
+
+--[=[
+	@type Configured<T> Configured<T>
+	@within netweave
+
+	What `nw.all` returns, what a policy called with its options returns, and what `authorize` takes:
+	a policy over a payload `T` that attaches and cannot be configured further. Every `nw.Policy<T>`
+	is one, so this is the type for a parameter or a field that holds "some policy".
+]=]
+export type Configured<T> = Policy.Configured<T>
 
 --[=[
 	@type Check<T> (ctx: Ctx, payload: T) -> Verdict

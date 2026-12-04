@@ -264,6 +264,9 @@ says which channel it was meant for, so `todo(` in a diff is a question somebody
 ## What does not type-check
 
 `nw.all()` with no arguments is refused at declaration: it composes policies and was given none.
+And the composition is not itself configurable: `nw.all(policy.alive)({ ... })` is refused at
+analysis, because `nw.all` returns `nw.Configured<T>` — the policy without the call — which is also
+what `policy.ownsSlot({ slots = 3 })` is. Configure the members; annotate "some policy" with that type.
 A factory that returns something other than a function is refused when the policy is attached. And a
 `signal` with `authorize` is refused at analysis, which is the flip side of this step: if a channel
 needs approving, it was a `command` (`docs/DESIGN-API.md` §5, §6).

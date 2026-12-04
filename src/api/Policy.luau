@@ -134,7 +134,25 @@ export type Factory<T> = (config: any) -> (Check<T>, ...Stage?)
 	measured. So the call returns the record: a *reconfigured* policy is a `Configured<T>`, which is
 	what everything here accepts, and `Policy<T>` is that record plus the one call that produces one.
 	Calling a configured policy again was never a shape anyone wrote.
+
+	`nw.all` returns the record as well, not `Policy<T>` (issue #8). A composition has no factory to
+	hand a configuration to, so its call raises every time; typed `Policy<T>`, `nw.all(alive)({})`
+	passed analysis and failed at load. The value still carries the metatable — `callable` builds
+	both — because the runtime message is what a game without the analyzer reads.
 ]]
+
+--[=[
+	@interface Configured<T>
+	@within Policy
+	.__nwCheck Check<T> -- private: the function the transport calls
+	.__nwStages { Stage } -- private: the server stages it carries
+
+	A policy that is ready to attach and takes no further configuration: what calling a policy with
+	its options returns, and what [Policy.all] returns. It goes wherever a policy goes — `authorize`,
+	or another [Policy.all] — and has no call.
+
+	Every [Policy] is one, so a parameter typed `Configured<T>` accepts a policy in either form.
+]=]
 export type Configured<T> = {
 	__nwCheck: (ctx: Context.Ctx, payload: T) -> Verdict,
 	__nwStages: { Stage },
@@ -334,7 +352,7 @@ end
 	@within Policy
 	@function all
 	@param ... Configured<T> -- a policy, bare or reconfigured; evaluated left to right
-	@return Policy<T>
+	@return Configured<T> -- attachable as `authorize` or to another `nw.all`; it cannot be called
 
 	Every policy must allow. The first denial wins and the rest do not run.
 
@@ -345,13 +363,18 @@ end
 	A value passed to [Policy.allow] is threaded onward, so policies compose as a narrowing
 	pipeline: the second sees what the first approved, not what arrived.
 
+	:::caution
+	The composition takes no configuration: configure the members, not the result.
+	`nw.all(policy.alive)({ ... })` is a type error, and raises at load where nothing checks types.
+	:::
+
 	:::note
 	Order is the cheap check first. `policy.alive` reads one property; a distance check reads a
 	character, then a part, then subtracts two vectors. Under a flood that difference is the whole
 	cost of the channel.
 	:::
 ]=]
-function Policy.all<T>(...: Configured<T>): Policy<T>
+function Policy.all<T>(...: Configured<T>): Configured<T>
 	local count = select("#", ...)
 
 	if count == 0 then

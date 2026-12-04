@@ -464,14 +464,46 @@ end
 
 type Kit = { primary: number }
 
---[[ `nw.Policy<T>`: the return of `nw.policy` and of `nw.all`, and the type of `authorize`. ]]
+--[[ `nw.Policy<T>`: the return of `nw.policy`, attachable bare or called with its options. ]]
 local canEquip: nw.Policy<Kit> = nw.policy(function()
 	return function(_ctx: nw.Ctx, request: Kit)
 		return if request.primary > 0 then nw.allow(request) else nw.deny("nothing equipped")
 	end
 end)
 
-local _both: nw.Policy<Kit> = nw.all(canEquip, canEquip)
+--[[
+	`nw.Configured<T>`: the return of `nw.all` and of a policy called with its options, and what
+	`authorize` takes (issue #8). It is `nw.Policy<T>` without the call, so every use below is one
+	that does not need it: named, composed again, held by a parameter in either form, and attached.
+	`tests/api_reject.luau` holds the call.
+]]
+local both: nw.Configured<Kit> = nw.all(canEquip, canEquip)
+local withOptions: nw.Configured<Kit> = canEquip({ slots = 3 })
+local _nested: nw.Configured<Kit> = nw.all(both, withOptions, canEquip)
+local _bareIsOne: nw.Configured<Kit> = canEquip
+
+local function guardedBy(_policy: nw.Configured<Kit>) end
+
+guardedBy(both)
+guardedBy(withOptions)
+guardedBy(canEquip)
+
+local kits = nw.namespace("kits", {
+	equip = nw.command({ data = t.struct({ primary = t.u8 }), rate = 5, authorize = both }),
+	swap = nw.command({
+		data = t.struct({ primary = t.u8 }),
+		rate = 5,
+		authorize = nw.all(both, withOptions),
+	}),
+})
+
+kits.server.equip:listen(function(_ctx, kit)
+	local _primary: number = kit.primary
+end)
+
+kits.server.swap:listen(function(_ctx, kit)
+	local _primary: number = kit.primary
+end)
 
 --[[ `nw.Check<T>` and `nw.Factory<T>`: the two halves before `nw.policy` wraps them, for a game that
      keeps them as values — a factory in one module, the wrapping in the declaration file. ]]
