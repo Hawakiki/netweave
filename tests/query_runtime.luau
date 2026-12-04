@@ -520,6 +520,20 @@ do
 	--[[ Nobody attached `:handle`. The queue that keeps a listener-less signal is deliberately not
 	     used here: the caller is on a deadline, and holding the request until a handler shows up
 	     turns an immediate answer into a timeout. ]]
+	--[[ Through `nw.observe`, beside the rig's own observer, because the player is the half of the
+	     record the rig does not keep: the server's report names who asked, the caller's cannot. ]]
+	local serverSaw = 0
+	local serverPlayer: any = nil
+	local serverReason = ""
+
+	nw.observe(function(rejection)
+		if rejection.stage == "queue" then
+			serverSaw += 1
+			serverPlayer = rejection.player
+			serverReason = rejection.reason
+		end
+	end)
+
 	local answer = callOn(getLoadout, 1)
 
 	pump()
@@ -530,6 +544,81 @@ do
 		"and a reason naming the missing handler",
 		string.find(answer.reason or "", "handler", 1, true) ~= nil
 	)
+
+	--[[
+		A missing handler is the game's own server code, so the server is where it has to show.
+
+		Until issue #6 it showed only on the caller: the request was declined with `UNHANDLED` and
+		nothing was reported on the end that declined it, while `Observer`'s docs said every refusal
+		code had already been reported on the server at the stage that made it. A game watching its
+		server's console learned nothing; the evidence was on each client that asked.
+
+		`queue` is the stage, because it is the one that already means "nothing is listening on this
+		channel" — a query keeps no backlog, so its first request is the overflow.
+	]]
+	equals("the server reported the missing handler once", reportsMatching("queue:test.q1:"), 1)
+	equals("to nw.observe, at queue", serverSaw, 1)
+	equals("naming the player who asked", serverPlayer, alice)
+	check("and the fix", string.find(serverReason, ":handle", 1, true) ~= nil)
+
+	equals(
+		"the caller still sees its own query rejection",
+		reportsMatching("query:test.q1:no handler is attached on the server"),
+		1
+	)
+	equals("and that is everything that was reported", #reported, 2)
+
+	--[[ Both ends are in this process, so one snapshot holds the server's count and the caller's.
+	     Read through `any`: the snapshot is keyed by strings the type cannot promise are present. ]]
+	local stages: any = nw.diagnostics().channels["test.q1"]
+
+	check("nw.diagnostics() has the channel", stages ~= nil)
+	equals("counted once at queue", if stages and stages.queue then stages.queue.count else 0, 1)
+	equals("and once at query", if stages and stages.query then stages.query.count else 0, 1)
+end
+
+do
+	reset()
+
+	--[[
+		The handler was there when the packet was read and gone when its thread ran.
+
+		`:handle` cannot be detached, but a namespace can be reset out from under an in-flight call,
+		and a policy runs between the read and the handler — which is where this one takes it away.
+		The answer is the same `UNHANDLED` and so is the report: the exit is rare, and a rare silent
+		exit on the receive path is the kind the fuzzer keeps finding.
+	]]
+	local vanishing = queryOf(7, {
+		args = t.u8(0, 2),
+		returns = Loadout,
+		rate = 100,
+		timeout = 5,
+		authorize = nw.policy(function()
+			return function()
+				byId[7].handler = nil
+				return nw.allow()
+			end
+		end),
+	})
+
+	byId[7] = vanishing
+
+	vanishing.handler = function()
+		fail("a handler that was removed must not run")
+		return { primary = 0, secondary = 0 }
+	end
+
+	local answer = callOn(vanishing, 1)
+
+	pump()
+
+	check("the caller was answered", answer.done)
+	equals("with no value", answer.value, nil)
+	equals("the server reported it at queue", reportsMatching("queue:test.q7:"), 1)
+	equals("the caller saw its query rejection", reportsMatching("query:test.q7:no handler"), 1)
+	equals("and the slot it had taken was given back", serverQuery.inflight(alice), 0)
+
+	byId[7] = nil
 end
 
 do

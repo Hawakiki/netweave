@@ -84,10 +84,10 @@ export type Severity = "off" | "warn" | "error"
 	.budget Severity? -- a sender over the channel's declared `rate`
 	.authorize Severity? -- a policy said no
 	.handler Severity? -- the game's own handler threw
-	.queue Severity? -- a channel with no listener overflowed its queue
+	.queue Severity? -- a channel with no listener overflowed its queue, or a query arrived with no handler
 	.send Severity? -- an outgoing payload was refused before it left
 	.protocol Severity? -- a peer joined on a different set of channel definitions
-	.query Severity? -- a call came back without an answer
+	.query Severity? -- a call came back without an answer; on a server, a repeated call id or a player at `callsInFlight`
 	.direction Severity? -- a peer sent on a channel it is the receiver of
 	.replicate Severity? -- a replicated channel is holding more baselines than its limit allows
 	.rateUnbounded Severity? -- a `rate` so large it cannot bind, declared as if it were a limit
@@ -512,7 +512,7 @@ local RULES: { [string]: Rule } = {
 		default = "warn",
 		floor = "off",
 		wire = true,
-		summary = "a channel with no listener overflowed its queue",
+		summary = "a channel with no listener overflowed its queue, or a query arrived with no handler",
 	},
 	protocol = {
 		--[[ Loud, because a mismatch means that client cannot play at all — a redeploy, not a
@@ -539,7 +539,7 @@ local RULES: { [string]: Rule } = {
 		default = "warn",
 		floor = "off",
 		wire = true,
-		summary = "a call came back without an answer",
+		summary = "a call came back without an answer; on a server, a repeated call id or a player at callsInFlight",
 	},
 	direction = {
 		--[[ Loud, like `protocol`: nobody sends on a channel they receive on by accident, so the

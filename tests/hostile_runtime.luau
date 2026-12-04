@@ -989,6 +989,253 @@ do
 	Asked.rate = previous
 end
 
+do
+	reset()
+	queries.forget(mallory)
+
+	--[[
+		A query nobody handles, asked two thousand times.
+
+		The missing `:handle` is the game's defect and the rate it is reported at is the peer's: a
+		client can send this request as often as `rate` lets it, for as long as the handler stays
+		missing. Until issue #6 the server said nothing at all here, which is the one thing §9 rules
+		out; now that it reports, the report has to cost what every other refusal costs — a constant
+		reason, so nothing is built per packet.
+
+		Counted rather than weighed (`CLAUDE.md` §9): a reason built per packet differs per packet,
+		so the set of strings two thousand refusals produced is the allocation, exactly.
+	]]
+	local previous = Asked.handler
+	Asked.handler = nil
+
+	local FLOODS = 20
+	local PER_BATCH = 100
+
+	local distinct: { [string]: boolean } = {}
+	local kinds = 0
+	local unhandled = 0
+	local survivedAll = true
+
+	--[[ The console is what the suppression protects, and it is the part a peer would otherwise
+	     write. Counted from the first refusal, so the figure is the whole flood's. ]]
+	local lines = 0
+
+	Observer.setSink(function()
+		lines += 1
+	end)
+
+	for flood = 1, FLOODS do
+		reset()
+		at += 1000
+		budget.forget(mallory)
+
+		for index = 1, PER_BATCH do
+			Batch.writeRequest(Asked, (flood - 1) * PER_BATCH + index, { n = index % 256 })
+		end
+
+		local survived = feed()
+
+		survivedAll = survivedAll and survived
+
+		for _, entry in reports do
+			if entry.stage == "queue" and entry.channel == Asked.qualified then
+				unhandled += 1
+			end
+
+			if not distinct[entry.reason] then
+				distinct[entry.reason] = true
+				kinds += 1
+			end
+		end
+
+		if #replies ~= PER_BATCH or #reports ~= PER_BATCH then
+			fail(`flood {flood}: {#replies} replies and {#reports} reports for {PER_BATCH} requests`)
+		end
+
+		for _, reply in replies do
+			if reply.status ~= Batch.UNHANDLED then
+				fail(`flood {flood}: call {reply.call} was answered {reply.status}, not UNHANDLED`)
+				break
+			end
+		end
+	end
+
+	check("a flood at an unhandled query does not raise", survivedAll)
+	equals("every request was reported on the server, at queue", unhandled, FLOODS * PER_BATCH)
+	equals("with one reason between them", kinds, 1)
+	equals("nothing was handled", delivered, 0)
+	equals("and no call slot was taken for any of it", queries.inflight(mallory), 0)
+
+	--[[ `queue` defaults to `warn`, so two thousand of these are `repeatsPerDiagnostic` lines and
+	     then nothing: the report goes through the suppression every other refusal goes through. ]]
+	equals("and the console said it three times, then went quiet", lines, 3)
+
+	Observer.setSink(nil)
+	Asked.handler = previous
+end
+
+do
+	reset()
+	queries.forget(mallory)
+	Config.configure({ limits = { callsInFlight = 64 } })
+
+	--[[
+		The two refusals the call accounting makes itself, each asked for two thousand times.
+
+		Both are reached by a peer writing bytes: repeat a call id that is still in flight, or keep
+		asking while every slot is held. `Query.enter` built both reasons per packet — the repeat's
+		carried the call id, the limit's carried the count — so the refusal that exists to make a
+		flood cheap bought the peer a string each time. M3 phase 9 made every reason in `Inbound`
+		constant and did not reach the one module beside it.
+
+		Counted rather than weighed (`CLAUDE.md` §9). The repeat's reason differed per id, so fifty
+		parked calls are fifty strings. The limit's reason differed per *count*, which a flood alone
+		does not move — so the calls are let go ten at a time between floods, and what is counted is
+		whether the reason follows them.
+	]]
+	local PARKED = 50
+	local PER_BATCH = 100
+
+	local parked: { thread } = {}
+	local previous = Asked.handler
+
+	Asked.handler = function()
+		table.insert(parked, coroutine.running())
+		coroutine.yield()
+		return { v = 1 }
+	end
+
+	at += 1000
+	budget.forget(mallory)
+
+	for id = 1, PARKED do
+		Batch.writeRequest(Asked, id, { n = 1 })
+	end
+
+	local survivedAll = feed()
+
+	equals("fifty calls are parked in handlers", queries.inflight(mallory), PARKED)
+	equals("and nothing was refused on the way in", #reports, 0)
+
+	local function flood(
+		rounds: number,
+		firstId: number,
+		cycle: number,
+		status: number
+	): (number, { [string]: boolean }, number)
+		local distinct: { [string]: boolean } = {}
+		local kinds = 0
+		local refused = 0
+
+		for round = 1, rounds do
+			reset()
+			at += 1000
+			budget.forget(mallory)
+
+			for index = 1, PER_BATCH do
+				local sequence = (round - 1) * PER_BATCH + index - 1
+
+				Batch.writeRequest(Asked, firstId + sequence % cycle, { n = 1 })
+			end
+
+			local survived = feed()
+
+			survivedAll = survivedAll and survived
+
+			for _, entry in reports do
+				if entry.stage == "query" then
+					refused += 1
+				end
+
+				if not distinct[entry.reason] then
+					distinct[entry.reason] = true
+					kinds += 1
+				end
+			end
+
+			if #replies ~= PER_BATCH or #reports ~= PER_BATCH then
+				fail(`round {round}: {#replies} replies and {#reports} reports for {PER_BATCH} requests`)
+			end
+
+			for _, reply in replies do
+				if reply.status ~= status then
+					fail(`round {round}: call {reply.call} was answered {reply.status}, not {status}`)
+					break
+				end
+			end
+		end
+
+		return refused, distinct, kinds
+	end
+
+	--[[ Every id already in flight, over and over. ]]
+	local repeats, _, repeatKinds = flood(20, 1, PARKED, Batch.REFUSED)
+
+	equals("every repeated call id was refused at query", repeats, 20 * PER_BATCH)
+	equals("with one reason between them, whichever id it was", repeatKinds, 1)
+	equals("and the fifty still hold exactly their slots", queries.inflight(mallory), PARKED)
+
+	--[[
+		Over the limit, with the limit lowered under calls already in flight — which is what a game
+		reaching for `callsInFlight` during an attack does. Fresh ids, so none of these is a repeat.
+
+		Ten parked calls are released before each flood but the last, so the count this player holds
+		goes 50, 40, 30, 20, 10 against a limit of 10: five different counts, all of them refused.
+	]]
+	Config.configure({ limits = { callsInFlight = 10 } })
+
+	local busyDistinct: { [string]: boolean } = {}
+	local busyKinds = 0
+	local busy = 0
+	local nextId = 1000
+
+	for step = 1, 5 do
+		local refused, distinct = flood(4, nextId, 4 * PER_BATCH, Batch.BUSY)
+
+		nextId += 4 * PER_BATCH
+		busy += refused
+
+		for reason in distinct do
+			if not busyDistinct[reason] then
+				busyDistinct[reason] = true
+				busyKinds += 1
+			end
+		end
+
+		if step < 5 then
+			for _ = 1, 10 do
+				local thread = table.remove(parked) :: thread
+				coroutine.resume(thread)
+			end
+
+			equals(`step {step}: ten slots came back`, queries.inflight(mallory), PARKED - step * 10)
+		end
+	end
+
+	equals("every call past the limit was refused at query", busy, 5 * 4 * PER_BATCH)
+	equals("with one reason between them, however many were held", busyKinds, 1)
+
+	--[[ The detail a game needs is the limit, and that survives: the reason is rebuilt when the
+	     limit moves, which is a `nw.configure` call rather than a packet. ]]
+	local named = false
+
+	for reason in busyDistinct do
+		named = named or string.find(reason, "10", 1, true) ~= nil
+	end
+
+	check("and it still names the limit", named)
+	check("none of it raised", survivedAll)
+
+	for _, thread in parked do
+		coroutine.resume(thread)
+	end
+
+	equals("the last ten slots come back when their handlers return", queries.inflight(mallory), 0)
+
+	Asked.handler = previous
+	Config.reset()
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- G4 as a property, not as a list of paths that were fixed
 -- ---------------------------------------------------------------------------------------------

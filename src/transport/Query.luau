@@ -66,6 +66,19 @@ local REASON: { [number]: string } = {
 }
 table.freeze(REASON)
 
+--[[
+	A call id sent again while its first use is still in flight. One string, because a peer chooses
+	how often it is said: this carried the call id until issue #6's follow-up, so a client cycling
+	through the ids it had parked bought a string per packet from the check that exists to make that
+	flood cheap — the defect M3 phase 9 took out of `Inbound` and did not look for here
+	(`CLAUDE.md` §9, "count it"; `tests/hostile_runtime.luau` counted 50 reasons for 50 ids).
+
+	The id is not kept anywhere else. It is the client's own number, it names nothing on the server,
+	and `nw.observe` already receives the channel and the player.
+]]
+local REPEATED_CALL = "a call id that is already in flight was sent again, so the repeat was refused "
+	.. "and the first call keeps its slot"
+
 --[[ One record per outstanding call, on the calling side.
 
      This allocates, and it is the same argument `Context.detached` makes: a query has already paid
@@ -165,6 +178,29 @@ function Query.new(config: Config): Query
 	--[[ Reused by `tick`, which cannot resume a thread while it is walking `pending` — see there. ]]
 	local expired: { number } = {}
 
+	--[[
+		What a player over `callsInFlight` is told, rebuilt when the limit moves and not otherwise.
+
+		It carried the count the player held as well as the limit, and was interpolated per refusal.
+		The count is the limit in the ordinary case and differs only when the limit was lowered under
+		calls already in flight — which is a game reacting to an attack, the moment a reason built
+		per packet is least affordable. The limit is the half a game can act on, and it changes at a
+		`nw.configure` call rather than at a packet; `Inbound`'s `ceilingReason` is the same shape.
+	]]
+	local busyCeiling = -1
+	local busyReason = ""
+
+	local function busy(ceiling: number): string
+		if ceiling ~= busyCeiling then
+			busyCeiling = ceiling
+			busyReason = `this player's calls already in flight are at the callsInFlight limit of {ceiling}, `
+				.. "so this one was answered BUSY. A handler that yields holds its slot until it "
+				.. "returns; nw.configure({ limits = { callsInFlight = n } }) moves the limit"
+		end
+
+		return busyReason
+	end
+
 	local function report(channel: any, who: any?, reason: string)
 		--[[ Zero bytes, and that is honest rather than lazy: a timeout is the absence of a packet
 		     and a refusal code arrived as a packet the reader already counted. Charging either to
@@ -240,7 +276,7 @@ function Query.new(config: Config): Query
 				call budget permanently, which is a denial of service a client writes in one line.
 			]]
 			if record.calls[call] then
-				report(channel, who, `call id {call} is already in flight`)
+				report(channel, who, REPEATED_CALL)
 				send(channel, who, call, Batch.REFUSED, nil)
 				return false
 			end
@@ -252,7 +288,7 @@ function Query.new(config: Config): Query
 				     inside a handler, and a thread does not become cheaper because it is parked in a
 				     different handler — so one player's slow query cannot be paid for out of their
 				     own budget on another channel, which is the point. ]]
-				report(channel, who, `{record.count} calls already in flight, the limit is {ceiling}`)
+				report(channel, who, busy(ceiling))
 				send(channel, who, call, Batch.BUSY, nil)
 				return false
 			end

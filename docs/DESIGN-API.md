@@ -932,6 +932,7 @@ nw.observe(function(rejection)
     -- channel, player, stage, reason, bytes
     -- stage: "parse" | "budget" | "authorize" | "handler"
     --      | "queue" | "send" | "protocol" | "query"
+    --      | "direction" | "replicate"
 end)
 ```
 
@@ -939,6 +940,24 @@ end)
 server sent back as a code. It is not a duplicate of the stage that made the refusal: that one
 fired on the server with the real reason, and this one fires on the end that was waiting, which is
 the end that has to decide what to do next.
+
+**Corrected (issue #6).** "That one fired on the server" was false for one code until then: a query
+with no handler was declined with `UNHANDLED` and the server reported nothing, so the only record of
+a mistake in the server's own code was on each client that asked. It is reported on the server now,
+at stage `queue` — the stage that already meant "the game attached no listener"; a query keeps no
+backlog, so its first request is the overflow. Not a stage of its own, which would have been an
+eleventh name and a new default for a condition the vocabulary already had; and not `handler`, which
+means the game's code ran and raised, and whose `"error"` default buys a traceback of netweave's own
+receive path. `queue` defaults to `"warn"`, and the reason is one constant string, so a client
+asking as fast as `rate` allows costs three console lines and no string built per request
+(`tests/hostile_runtime.luau` counts 2,000 refusals to one reason).
+
+~~`query` is the caller's side~~ **and not only that.** The server reports at `query` too, with the
+player set, for the two refusals its call accounting makes itself: a call id repeated while its
+first use is still in flight, and a player already holding `callsInFlight` calls. It did so before
+this issue; this section and the tutorial described the caller's side alone. Both reasons are
+constant strings for the same reason the one above is — they carried the call id and the held count
+until the same fix, and the same suite counted fifty reasons for fifty repeated ids.
 
 ### 9.1 Observed by default
 
@@ -1014,8 +1033,15 @@ nothing can cross.
 | Severity | On a wire rule | On a declaration rule |
 |---|---|---|
 | `"off"` | silent | the check does not run |
-| `"warn"` | once per channel and stage | reported, and execution continues |
-| `"error"` | **every** occurrence, with a stack | raised |
+| `"warn"` | ~~once per channel and stage~~ up to `repeatsPerDiagnostic` times per channel and stage — three by default — and then suppressed | reported once, and execution continues |
+| `"error"` | ~~**every** occurrence, with a stack~~ the same, **with a traceback** | raised |
+
+**Corrected**, to what `src/api/Config.luau` has said since M3 phase 9. `"warn"` is not once: the
+sink prints `repeatsPerDiagnostic` times and says on the last that it is stopping. `"error"` was
+every occurrence until that phase, and stopped being so because a wire rule fires at a rate the
+*peer* chooses and an `"error"` costs a stack walk — "every time" was a knob a hostile client could
+turn. What `"error"` buys now is the traceback; `nw.observe` receives every rejection and
+`nw.diagnostics()` counts every one at any severity.
 
 `"error"` on a wire rule does not raise and **cannot be made to** — that is G4, and
 `Config.raises` answers `false` for every wire rule at every severity rather than leaving it to a

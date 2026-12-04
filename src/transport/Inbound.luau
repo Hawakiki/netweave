@@ -66,6 +66,23 @@ local NOT_REPLICATED = "a peer asked to be resynchronised on an id that is not a
 local QUEUE_FULL = "no handler is attached and the queue is full, so the oldest was dropped. "
 	.. "Attach a :listen, or raise the queueCapacity limit"
 
+--[[
+	A query with no handler, said on the server (issue #6).
+
+	At `queue`, not a stage of its own and not `handler`. `queue` already means "the game attached no
+	listener" (`PLAN-M3`, the pending-ceiling task, which moved off it for exactly that reason), and
+	a query is the class whose backlog is zero deep: its first request is the overflow. `handler`
+	means the game's code ran and raised, defaults to `error`, and would spend a traceback of
+	netweave's own receive path on a mistake that has no line in it — and because the repeat
+	suppression is per channel and stage, three of these would have silenced the first real raise
+	once the handler was attached. On a query channel `queue` counts nothing else.
+
+	Constant for the reason `QUEUE_FULL` is: the handler is missing for as long as the game leaves it
+	missing, and how often that is said is up to whoever keeps asking.
+]]
+local QUERY_UNHANDLED = "no handler is attached, and a query is declined rather than queued because "
+	.. "its caller is waiting on a deadline. Attach a :handle on the server"
+
 type Queue = {
 	values: { any },
 	senders: { any },
@@ -452,6 +469,7 @@ function Inbound.new(config: Config): Inbound
 		     detached, but a namespace can be reset out from under an in-flight call, and calling nil
 		     here would raise on a thread with nobody to catch it. ]]
 		if not handler then
+			report(channel, who, "queue", QUERY_UNHANDLED, bytes)
 			serving.answer(channel, who, id, Batch.UNHANDLED, nil)
 			return
 		end
@@ -1102,8 +1120,13 @@ function Inbound.new(config: Config): Inbound
 					request is the opposite: the caller is holding a thread against a deadline, so
 					keeping the request until a handler appears converts an immediate, legible
 					"nothing is listening" into a timeout that says nothing at all.
+
+					Reported here as well as answered. The code tells the caller, and the caller is
+					a client: until issue #6 the one machine that could attach the handler was the
+					one that heard nothing about it.
 				]]
 				if isServer and id and channel.class == "query" then
+					report(channel, sender, "queue", QUERY_UNHANDLED, bytes)
 					decline(channel, sender, id, Batch.UNHANDLED)
 					return
 				end

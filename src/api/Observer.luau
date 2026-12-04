@@ -40,10 +40,10 @@ local Observer = {}
 	| `budget` | the sender is over the channel's declared `rate` |
 	| `authorize` | the payload decoded and was in budget, and a policy said no |
 	| `handler` | the packet was delivered and the game's own handler threw |
-	| `queue` | nothing is listening on that channel yet, and the backlog is full |
+	| `queue` | nothing is listening on that channel yet, and the backlog is full — or it is a query, which keeps none |
 	| `send` | netweave refused to put a packet on the wire |
 	| `protocol` | the peer is on a different set of channel definitions |
-	| `query` | a `nw.query` call came back without an answer |
+	| `query` | a `nw.query` call came back without an answer — or, on a server, its call accounting refused one |
 
 	The first three are worth separating because they mean different things about the sender.
 	`parse` is a stale client or an attacker; `budget` is a flood; `authorize` is a player asking
@@ -53,8 +53,13 @@ local Observer = {}
 	other that no handler is attached and the backlog has started dropping. Both are the kind of
 	thing that is otherwise noticed as "some packets do not seem to arrive".
 
+	A query is the one class with no backlog. Its caller is waiting on a deadline, so a request that
+	arrives before `:handle` is attached is declined at once rather than kept, and each one is
+	reported at `queue` on the server with the player who asked. That is where a missing handler has
+	to show: the caller's own report (below) is on a client, which cannot attach one.
+
 	`send` points the other way entirely — netweave refusing *this* game's own outgoing packet. The
-	only case in M2 is an unreliable payload over Roblox's size limit, which Roblox enforces by
+	only case in M2 is an unreliable packet over Roblox's size limit, which Roblox enforces by
 	dropping silently, so without a signal here it is invisible from both ends (`RESEARCH §3.7-F`).
 
 	`protocol` is the odd one: it fires once when a peer joins on a hash that does not match, not per
@@ -65,6 +70,17 @@ local Observer = {}
 	server sent back as a code. The refusal itself was already reported on the server at whichever
 	stage made it, so this is not a duplicate: it is the same event seen from the end that was
 	waiting, which is the end that has to decide what to do about it.
+
+	| The caller's reason | Where the server reported it |
+	|---|---|
+	| `the server refused it` | `parse`, `budget`, `protocol` or `authorize`, whichever said no — or `query`, for a call id that is already in flight |
+	| `the handler failed` | `handler` |
+	| `no handler is attached on the server` | `queue` |
+	| `the server is already holding this player's call limit` | `query`, with the player set |
+
+	So `query` is reported on a server as well, for the two refusals the call accounting makes
+	itself; `player` tells the two ends apart. A timeout has no row because nothing refused it.
+
 	`direction` is guarantee G6 arriving on the wire. The declaration makes a direction violation an
 	analysis error in the game's own code, which is where it belongs and where it stops nothing a
 	*peer* does — a client can put any id in a packet it writes. Until M3 phase 9 the server decoded

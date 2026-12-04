@@ -45,10 +45,14 @@ stopped, and most of them can only be reached by a peer that is broken or hostil
   decode as the wrong channel, so the whole peer is refused.
 - `authorize` — a policy said `nw.deny`.
 - `handler` — the game's own handler raised. The packet cost nothing else.
-- `queue` — nothing is listening on that channel yet and the backlog is full.
+- `queue` — nothing is listening on that channel yet and the backlog is full. A query keeps no
+  backlog, so a request that arrives with no `:handle` attached is reported here at once, on the
+  server, and declined.
 - `send` — this side could not send: an unreliable packet over 908 bytes (the payload plus a few
   bytes of envelope, Step 7), an audience that returned something that is not a player.
-- `query` — the caller's side of a request that produced no answer.
+- `query` — the caller's side of a request that produced no answer. On a server, with the player
+  set: a call id sent again while its first use is still in flight, or a player already holding
+  `callsInFlight` calls.
 - `replicate` — a resync asked for inside the window, or on an id that is not replicated.
 
 ## Attach your own
