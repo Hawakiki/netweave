@@ -295,6 +295,24 @@ require, naming the fix. Chosen over leaving the second copy without a transport
 channels would do nothing and say nothing. API-5's Roblox half is inferred, so the fix is checked in
 Studio with the rest.
 
+### D-20 — the first release is `1.0.0-beta.1`, not `0.x` (owner's choice)
+
+netweave has had no release version: `nw.milestone` is the coarsest true thing it says. The owner chose
+to start at 1.0 rather than 0.x, because a 0.x series has no stated exit and the reason to leave it is
+always one milestone away; a prerelease carries its exit in its name. Each step is tied to something
+checkable:
+
+| Version | When |
+|---|---|
+| `1.0.0-beta.1` | audit fixes phase 2 landed, every lune-side check green — the Studio half not yet run |
+| `1.0.0-rc.1` | the Studio half and `live/`'s two-client run green with the console read: §7 item 4, this milestone's close |
+| `1.0.0` | the rc used without a defect that would change the public surface |
+
+Beta and not rc for the first, because a release candidate is what ships if nothing is found, and a
+build never run on its one platform cannot promise that: M3 found four Studio suites red behind
+fourteen green lune runs (`CLAUDE.md` §9). Tagging and publishing each one is the owner's call at the
+time (`CLAUDE.md` §8).
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -328,6 +346,7 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
   - [ ] replication: an exact array of optionals with a hole; D-18 and the two refusals it scopes
   - [ ] the codec: a map or set under its minimum; the `?` pattern cost; the bare vector writers
 - [ ] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands
+- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
