@@ -275,7 +275,9 @@ stepped over rather than fatal. Three bytes of overhead, once per session, again
 the batch version to add a control message.
 
 **The digest** (kind 3, `PLAN-M5` D-7) rides beside every hello: a client's first packet, and the
-server's answer to a mismatch. It lists the peer's namespaces in name order, each with an FNV-1a
+server's answer to a mismatch. It lists the peer's namespaces ~~in name order~~ **in channel order —
+the order each namespace's first channel id falls in — and a reader must not rely on the order at
+all**, each with an FNV-1a
 hash over that namespace's channel signatures in id order, so the peer that refuses this one can say
 *which* namespace the two builds disagree in — one side lacks it, or a channel in it differs —
 instead of printing two hashes. A reader decodes it only for a peer it has already refused and not
@@ -283,6 +285,13 @@ yet named; every other digest is stepped over at the cost of a table read, which
 flood of them. A body claiming more than 1,024 namespaces or a name past 255 bytes is refused as
 malformed. Kind 3 is steppable by a v1 reader that predates it, which is what the length is for; the
 whole-program hash in the hello is still what decides agreement, and the digest only names.
+
+The struck claim described the bytes wrongly; the bytes did not change. Channel ids come from
+qualified names sorted bytewise, and `-` (0x2D) sorts before `.` (0x2E), so `a-b.x` is numbered
+before `a.x` and the digest of namespaces `a` and `a-b` reads `a-b, a`. The two orders agree
+whenever no namespace name is another's prefix followed by a byte below `.`, which is why it went
+unnoticed. A reader that paired two digests by position named the wrong namespace (issue 11); it
+now looks names up, which is also the only reading that survives a peer sending any order it likes.
 
 ### The hash covers the lowered IR
 

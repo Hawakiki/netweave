@@ -834,6 +834,213 @@ do
 end
 
 do
+	--[[
+		The namespace named is the one that differs, whatever order either list arrives in (issue 11).
+
+		`protocol().namespaces` comes in channel order, and that is not name order: `-` sorts before
+		`.`, so `a-b.x` is numbered before `a.x` and the list reads `a-b, a`. `difference` walked the
+		two lists as if both were sorted by name, so with one peer missing `a-b` it paired `a-b`
+		against `a`, decided `a` was the one out of place, and sent the reader to a namespace both
+		peers declare.
+
+		Confirmed to fail on the pre-fix walk: fourteen of the checks below, starting with
+		`the peer lacks a-b, as declared: expected this peer declares "a-b", got: the peer declares a
+		namespace "a" that this peer does not`.
+	]]
+	local function digestOf(declaration: { [string]: { [string]: any } }): { Protocol.NamespaceDigest }
+		local names: { string } = {}
+		local byName: { [string]: any } = {}
+
+		for space, channels in declaration do
+			for key, channel in channels do
+				local qualified = `{space}.{key}`
+				table.insert(names, qualified)
+				byName[qualified] = channel
+			end
+		end
+
+		table.sort(names)
+		return Protocol.digest(names, byName).namespaces
+	end
+
+	local function reversed(list: { Protocol.NamespaceDigest }): { Protocol.NamespaceDigest }
+		local out: { Protocol.NamespaceDigest } = {}
+
+		for index = #list, 1, -1 do
+			table.insert(out, list[index])
+		end
+
+		return out
+	end
+
+	local both = digestOf({
+		a = { x = nw.signal({ data = t.u8, rate = 1 }) },
+		["a-b"] = { x = nw.signal({ data = t.u8, rate = 1 }) },
+	})
+
+	equals("the premise: the digest is in channel order", both[1].name, "a-b")
+	equals("which puts a after a-b", both[2].name, "a")
+
+	local onlyA = digestOf({ a = { x = nw.signal({ data = t.u8, rate = 1 }) } })
+	local onlyAB = digestOf({ ["a-b"] = { x = nw.signal({ data = t.u8, rate = 1 }) } })
+
+	local widenedA = digestOf({
+		a = { x = nw.signal({ data = t.u32, rate = 1 }) },
+		["a-b"] = { x = nw.signal({ data = t.u8, rate = 1 }) },
+	})
+
+	local widenedAB = digestOf({
+		a = { x = nw.signal({ data = t.u8, rate = 1 }) },
+		["a-b"] = { x = nw.signal({ data = t.u32, rate = 1 }) },
+	})
+
+	--[[ Each case in all four arrangements of the two lists: the answer is a property of the two
+	     sets, and a stale peer on the other end may send either order. ]]
+	local function names(
+		label: string,
+		mine: { Protocol.NamespaceDigest },
+		theirs: { Protocol.NamespaceDigest },
+		namespace: string,
+		phrase: string
+	)
+		type Arrangement = {
+			order: string,
+			mine: { Protocol.NamespaceDigest },
+			theirs: { Protocol.NamespaceDigest },
+		}
+
+		local arrangements: { Arrangement } = {
+			{ order = "as declared", mine = mine, theirs = theirs },
+			{ order = "theirs reversed", mine = mine, theirs = reversed(theirs) },
+			{ order = "mine reversed", mine = reversed(mine), theirs = theirs },
+			{ order = "both reversed", mine = reversed(mine), theirs = reversed(theirs) },
+		}
+
+		for _, arrangement in arrangements do
+			local reason = Protocol.difference(arrangement.mine, arrangement.theirs) or "nil"
+
+			if
+				string.find(reason, `"{namespace}"`, 1, true) == nil
+				or string.find(reason, phrase, 1, true) == nil
+			then
+				fail(`{label}, {arrangement.order}: expected {phrase} "{namespace}", got: {reason}`)
+			end
+		end
+	end
+
+	names("the peer lacks a-b", both, onlyA, "a-b", "this peer declares")
+	names("this peer lacks a-b", onlyA, both, "a-b", "the peer declares")
+	names("the peer lacks a", both, onlyAB, "a", "this peer declares")
+	names("this peer lacks a", onlyAB, both, "a", "the peer declares")
+	names("a-b differs inside", both, widenedAB, "a-b", "inside the namespace")
+	names("a differs inside", both, widenedA, "a", "inside the namespace")
+
+	--[[ More than one difference: the first in name order, from either side and in any order, so
+	     the two consoles point at the same namespace. ]]
+	names("disjoint, from a", onlyA, onlyAB, "a", "this peer declares")
+	names("disjoint, from a-b", onlyAB, onlyA, "a", "the peer declares")
+
+	for _, arrangement in { { both, both }, { both, reversed(both) }, { reversed(both), both } } do
+		check(
+			"the same set in another order differs nowhere",
+			Protocol.difference(arrangement[1], arrangement[2]) == nil
+		)
+	end
+
+	--[[
+		`theirs` is wire data (G4): `Batch.readDigest` bounds the count and the name length and
+		nothing else, so duplicates, any order and any bytes reach `difference` as they were sent.
+		None of them may raise, and each still yields a verdict a reader can follow.
+	]]
+	local function survives(label: string, theirs: { Protocol.NamespaceDigest }): string?
+		local ok, reason = pcall(Protocol.difference, both, theirs)
+
+		if not ok then
+			fail(`{label}: difference raised: {tostring(reason)}`)
+			return nil
+		end
+
+		return reason
+	end
+
+	check(
+		"an empty list names this peer's first",
+		string.find(survives("empty", {}) or "", '"a"', 1, true) ~= nil
+	)
+
+	local duplicated = survives("duplicates", { both[2], both[1], both[2], both[1], both[1] })
+	check("duplicates of what agrees differ nowhere", duplicated == nil)
+
+	--[[ The first entry of a name is the one compared; a peer contradicting itself further down has
+	     said nothing this peer has to resolve. ]]
+	local contradicted = survives("a contradicting duplicate", {
+		both[1],
+		both[2],
+		{ name = "a", hash = bit32.bxor(both[2].hash, 1) },
+	})
+	check("a contradicting duplicate after an agreeing entry is not a difference", contradicted == nil)
+
+	local strange = survives("strange names", {
+		{ name = "", hash = 0 },
+		{ name = '"', hash = 0 },
+		{ name = "\0\255\n", hash = 0 },
+		{ name = string.rep(".", 255), hash = 0 },
+		both[1],
+		both[2],
+	})
+	check("names no declaration could carry are the peer's, not a raise", strange ~= nil)
+
+	--[[ The most a digest packet can carry: 1,024 entries, 255-byte names, in descending order with
+	     this peer's two buried in the middle and repeated at the end. ]]
+	local long: { Protocol.NamespaceDigest } = {}
+
+	for index = 1022, 1, -1 do
+		table.insert(long, { name = string.rep("z", 250) .. string.format("%05d", index), hash = index })
+
+		if index == 511 then
+			table.insert(long, both[2])
+			table.insert(long, both[1])
+		end
+	end
+
+	equals("the long list is the bound", #long, 1024)
+
+	local longest = survives("the longest list", long) or ""
+	check(
+		"the longest list names the first of the peer's own in name order",
+		string.find(longest, string.rep("z", 250) .. "00001", 1, true) ~= nil
+			and string.find(longest, "the peer declares", 1, true) ~= nil
+	)
+
+	check("and against itself, differs nowhere", Protocol.difference(long, long) == nil)
+
+	--[[ Through the agreement, which is how it arrives: the hostile list names something once and
+	     the refusal stands. ]]
+	local mallory = { name = "mallory" }
+
+	local agreement = Protocol.new({
+		hash = function(): number
+			return 1
+		end,
+
+		announce = function() end,
+
+		namespaces = function()
+			return both
+		end,
+
+		isServer = true,
+	})
+
+	agreement.greet(mallory, 2)
+
+	local ok, named = pcall(agreement.digest, mallory, long)
+	check("the agreement does not raise on it", ok)
+	check("and names a namespace", ok and type(named) == "string")
+	check("and the peer stays refused", agreement.verdict(mallory) ~= nil and not agreement.wants(mallory))
+end
+
+do
 	--[[ The client's side: one peer, no player, and `nil` is not a table key. ]]
 	local agreement = Protocol.new({
 		hash = function(): number

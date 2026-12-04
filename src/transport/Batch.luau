@@ -527,7 +527,7 @@ end
 --[=[
 	@within Batch
 	@function writeDigest
-	@param entries { NamespaceDigest } -- this peer's namespaces, sorted by name
+	@param entries { NamespaceDigest } -- this peer's namespaces, in channel order; a reader must not rely on the order
 
 	"These are the namespaces I declare, and what each hashes to." Written beside a hello, on the
 	reserved control id, so the peer that refuses this one can say which namespace to look in.

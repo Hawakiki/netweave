@@ -60,8 +60,13 @@ export type Protocol = {
 	hash: number,
 	count: number,
 	names: { string },
-	--[[ One entry per namespace in name order, each hashing that namespace's channels alone, so a
-	     mismatch can be named (`PLAN-M5` D-7). The whole `hash` still decides. ]]
+	--[[ One entry per namespace, each hashing that namespace's channels alone, so a mismatch can be
+	     named (`PLAN-M5` D-7). The whole `hash` still decides.
+
+	     In **channel order**, which is name order only while no name is a prefix of another followed
+	     by a byte below `.`: `a-b.x` is numbered before `a.x`, so `a-b` comes before `a` (issue 11).
+	     This said "in name order" and `Protocol.difference` believed it. Nothing may pair two of
+	     these lists by position. ]]
 	namespaces: { NamespaceDigest },
 }
 
@@ -320,9 +325,17 @@ function Protocol.digest(names: { string }, byName: { [string]: any }): Protocol
 	--[[
 		One hash per namespace beside the whole, so a disagreement can be named (`PLAN-M5` D-7).
 
-		`names` is sorted, and a namespace's channels sort together — `a.x` < `a.y` < `ab.x`, because
-		`.` sorts before every letter — so one pass with a running group is enough, and the per-
-		namespace signature is the same block per channel that the whole hash is built from.
+		`names` is sorted, and a namespace's channels sort together, so one pass with a running group
+		is enough, and the per-namespace signature is the same block per channel that the whole hash
+		is built from.
+
+		They sort together ~~because `.` sorts before every letter~~ because they share a prefix: a
+		namespace name holds no dot (`Namespace.declare` refuses one), so its channels are exactly the
+		names starting `name.`, and the strings sharing any prefix are contiguous in a bytewise sort
+		whatever the bytes around them are. The struck reason was not the reason and is not even
+		true of every name — `-` sorts *before* `.`, so `a-b.x` < `a.x`. That leaves each group whole
+		and puts the groups in channel order rather than name order, which is what
+		`Protocol.difference` had to stop assuming (issue 11).
 	]]
 	local namespaces: { NamespaceDigest } = {}
 	local current: string? = nil
@@ -359,40 +372,88 @@ function Protocol.digest(names: { string }, byName: { [string]: any }): Protocol
 	}) :: any
 end
 
+local INSIDE = 1
+local MINE_ONLY = 2
+local THEIRS_ONLY = 3
+
+local function find(list: { NamespaceDigest }, name: string): NamespaceDigest?
+	for _, entry in list do
+		if entry.name == name then
+			return entry
+		end
+	end
+
+	return nil
+end
+
 --[=[
 	@within Protocol
 	@function difference
-	@param mine { NamespaceDigest } -- this peer's, sorted by name
+	@param mine { NamespaceDigest } -- this peer's, in any order
 	@param theirs { NamespaceDigest } -- the other peer's, as its digest packet carried them
 	@return string? -- the first namespace the two disagree on, said from this peer's side; nil if none
 
 	Which namespace a protocol mismatch is in. The whole hash says *that* two builds disagree; this
 	says *where*, which is what the person at the console needs. One difference is named, the first
-	in name order, because a reason is one sentence.
+	in name order, because a reason is one sentence — and the same one whichever peer is asking and
+	whatever order either list is in, so two consoles point at the same namespace.
+
+	:::note
+	Where a list repeats a name, the first entry is the one compared.
+	:::
 ]=]
 function Protocol.difference(mine: { NamespaceDigest }, theirs: { NamespaceDigest }): string?
-	local i, j = 1, 1
+	--[[
+		Names are looked up, never paired by position (issue 11).
 
-	while i <= #mine or j <= #theirs do
-		local a = mine[i]
-		local b = theirs[j]
+		This was a merge walk over two lists assumed sorted by name, and neither is. This peer's comes
+		in channel order, where `a-b.x` is numbered before `a.x` because `-` sorts before `.`, so the
+		list reads `a-b, a`; the peer's is wire data and comes in whatever order it was sent. With one
+		side missing `a-b` the walk paired `a-b` against `a` and reported `a`, which both declare.
 
-		if a and b and a.name == b.name then
-			if a.hash ~= b.hash then
-				return `the two disagree inside the namespace "{a.name}": a channel in it has another `
-					.. `name, class or schema on the peer`
+		Sorting copies here would allocate two arrays per call on a path a peer drives, and a map of
+		`theirs` one table. The scan allocates nothing and costs `#mine * #theirs` name comparisons at
+		worst, bounded by `Batch.readDigest` at 1,024 entries a digest and by the agreement at one
+		digest per refused peer. `tests/protocol_runtime.luau` runs that bound.
+
+		A candidate is only looked up if it would sort before the one already held, which is what
+		makes the answer the first in name order and skips most of the scans once anything is found.
+	]]
+	local first: string? = nil
+	local shape = 0
+
+	for _, a in mine do
+		local name = a.name
+
+		if first == nil or name < first then
+			local b = find(theirs, name)
+
+			if b == nil then
+				first, shape = name, MINE_ONLY
+			elseif b.hash ~= a.hash then
+				first, shape = name, INSIDE
 			end
-
-			i += 1
-			j += 1
-		elseif b and (not a or b.name < a.name) then
-			return `the peer declares a namespace "{b.name}" that this peer does not`
-		else
-			return `this peer declares a namespace "{(a :: NamespaceDigest).name}" that the peer does not`
 		end
 	end
 
-	return nil
+	for _, b in theirs do
+		local name = b.name
+
+		if (first == nil or name < first) and find(mine, name) == nil then
+			first, shape = name, THEIRS_ONLY
+		end
+	end
+
+	if first == nil then
+		return nil
+	elseif shape == INSIDE then
+		return `the two disagree inside the namespace "{first}": a channel in it has another `
+			.. `name, class or schema on the peer`
+	elseif shape == THEIRS_ONLY then
+		return `the peer declares a namespace "{first}" that this peer does not`
+	else
+		return `this peer declares a namespace "{first}" that the peer does not`
+	end
 end
 
 --[=[
