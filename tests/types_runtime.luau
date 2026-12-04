@@ -729,6 +729,14 @@ check("an enum default", t.optional(t.enum({ red = true, blue = true }), "red").
 check("a boolean default", t.optional(t.boolean, false).default == false)
 check("a float default", t.optional(t.f32(0, 1), 0.5).default == 0.5)
 
+--[[ Zero and the empty string beside `false`: the three defaults a game is most likely to write and
+     the three a test for "was one given" most easily loses. `false` was asked above and these were
+     not, so `default == nil or default == 0` recorded nothing for `t.optional(t.u8, 0)` and every
+     suite stayed green (issue #14). ]]
+check("a default of zero is recorded", t.optional(t.u8, 0).default == 0)
+check("and a float default of zero", t.optional(t.f32(-1, 1), 0).default == 0)
+check("and an empty string default", t.optional(t.string(0, 8), "").default == "")
+
 rejects("a default outside the range", function()
 	t.optional(t.u8, 300)
 end)

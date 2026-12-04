@@ -874,6 +874,73 @@ do
 	reset()
 
 	--[[
+		**What the sidecar's length is.** The check above compares a claim against it, and every
+		sidecar in this file until now was a dense array — the one shape where every way of counting
+		a table agrees. Counted by walking it instead of by `#`, all eighteen suites stayed green
+		(issue #14). Two shapes separate the answers, and a peer can send either.
+
+		The first is a sidecar that is not an array at all: `FireServer(buffer, { a = x, b = y })`.
+		A walk counts two entries; there are none, because an instance is read by position and
+		position 1 is empty. The claim of one is past the sidecar, and it is refused as that.
+	]]
+	local WithInstance = channelOf(11, t.struct({ who = t.instance, n = t.u8 }))
+	byId[11] = WithInstance
+
+	local first = harness.instance("first")
+	local second = harness.instance("second")
+	local third = harness.instance("third")
+
+	Batch.writePacket(WithInstance, { who = first :: any, n = 1 })
+	Batch.writePacket(Fixed, { a = 5, b = 6 })
+
+	local keyed = (Buffer.take())
+
+	Batch.read(keyed, { a = first, b = second } :: any, sink)
+
+	equals("a sidecar of keys holds no instances, so the batch stops", #seen, 1)
+	equals("at the packet that claimed one", seen[1].channel, "test.c11")
+	check(
+		"refused as a claim past the sidecar",
+		string.find(tostring(seen[1].value), "runs past the sidecar", 1, true) ~= nil
+	)
+
+	--[[
+		The second is a hole: three packets, three instances written, and the middle one not there
+		on arrival. `#` answers three for this table and a walk answers two or one, so a walk stops
+		the batch at the hole or just past it — and the third packet, which did nothing wrong, is
+		lost with the one behind it. Counted by `#`, the hole costs the packet that owns it and
+		nothing else, and the third packet still gets **its own** instance rather than a neighbour's.
+
+		Built with a constructor on purpose. What `#` answers for a holed table depends on how the
+		table was built, and this is the shape where it answers three (the recipients section below
+		measures both). What a `RemoteEvent` builds when one instance of several did not replicate
+		is a question only Studio can answer, and nothing here asserts it.
+	]]
+	reset()
+
+	Batch.writePacket(WithInstance, { who = first :: any, n = 1 })
+	Batch.writePacket(WithInstance, { who = second :: any, n = 2 })
+	Batch.writePacket(WithInstance, { who = third :: any, n = 3 })
+	Batch.writePacket(Fixed, { a = 7, b = 8 })
+
+	local holed = (Buffer.take())
+
+	Batch.read(holed, { first, nil :: any, third }, sink)
+
+	equals("every packet around a hole is still read", #seen, 4)
+	check("the one before it has its instance", seen[1].value.who == first)
+	equals("the one that owns the hole is refused", seen[2].stage, "parse")
+	equals("as a missing instance, not as a lie about the count", seen[2].value, "missing instance")
+	check("the one after it has its own instance, not a neighbour's", seen[3].value.who == third)
+	equals("and the packet behind them all arrives", seen[4].value.a, 7)
+
+	byId[11] = nil
+end
+
+do
+	reset()
+
+	--[[
 		A block left open by a raising encode must not reach the next packet: the length byte is
 		reserved before the payload is written, and `Buffer.reserve` takes from the block cursor
 		when one is open, so the leak lands exactly on the field that frames everything else.
@@ -2660,6 +2727,43 @@ do
 	equals("which is what the packet actually costs", channel.codec.fixedSize, 14)
 
 	byId[81] = nil
+end
+
+do
+	reset()
+
+	--[[
+		**A ceiling of zero is a ceiling.** The envelope reads `channel.maxBytes` as "absent means
+		unbounded" — every hand-built record at the top of this file has none — and the test for
+		absent is `ceiling and`, which a zero passes in Luau and fails in most places a reader's
+		habits come from. `ceiling and ceiling ~= 0` survived every suite (issue #14).
+
+		No declaration reaches this today, and that is why it is here rather than in
+		`tests/hostile_runtime.luau`: a declared `maxBytes` is at least 1, and a `counted` layout
+		always derives at least the prefix or the flag byte that made it counted. So this pins the
+		envelope's own reading of the number, at the layer that reads it, against the day a schema
+		of no bytes is framed with a length.
+	]]
+	local Nothing = channelOf(83, t.struct({ n = t.u8, maybe = t.optional(t.u8) }))
+	Nothing.maxBytes = 0
+	byId[83] = Nothing
+
+	equals("a schema that needs a length", Nothing.codec.framing, "counted")
+
+	Batch.writePacket(Nothing, { n = 1 })
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
+
+	Batch.read(Buffer.take(), nil, sink)
+
+	equals("both packets are accounted for", #seen, 2)
+	equals("the one on a channel that admits no bytes is refused", seen[1].stage, "budget")
+	check(
+		"naming a ceiling of zero",
+		string.find(tostring(seen[1].value), "over the 0 bytes", 1, true) ~= nil
+	)
+	equals("and the packet behind it still arrives", seen[2].value.a, 3)
+
+	byId[83] = nil
 end
 
 do

@@ -1055,6 +1055,119 @@ do
 end
 
 do
+	--[[
+		**Call id 0 is a call id.**
+
+		netweave's own `invoke` starts at 1, so no round trip in this file ever carried a zero — and
+		the id is a varint the *peer* chooses. A client that is not this library, or one that counts
+		from where most languages count, sends 0 first. The server asks `if id` on every path that
+		answers a request it could not serve, which is the right question in Luau and the wrong one
+		wherever zero is false: written `id and id ~= 0`, in `decline` or in `sink.refuse`, the
+		request is dropped with no reply and the caller waits out its whole timeout. Both rewrites
+		survived every suite (issue #14).
+
+		So each way a request ends is asked with id 0, and the answer is read off the wire — version,
+		channel, call, status — because no caller of ours can be parked on that id to be resumed.
+	]]
+	local function answerTo(label: string): buffer
+		serverOut.flush()
+		equals(`{label}: one reply went back`, #toClient, 1)
+
+		local frame = toClient[1]
+		table.clear(toClient)
+
+		return if frame then frame.packed else buffer.create(4)
+	end
+
+	--[[ Served. The slot is taken and given back under 0 like under any other id. ]]
+	reset()
+
+	getLoadout.handler = function(_ctx, slot)
+		return { primary = 40 + slot, secondary = 7 }
+	end
+
+	Buffer.load(nil)
+	Batch.writeRequest(getLoadout, 0, 2)
+
+	local packed, instances = takeAsWire()
+	serverIn.receive(packed, instances, bob)
+
+	local served = answerTo("a request with call id 0")
+
+	equals("an answered call 0 carries its payload", buffer.len(served), 8)
+	equals("names call 0", buffer.readu8(served, 2), 0)
+	equals("says it was answered", buffer.readu8(served, 3), Batch.OK)
+	equals("and carries what the handler returned", buffer.readu16(served, 4), 42)
+	equals("with the slot given back", serverQuery.inflight(bob), 0)
+
+	--[[ Nobody handling it: `deliver` declines rather than queues. ]]
+	reset()
+
+	Buffer.load(nil)
+	Batch.writeRequest(getLoadout, 0, 1)
+
+	packed, instances = takeAsWire()
+	serverIn.receive(packed, instances, bob)
+
+	local unhandled = answerTo("an unhandled request with call id 0")
+
+	equals("a status-only reply", buffer.len(unhandled), 4)
+	equals("naming call 0", buffer.readu8(unhandled, 2), 0)
+	equals("and that nothing is listening", buffer.readu8(unhandled, 3), Batch.UNHANDLED)
+
+	--[[ Refused before decode: `sink.refuse` answers. The handler is attached so that the only way
+	     to this reply is through the refusal. ]]
+	reset()
+
+	getLoadout.handler = function()
+		fail("a budget refusal must not reach the handler")
+		return { primary = 0, secondary = 0 }
+	end
+
+	denyOn["test.q1"] = "over the rate"
+
+	Buffer.load(nil)
+	Batch.writeRequest(getLoadout, 0, 1)
+
+	packed, instances = takeAsWire()
+	serverIn.receive(packed, instances, bob)
+
+	local denied = answerTo("a refused request with call id 0")
+
+	equals("a status-only reply to the refusal", buffer.len(denied), 4)
+	equals("naming call 0", buffer.readu8(denied, 2), 0)
+	equals("and that it was refused", buffer.readu8(denied, 3), Batch.REFUSED)
+	equals("reported at budget", reportsMatching("budget:test.q1"), 1)
+
+	--[[ Dropped by the pending ceiling: `deliver` declines the one that did not fit. The refusal is
+	     written while the batch is still being read, so it is ahead of the answer to the request
+	     that did fit. ]]
+	reset()
+	nw.configure({ limits = { pendingPerBatch = 1 } })
+
+	getLoadout.handler = function(_ctx, slot)
+		return { primary = slot, secondary = 7 }
+	end
+
+	Buffer.load(nil)
+	Batch.writeRequest(getLoadout, 9, 1)
+	Batch.writeRequest(getLoadout, 0, 2)
+
+	packed, instances = takeAsWire()
+	serverIn.receive(packed, instances, bob)
+
+	local crowded = answerTo("a request with call id 0 past the pending ceiling")
+
+	equals("a refusal and an answer", buffer.len(crowded), 11)
+	equals("the refusal names call 0", buffer.readu8(crowded, 2), 0)
+	equals("and says so", buffer.readu8(crowded, 3), Batch.REFUSED)
+	equals("the answer behind it names the call that fit", buffer.readu8(crowded, 5), 9)
+	equals("and was answered", buffer.readu8(crowded, 6), Batch.OK)
+
+	Config.reset()
+end
+
+do
 	reset()
 
 	--[[

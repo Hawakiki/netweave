@@ -225,6 +225,62 @@ do
 	Observer.reset()
 end
 
+do
+	--[[
+		**Re-armed from nothing held, which is how a client actually gets back under the line.**
+
+		The case above goes back under by dropping one of three, so the count it re-arms at is two.
+		The way it happens in a game is the other one: the client gives the channel up, `desync`
+		releases everything it held at once, and the count is **zero**. A re-arm that reads the count
+		for truth as well as comparing it — `counts[key] and counts[key] ~= 0`, or any port to a
+		language where zero is false — skips exactly that case and no other: the announcement stays
+		latched, and the second time this client goes over the line nobody is told. The refusals
+		still happen and the full packet a tick is still paid, with nothing in the console to say
+		why (issue #14).
+	]]
+	local store = Baseline.new()
+	watch()
+
+	Config.configure({ limits = { baselinesPerClient = 2 } })
+
+	store.keep(alice, combat, "s1", 1)
+	store.keep(alice, combat, "s2", 2)
+
+	check("over a limit of two the third is refused", not store.keep(alice, combat, "s3", 3))
+	equals("and said", #reported, 1)
+
+	store.desync(alice, combat)
+	equals("giving the channel up leaves nothing held", store.held(alice), 0)
+
+	store.keep(alice, combat, "s1", 1)
+	store.keep(alice, combat, "s2", 2)
+
+	check("crossing the line again from nothing is refused again", not store.keep(alice, combat, "s3", 3))
+	equals("and said again, because zero is under the line", #reported, 2)
+
+	--[[ And by `drop`, which reaches zero only when the limit is one — the tightest setting, and the
+	     one where every release is a release to nothing. ]]
+	Config.configure({ limits = { baselinesPerClient = 1 } })
+
+	local single = Baseline.new()
+
+	single.keep(bob, combat, "s1", 1)
+
+	check("over a limit of one the second is refused", not single.keep(bob, combat, "s2", 2))
+	equals("and said", #reported, 3)
+
+	single.drop(bob, combat, "s1")
+	equals("dropping the only one leaves nothing held", single.held(bob), 0)
+
+	single.keep(bob, combat, "s1", 1)
+
+	check("and the next crossing is refused", not single.keep(bob, combat, "s2", 2))
+	equals("and said again", #reported, 4)
+
+	Config.reset()
+	Observer.reset()
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- D-4: a subject moving in and out of an audience, with its state changing underneath
 -- ---------------------------------------------------------------------------------------------

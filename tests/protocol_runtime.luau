@@ -255,6 +255,43 @@ do
 				}
 			end,
 		},
+
+		--[[
+			A default is read on one side and never sent, so the hash is the only place two peers'
+			defaults meet — and the two defaults that a truthiness test loses are the two most
+			likely to be declared. With `if node.default` in place of `~= nil`, a peer declaring
+			`t.optional(t.boolean, false)` and one declaring `t.optional(t.boolean)` hash the same
+			and then disagree on every absent field, one reading `false` and the other `nil`, with
+			the handshake having said they agree (issue #14). `0` is the same pair for a build that
+			takes zero for absent.
+		]]
+		{
+			name = "an optional given a default of false",
+			a = function()
+				return { s = nw.signal({ data = t.struct({ on = t.optional(t.boolean) }), rate = 20 }) }
+			end,
+			b = function()
+				return { s = nw.signal({ data = t.struct({ on = t.optional(t.boolean, false) }), rate = 20 }) }
+			end,
+		},
+		{
+			name = "an optional given a default of 0",
+			a = function()
+				return { s = nw.signal({ data = t.struct({ n = t.optional(t.u8) }), rate = 20 }) }
+			end,
+			b = function()
+				return { s = nw.signal({ data = t.struct({ n = t.optional(t.u8, 0) }), rate = 20 }) }
+			end,
+		},
+		{
+			name = "a default of false against a default of true",
+			a = function()
+				return { s = nw.signal({ data = t.struct({ on = t.optional(t.boolean, false) }), rate = 20 }) }
+			end,
+			b = function()
+				return { s = nw.signal({ data = t.struct({ on = t.optional(t.boolean, true) }), rate = 20 }) }
+			end,
+		},
 	}
 
 	for _, case in cases do

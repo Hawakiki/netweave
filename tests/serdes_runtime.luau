@@ -1138,6 +1138,64 @@ end
 
 do
 	--[[
+		A fraction in an integer field, from **every** slot.
+
+		The refusal above asks the second slot and until issue #14 that was the only one asked: with
+		`or (i1 and v1 % 1 ~= 0)` deleted from the first, `{ a = 1.5 }` went out as the byte 1 and all
+		eighteen suites stayed green — and the same for the third slot through the eighth. Nothing
+		else can say so, because `buffer.writeu8` truncates a fraction rather than refusing it, so the
+		value that arrives is a whole number the sender never held.
+
+		The check is pasted eight times, which is eight guards and not one.
+	]]
+	local names = { "a", "b", "c", "d", "e", "f", "g", "h" }
+
+	local eight = Serdes.fromSchema(t.struct({
+		a = t.u8,
+		b = t.u8,
+		c = t.u8,
+		d = t.u8,
+		e = t.u8,
+		f = t.u8,
+		g = t.u8,
+		h = t.u8,
+	}))
+
+	for slot, name in names do
+		local value: { [string]: number } = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8 }
+		value[name] = 1.5
+
+		local ok, failure = pcall(eight.write, value)
+		Buffer.load(nil)
+
+		check(`a fraction in slot {slot} of a fused struct is refused`, not ok)
+		check(
+			`and slot {slot} says what was wrong with it: {tostring(failure)}`,
+			string.find(tostring(failure), "1.5 is not a whole number", 1, true) ~= nil
+		)
+	end
+
+	--[[ And the whole numbers either side of it are written, so the loop above is not passing
+	     against a writer that refuses everything. ]]
+	trip(
+		"the same struct with every slot whole",
+		t.struct({
+			a = t.u8,
+			b = t.u8,
+			c = t.u8,
+			d = t.u8,
+			e = t.u8,
+			f = t.u8,
+			g = t.u8,
+			h = t.u8,
+		}),
+		{ a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8 },
+		8
+	)
+end
+
+do
+	--[[
 		**The check the whole optimisation rests on**: the two writers agree, byte for byte, on a
 		struct the fused one takes and one it refuses.
 
@@ -1364,6 +1422,76 @@ do
 	check("both ends of them", back ~= nil and back.a > 3.1415 and back.b < -3.1415)
 
 	Buffer.load(nil)
+end
+
+do
+	--[[
+		**A NaN, from every slot.**
+
+		The range check is written `not (v >= lo and v <= hi)` and the shape is the whole guard:
+		NaN fails every comparison, so the tidier `v < lo or v > hi` lets it through, and a NaN in a
+		handler passes every bound the game goes on to test. The scalar reader's NaN case is above;
+		the fused reader carries eight copies of the comparison and none of them was asked, so the
+		rewrite survived in each slot with every suite green (issue #14).
+
+		Only a peer can produce one — the writer refuses a NaN — so the bytes are written by hand.
+	]]
+	local names = { "a", "b", "c", "d", "e", "f", "g", "h" }
+
+	local bounded = Serdes.fromSchema(t.struct({
+		a = t.f32(-90, 90),
+		b = t.f32(-90, 90),
+		c = t.f32(-90, 90),
+		d = t.f32(-90, 90),
+		e = t.f32(-90, 90),
+		f = t.f32(-90, 90),
+		g = t.f32(-90, 90),
+		h = t.f32(-90, 90),
+	}))
+
+	local function floats(poisoned: number?): buffer
+		local packed = buffer.create(32)
+
+		for slot = 1, 8 do
+			buffer.writef32(packed, (slot - 1) * 4, if slot == poisoned then 0 / 0 else slot)
+		end
+
+		return packed
+	end
+
+	for slot in names do
+		local value, failure = decode(bounded, floats(slot))
+
+		equals(`a NaN in slot {slot} of a fused struct is refused`, failure, "number out of range")
+		equals(`and slot {slot} hands nothing up`, value, nil)
+	end
+
+	--[[ The same bytes without the NaN, so the loop above is not passing against a reader that
+	     refuses everything — and after eight refusals, so it is G5 as well. ]]
+	local honest, refused = decode(bounded, floats(nil))
+
+	equals("the same struct with no NaN in it is read", refused, nil)
+	check("with every slot its own value", honest ~= nil and honest.a == 1 and honest.h == 8)
+
+	--[[ A float nobody bounded has no range to be outside of, and a NaN is refused there too: the
+	     first field of each width, which is the case the issue names. ]]
+	local unbounded = Serdes.fromSchema(t.struct({ a = t.f32, b = t.f64 }))
+	local wide = buffer.create(12)
+
+	buffer.writef32(wide, 0, 0 / 0)
+	buffer.writef64(wide, 4, 2)
+
+	local first, firstFailure = decode(unbounded, wide)
+
+	equals("a NaN in an unbounded f32 first field is refused", firstFailure, "number out of range")
+	equals("with nothing handed up", first, nil)
+
+	buffer.writef32(wide, 0, 1)
+	buffer.writef64(wide, 4, 0 / 0)
+
+	local _, secondFailure = decode(unbounded, wide)
+
+	equals("and in an unbounded f64 behind it", secondFailure, "number out of range")
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -1724,6 +1852,49 @@ do
 	local kept = decode(codec, set :: buffer, {})
 	equals("a set number reads as itself", kept.speed, 20)
 	equals("and a set string", kept.name, "bob")
+
+	--[[
+		The same promise for the two defaults a truthiness test gets wrong: `false`, which Luau
+		itself treats as absent, and `0`, which every language beside it does. The writer asks
+		`default ~= nil`; `if default` there writes a `false` default as a present value, and both
+		ends still round-trip it, so only the bytes can tell (issue #14).
+	]]
+	local falsy = t.struct({ on = t.optional(t.boolean, false), count = t.optional(t.u8, 0), n = t.u8 })
+	local quiet = Serdes.fromSchema(falsy)
+
+	local _, left = pcall(encode, quiet, { n = 1 })
+	Buffer.load(nil)
+	local _, spelled = pcall(encode, quiet, { on = false, count = 0, n = 1 })
+	Buffer.load(nil)
+	local _, moved = pcall(encode, quiet, { on = true, count = 3, n = 1 })
+	Buffer.load(nil)
+
+	--[[ As hex, so a failure prints the bytes rather than two control characters. ]]
+	local function hex(packed: buffer): string
+		local out = table.create(buffer.len(packed))
+
+		for at = 0, buffer.len(packed) - 1 do
+			out[at + 1] = string.format("%02x", buffer.readu8(packed, at))
+		end
+
+		return table.concat(out, " ")
+	end
+
+	equals("a left-out field with a falsy default costs its bit", buffer.len(left :: buffer), 2)
+	equals(
+		"and writing false and 0 where they are the defaults is the same two bytes",
+		hex(spelled :: buffer),
+		hex(left :: buffer)
+	)
+	equals("a value that is neither default costs its byte", buffer.len(moved :: buffer), 3)
+
+	local unset = decode(quiet, left :: buffer, {})
+	equals("an absent boolean reads as its default, which is false and not nil", unset.on, false)
+	equals("and an absent number as its default, which is 0 and not nil", unset.count, 0)
+
+	local given = decode(quiet, moved :: buffer, {})
+	equals("a boolean that is not the default reads as itself", given.on, true)
+	equals("and so does a number", given.count, 3)
 end
 
 -- ---------------------------------------------------------------------------------------------

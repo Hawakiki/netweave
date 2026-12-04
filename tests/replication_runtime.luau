@@ -636,6 +636,105 @@ do
 	Observer.reset()
 end
 
+suite.passing()
+
+-- ---------------------------------------------------------------------------------------------
+-- A change beside fields that are zero, which arrives and is not asked for again
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		The section above is a change the client is right to give up on. This is the one it must
+		not: every field the patch leaves alone is read back out of the baseline, and a baseline
+		field holding `0` is a field that is there.
+
+		A merger that takes `0` for "no baseline" refuses the patch, and from outside it looks like
+		the section above working — refused, resynced, correct a frame later. Every assertion that
+		looks only at the value after recovery passes. What gives it away is the count and the
+		bytes: one resync per change, and a snapshot of everything this client can see where a
+		two-byte patch was owed. Issue #14 ran exactly that with all eighteen suites green, because
+		every baseline in this file started at a number that was not zero.
+	]]
+	peers[alice].resyncs = 0
+
+	world[60] = { hp = 0, gold = 0, pos = { x = 0, y = 0 }, tag = nil }
+	sees(60, alice)
+
+	local arrival = frame()
+
+	check("a subject whose every field is zero arrives", agrees(alice, 60))
+	equals("as zero, not as absent", mirrorOf(alice)[60].hp, 0)
+
+	world[60].pos.y = 4
+	local change = frame()
+
+	check("one field moving beside the zeros arrives", agrees(alice, 60))
+	equals("with the field that moved", mirrorOf(alice)[60].pos.y, 4)
+	equals("and the ones that did not still zero", mirrorOf(alice)[60].gold, 0)
+	equals("the client did not give the channel up to read it", peers[alice].resyncs, 0)
+	check(`and it cost {change} bytes, a patch, not the {arrival} of a snapshot`, change < arrival)
+	equals("with nothing owed on the frame after", frame(), 0)
+
+	--[[ Again, so it is every patch and not the first one that is being asserted. ]]
+	world[60].hp = 9
+	frame()
+	world[60].hp = 0
+	frame()
+
+	check("a field going back to zero arrives too", agrees(alice, 60))
+	equals("still without a resync", peers[alice].resyncs, 0)
+
+	--[[
+		The other side of the same line, which is a refusal and is tagged as one: the baseline
+		**really** gone. The client drops what it held and the server goes on believing it holds it,
+		so the next patch names one field and leaves the rest to a value that is not there. That one
+		has to be refused and asked for again — once — or the assertions above would hold for a
+		merger that had stopped refusing anything. Nothing else in this file reaches `Delta`'s
+		refusal through the real tick: the section above truncates a packet, which fails earlier.
+	]]
+	suite.failing()
+
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	peers[alice].baselines.drop(nil, channel, 60)
+
+	world[60].gold = 7
+	frame()
+
+	equals(
+		"a patch over a baseline the client no longer holds is refused, and asked for again",
+		peers[alice].resyncs,
+		1
+	)
+	equals("without the field it carried reaching the game half-merged", mirrorOf(alice)[60].gold, 0)
+
+	--[[ This is the second resync alice has sent on this channel, and the server coalesces a
+	     second one inside `resyncTicks` rather than acting on it (M4). `frame` drives the tick and
+	     not the server's inbound, which is what counts that window — so it is closed by hand here,
+	     the way thirty frames of `Driver` would have. ]]
+	for _ = 1, Config.limitOf("resyncTicks") do
+		serverIn.tick()
+	end
+
+	frame()
+
+	check("and the snapshot that answers it puts the client right", agrees(alice, 60))
+	equals("as one resync, not one a frame", peers[alice].resyncs, 1)
+	check("with the other subjects on the channel right again too", agrees(alice, 3) and agrees(alice, 4))
+
+	Observer.reset()
+
+	suite.passing()
+
+	--[[ Taken away again, so the sections below count the subjects they made. ]]
+	world[60] = nil
+	visible[60] = nil
+	frame()
+
+	equals("and the subject leaves like any other", mirrorOf(alice)[60], nil)
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- More subjects than a batch may hold, at the limits a game actually runs
 -- ---------------------------------------------------------------------------------------------

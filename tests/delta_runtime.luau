@@ -376,6 +376,73 @@ do
 end
 
 do
+	--[[
+		The same rule where **a value is falsy and is not the default**.
+
+		The differ folds an absent side into the default with `if a == nil`, and the test above only
+		ever hands it 16 and 20. Written `if not a`, a field that is `false` reads as absent, becomes
+		the default `true`, and the change to or from `false` is "the same" — a patch that is never
+		written, with nothing refused and nothing reported. `0` is the same hole for a build that
+		treats it as absent. All four survived every suite (issue #14), so each direction is asked:
+		the old side and the new side are separate lines.
+	]]
+	local schema = t.struct({ hp = t.u8, on = t.optional(t.boolean, true), speed = t.optional(t.u8, 16) })
+	local delta = Delta.build(Ir.lower(schema))
+
+	local off, merged = roundTrip(delta, { hp = 1, on = true }, { hp = 1, on = false })
+	check("the default to false is a change", off)
+	equals("and false arrives, not the default", merged.on, false)
+
+	local on, restored = roundTrip(delta, { hp = 1, on = false }, { hp = 1 })
+	check("false back to absent is a change", on)
+	equals("and it merges as the default", restored.on, true)
+
+	local stopped, still = roundTrip(delta, { hp = 1, speed = 16 }, { hp = 1, speed = 0 })
+	check("the default to 0 is a change", stopped)
+	equals("and 0 arrives, not the default", still.speed, 0)
+
+	local started, moving = roundTrip(delta, { hp = 1, speed = 0 }, { hp = 1 })
+	check("0 back to absent is a change", started)
+	equals("and it merges as the default", moving.speed, 16)
+
+	check(
+		"false to false is not a change",
+		not roundTrip(delta, { hp = 1, on = false }, { hp = 1, on = false })
+	)
+	check("nor 0 to 0", not roundTrip(delta, { hp = 1, speed = 0 }, { hp = 1, speed = 0 }))
+end
+
+do
+	--[[
+		And where **the default itself is falsy**, which is the other end of the same test: the
+		differ picks the with-default comparison by `default ~= nil`. `if default` sends a `false`
+		default down the without-default one, where absent and `false` are two values — so a game
+		that leaves the field out and then writes its default sends a patch every time it does, for
+		a field the reader already holds (issue #14). Correct on arrival, which is why no round trip
+		noticed; the assertion is that nothing is written.
+	]]
+	local schema = t.struct({ hp = t.u8, on = t.optional(t.boolean, false), count = t.optional(t.u8, 0) })
+	local delta = Delta.build(Ir.lower(schema))
+
+	check(
+		"absent to a default of false is not a change",
+		not roundTrip(delta, { hp = 1 }, { hp = 1, on = false })
+	)
+	check("nor false to absent", not roundTrip(delta, { hp = 1, on = false }, { hp = 1 }))
+	check("absent to a default of 0 is not a change", not roundTrip(delta, { hp = 1 }, { hp = 1, count = 0 }))
+	check("nor 0 to absent", not roundTrip(delta, { hp = 1, count = 0 }, { hp = 1 }))
+
+	local wrote, merged = roundTrip(delta, { hp = 1 }, { hp = 1, on = true, count = 3 })
+	check("absent to a value is still a change", wrote)
+	check("and both values arrive", merged.on == true and merged.count == 3)
+
+	local back, restored = roundTrip(delta, { hp = 1, on = true, count = 3 }, { hp = 1 })
+	check("a value back to absent is a change", back)
+	equals("and it merges as false, not as nil", restored.on, false)
+	equals("and as 0, not as nil", restored.count, 0)
+end
+
+do
 	--[[ A nested struct nothing touched comes back **by reference**. That is not a micro-optimisation
 	     to assert for its own sake: it is what makes a patch cheap on the receive side, and the
 	     alternative — cloning every level on every patch — is the allocation this module exists to
@@ -581,6 +648,91 @@ do
 end
 
 suite.passing()
+
+do
+	--[[
+		**A baseline that is there and is falsy is a baseline.**
+
+		The refusal above asks `base == nil` of each field the patch did not carry, and the only
+		baseline it was ever asked about held 5 and 10. `not base` is the same test for those and a
+		different one for a boolean field that is `false`: the field is present, the patch says it
+		did not move, and the merger refuses the patch as having nothing to fall back on. The client
+		then gives the channel up and asks for all of it again — on every change to any *other*
+		field, for as long as that one stays `false`. Nothing is wrong on arrival, because the
+		resync delivers the right value; what it costs is a full snapshot per patch. `0` is the same
+		field for a build that treats it as absent, which is how the issue met it (issue #14).
+
+		Success-path, and tagged so: an honest patch against the baseline it was written for.
+	]]
+	local schema = t.struct({ alive = t.boolean, hp = t.u8, gold = t.u16 })
+	local delta = Delta.build(Ir.lower(schema))
+
+	local held = { alive = false, hp = 0, gold = 10 }
+
+	Buffer.take()
+	Buffer.load(nil)
+	check("one field moving beside a false and a 0", delta.write(held, { alive = false, hp = 0, gold = 11 }))
+
+	local packed = Buffer.take()
+
+	equals("carries the one field and not the two that stayed", buffer.len(packed), 3)
+
+	Buffer.beginRead(packed, nil)
+	local merged, refused = delta.apply(held)
+
+	equals("the patch is not refused for want of a baseline", refused, nil)
+	check("and merges into the value it describes", deepEquals(merged, { alive = false, hp = 0, gold = 11 }))
+	check("with false still false rather than absent", merged ~= nil and merged.alive == false)
+	check("and 0 still 0", merged ~= nil and merged.hp == 0)
+
+	--[[ One at a time as well, so a failure names which of the two it was. ]]
+	local flag = Delta.build(Ir.lower(t.struct({ alive = t.boolean, gold = t.u16 })))
+
+	Buffer.load(nil)
+	flag.write({ alive = false, gold = 1 }, { alive = false, gold = 2 })
+
+	local overFlag = Buffer.take()
+	Buffer.beginRead(overFlag, nil)
+
+	local _, overFalse = flag.apply({ alive = false, gold = 1 })
+	equals("a patch over a baseline of false merges", overFalse, nil)
+
+	local zero = Delta.build(Ir.lower(t.struct({ hp = t.u8, gold = t.u16 })))
+
+	Buffer.load(nil)
+	zero.write({ hp = 0, gold = 1 }, { hp = 0, gold = 2 })
+
+	local overNumber = Buffer.take()
+	Buffer.beginRead(overNumber, nil)
+
+	local _, overZero = zero.apply({ hp = 0, gold = 1 })
+	equals("and so does one over a baseline of 0", overZero, nil)
+
+	--[[
+		The other side of the same line, which is a refusal and is tagged as one: the same two
+		patches over a baseline that does not hold the field **at all**. `false` and `0` are values;
+		a missing key is the hole. Without these the four merges above would hold for a merger that
+		had stopped refusing anything — and it is a different path from `apply(nil)` above, where
+		the whole struct is absent rather than one field of it.
+	]]
+	suite.failing()
+
+	Buffer.beginRead(overFlag, nil)
+	local holed, noFlag = flag.apply({ gold = 1 })
+
+	equals("the same patch over a baseline with no boolean there is nothing", holed, nil)
+	check("and is refused, because absent is not false", noFlag ~= nil)
+
+	Buffer.beginRead(overNumber, nil)
+	local short, noNumber = zero.apply({ gold = 1 })
+
+	equals("and over a baseline with no number there", short, nil)
+	check("refused too, because absent is not 0", noNumber ~= nil)
+
+	suite.passing()
+
+	Buffer.load(nil)
+end
 
 -- ---------------------------------------------------------------------------------------------
 -- What "the same" means for a union
