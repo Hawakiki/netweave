@@ -70,8 +70,8 @@ local owned: { [number]: any } = {}
      away without rebuilding the rig. ]]
 local departed: { [any]: boolean } = {}
 
---[[ A fourth world whose one field is a byte array, so a subject can be made larger than a
-     packet's length prefix admits. ]]
+--[[ A fourth world whose one field is a byte array, so a subject can be made larger than two
+     length bytes hold, or be given an element the schema refuses. ]]
 local bulky: { [number]: any } = {}
 
 --[[ A fifth whose value names an Instance. Nothing is ever put in it and the tick is not told about
@@ -123,8 +123,8 @@ local declared = Namespace.declare("game", {
 		store = nw.store.of(commons),
 	}),
 
-	--[[ A value that can outgrow a packet. The change writer refuses a payload past the two-byte
-	     length, and what the tick does with a subject it cannot send is a section below. ]]
+	--[[ A value that can outgrow two length bytes, and one that can hold an element the encoder
+	     refuses. What the tick does with a subject it cannot send is a section below. ]]
 	bulk = nw.replicate({
 		subject = t.u16,
 		data = t.struct({ blob = t.array(t.u8) }),
@@ -1189,19 +1189,24 @@ end
 
 do
 	--[[
-		A change past the two-byte length prefix is refused by the writer, and the tick used to
-		attempt it again for every recipient on every frame, for ever, with the same report each
-		time (M4 report, finding 24: 5 of 5 false, the subject never advances). It is attempted
-		once per value now and left alone until it moves.
+		A change the writer refuses used to be attempted again for every recipient on every frame,
+		for ever, with the same report each time (M4 report, finding 24: 5 of 5 false, the subject
+		never advances). It is attempted once per value now and left alone until it moves.
+
+		~~A change past the two-byte length prefix~~ was the value this section was written with,
+		and since issue #4 that one is framed and arrives — the section below. What still cannot be
+		written is a value the schema refuses, so the subject here holds a byte that is not one.
 	]]
 	Observer.reset()
 	Observer.setSink(function() end)
 
 	local refusals = 0
+	local said = ""
 
 	Observer.observe(function(rejection)
 		if rejection.stage == "replicate" then
 			refusals += 1
+			said = rejection.reason
 		end
 	end)
 
@@ -1209,8 +1214,7 @@ do
 		receiving.mirror[subject] = value
 	end
 
-	local blob = table.create(20000, 1)
-	bulky[1] = { blob = blob }
+	bulky[1] = { blob = { 1, 2, 300 } }
 
 	attempts = 0
 	frame()
@@ -1219,6 +1223,10 @@ do
 
 	equals("the first frame tries every recipient", attempts, 2)
 	check("and each attempt is reported", refusals >= 1)
+	check(
+		"as the value the schema refused",
+		string.find(said, "300 is outside the declared range", 1, true) ~= nil
+	)
 
 	local afterwards = 0
 	for _ = 1, 5 do
@@ -1241,6 +1249,59 @@ do
 	equals("and arrives", #(mirrorOf(alice)[1] or { blob = {} }).blob, 3)
 
 	bulky[1] = nil
+	frame()
+	heavy.handler = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A change larger than two length bytes hold arrives
+-- ---------------------------------------------------------------------------------------------
+
+do
+	--[[
+		A change is always framed by its length, and the writer widened that length to two bytes
+		and raised past them: 16,383. `t.array(t.u8)` declares 65,535, so the channel was accepted
+		and a subject that grew past the cap was reported and never sent — the one above, before
+		issue #4. The reader takes a varint of up to five bytes and always did, so the writer
+		widens as far as the value needs and the subject arrives.
+	]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local refusals = 0
+
+	Observer.observe(function()
+		refusals += 1
+	end)
+
+	heavy.handler = function(subject: number, value: any)
+		receiving.mirror[subject] = value
+	end
+
+	bulky[2] = { blob = table.create(20000, 1) }
+
+	attempts = 0
+	frame()
+
+	local arrived = mirrorOf(alice)[2] or { blob = {} }
+
+	equals("a 20,000-byte subject is tried for both recipients", attempts, 2)
+	equals("and arrives whole", #arrived.blob, 20000)
+	equals("with its last byte", arrived.blob[20000], 1)
+	equals("and nothing is reported", refusals, 0)
+
+	--[[ A change against it is a change like any other: the next frame says what moved and no
+	     more than that, which is one element out of twenty thousand resent as the array. ]]
+	local moved = table.create(20000, 1)
+	moved[20000] = 2
+	bulky[2] = { blob = moved }
+	frame()
+
+	equals("a later change to it arrives too", (mirrorOf(alice)[2] or { blob = {} }).blob[20000], 2)
+	equals("still with nothing reported", refusals, 0)
+
+	bulky[2] = nil
 	frame()
 	heavy.handler = nil
 	Observer.reset()

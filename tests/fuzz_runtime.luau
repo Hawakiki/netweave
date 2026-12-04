@@ -136,10 +136,13 @@ local declared = Namespace.declare("f", {
 		data = t.struct({ name = t.string(1, 16, { utf8 = true, pattern = "[%w_]+" }), n = t.u8 }),
 		rate = 100000,
 	}),
+	--[[ ~~`maxBytes = 64`~~ — declared when this map derived a ceiling of 131,072, to keep a mutated
+	     length from claiming all of it. Three variants are three entries, so the schema derives 8
+	     itself since issue #3, and a `maxBytes` above what a schema can reach is refused at
+	     declaration: the tightening this asked for is the default now. ]]
 	keyed = nw.signal({
 		data = t.map(t.enum({ red = true, green = true, blue = true }), t.u8),
 		rate = 100000,
-		maxBytes = 64,
 	}),
 	asked = nw.query({
 		args = t.struct({ n = t.u8 }),

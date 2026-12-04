@@ -120,6 +120,13 @@ local _ready: Type<true> = t.literal(true)
 local _seven: Type<number> = t.literal(7)
 local _unlocked: Type<{ [string]: true }> = t.set(t.string(1, 32))
 local _byId: Type<{ [number]: true }> = t.set(t.u16)
+
+--[[ A count range on a map or a set (issue #3) bounds how many entries there are and says nothing
+     about what one is, so the payload is the one the unbounded spelling infers. ]]
+local _boundedMap: Type<{ [number]: Entity }> = t.map(t.u16, entity, 0, 32)
+local _exactMap: Type<{ [Weapon]: number }> = t.map(weapon, t.u8, 3)
+local _boundedSet: Type<{ [number]: true }> = t.set(t.u16, 0, 8)
+local _exactSet: Type<{ [string]: true }> = t.set(t.string(1, 32), 4)
 local _speed: Type<number> = t.optional(t.u8, 16)
 local _team: Type<"red" | "blue"> = t.optional(t.enum({ red = true, blue = true }), "red")
 local _nick: Type<string> = t.optional(t.string(0, 16), "anon")

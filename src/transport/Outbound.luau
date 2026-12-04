@@ -319,8 +319,9 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 
 			--[[ The reason travels back as well as being reported, because "wrote nothing" means
 			     two things: the recipient is up to date, or the change cannot be written at all —
-			     past the two-byte length, an encoder raise. The tick treats the second as a subject
-			     to leave alone until it moves (M4 report, finding 24). ]]
+			     an encoder raise, on a value the schema refuses. The tick treats the second as a
+			     subject to leave alone until it moves (M4 report, finding 24; that finding's own
+			     case, a change past two length bytes, is written now — issue #4). ]]
 			if not ok then
 				Buffer.rollback(used, instances)
 				Observer.emit(channel.qualified, destination, "replicate", tostring(result), 0)

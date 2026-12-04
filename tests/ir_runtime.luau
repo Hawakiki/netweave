@@ -549,6 +549,110 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- How many entries a map or a set can hold, and what that does to its ceiling
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	Until issue #3 a map had no way to say how many entries it holds, so `ceiling` multiplied every
+	one of them by the 65,535 a two-byte count can express: a map keyed by `t.boolean`, which can
+	hold two entries, derived 131,072 bytes, and a channel holding one could never be checked
+	against the 908 an unreliable packet carries.
+
+	Two bounds now, and the smaller wins: the count range the declaration gives, as `t.array` has
+	always had, and the number of values the key can take where the schema can count them. The
+	numbers below are worked out by hand — count prefix plus entries — and the last block fills each
+	map to that bound and asserts the encoder lands on the ceiling exactly, so neither side of the
+	comparison is the code under test agreeing with itself.
+]]
+do
+	local function ceilingOf(schema: any): number
+		return Ir.lower(schema).maxSize
+	end
+
+	local slot = t.enum({ head = true, body = true, feet = true })
+
+	--[[ A declared range narrows the count as it does for an array: 0..8 is one byte, then eight
+	     entries of a one-byte key and a two-byte value. ]]
+	equals("a bounded map is its count and its entries", ceilingOf(t.map(t.u8, t.u16, 0, 8)), 1 + 8 * 3)
+	equals("a bounded set is its count and its elements", ceilingOf(t.set(t.u16, 0, 16)), 1 + 16 * 2)
+	equals("an exact count costs no count byte", ceilingOf(t.map(t.u16, t.u8, 4)), 4 * 3)
+
+	--[[ No range declared, so the count keeps the two bytes it always had on the wire — but the
+	     bound is what the key can name. A boolean key and an enum key each open a one-byte scope
+	     per entry. ]]
+	equals("a map keyed by a boolean holds two entries", ceilingOf(t.map(t.boolean, t.u8)), 2 + 2 * 2)
+	equals("a map keyed by an enum holds one per variant", ceilingOf(t.map(slot, t.u8)), 2 + 3 * 2)
+	equals("a set of an enum holds one per variant", ceilingOf(t.set(slot)), 2 + 3 * 1)
+	equals("a map keyed by a ranged integer", ceilingOf(t.map(t.u8(1, 10), t.u16)), 2 + 10 * 3)
+	equals("a set of a ranged integer", ceilingOf(t.set(t.u8(1, 10))), 2 + 10 * 1)
+	equals("a map keyed by a bare u8 holds 256", ceilingOf(t.map(t.u8, t.u8)), 2 + 256 * 2)
+	equals("a signed range counts both ends", ceilingOf(t.set(t.i8(-2, 2))), 2 + 5 * 1)
+
+	--[[ The controls: a key whose values the schema cannot count leaves the bound where the count
+	     prefix puts it. A float range is a claim about magnitude and not a number of values, a
+	     string's is astronomical, and a u16 names 65,536 — one more than the count can express. ]]
+	equals("a string key is not capped", ceilingOf(t.map(t.string(1, 8), t.u8)), 2 + 65535 * 10)
+	equals("a float key is not capped", ceilingOf(t.map(t.f32(0, 1), t.u8)), 2 + 65535 * 5)
+	equals("a u16 key is not capped", ceilingOf(t.map(t.u16, t.u8)), 2 + 65535 * 3)
+
+	--[[ Both at once: the declaration says five and the key can name two, so two is the bound and
+	     the count is still the one byte the declared range needs. ]]
+	equals("the smaller of the two bounds wins", ceilingOf(t.map(t.boolean, t.u8, 0, 5)), 1 + 2 * 2)
+	equals("and a declaration under the key's own count is kept", ceilingOf(t.set(t.u8, 0, 3)), 1 + 3)
+
+	--[[ A minimum the key cannot reach is a map that refuses every table a game can build, and it
+	     is refused where the layout is derived rather than discovered at the first send. ]]
+	local impossible = pcall(Ir.lower, t.map(t.boolean, t.u8, 3))
+	check("a map that must hold more entries than its key has values is refused", not impossible)
+
+	local impossibleSet = pcall(Ir.lower, t.set(slot, 4, 8))
+	check("and so is a set", not impossibleSet)
+
+	check("an exact count the key can reach is not", (pcall(Ir.lower, t.map(t.boolean, t.u8, 2))))
+
+	--[[ Filled to the bound, the encoder lands on the ceiling: under it would be a ceiling that
+	     admits a payload no honest sender writes, over it would refuse an honest one. ]]
+	local full: { { name: string, schema: any, value: any } } = {
+		{
+			name = "a full boolean-keyed map",
+			schema = t.map(t.boolean, t.u8),
+			value = { [true] = 1, [false] = 2 },
+		},
+		{
+			name = "a full enum-keyed map",
+			schema = t.map(slot, t.u8),
+			value = { head = 1, body = 2, feet = 3 },
+		},
+		{
+			name = "a full set of an enum",
+			schema = t.set(slot),
+			value = { head = true, body = true, feet = true },
+		},
+		{
+			name = "a full bounded map",
+			schema = t.map(t.u8, t.u16, 0, 8),
+			value = { 100, 200, 300, 400, 500, 600, 700, 800 },
+		},
+		{ name = "a full exact map", schema = t.map(t.u16, t.u8, 4), value = { 1, 2, 3, 4 } },
+		{
+			name = "a full set of a ranged integer",
+			schema = t.set(t.u8(1, 10)),
+			value = { true, true, true, true, true, true, true, true, true, true },
+		},
+	}
+
+	for _, case in full do
+		local codec = Serdes.fromSchema(case.schema)
+
+		Buffer.take()
+		Buffer.load(nil)
+		codec.write(case.value)
+
+		equals(`{case.name} is exactly its ceiling`, buffer.len((Buffer.take())), codec.maxSize)
+	end
+end
+
+-- ---------------------------------------------------------------------------------------------
 
 if failures > 0 then
 	error(`{failures} layout assertions failed`)

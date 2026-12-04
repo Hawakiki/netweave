@@ -673,6 +673,52 @@ rejects("a set of a non-type", function()
 	(t.set :: any)(5)
 end)
 
+--[[ A map and a set take the count range an array takes, and until issue #3 they took none: every
+     one of them was 0..65535 entries whatever the game meant, so the ceiling derived for a channel
+     holding one was 65535 entries' worth. The range is recorded as declared; what the codec makes
+     of it is `ir_runtime` and `serdes_runtime`. ]]
+local roster = t.map(t.u16, t.u8, 0, 8)
+check("a map records the range it was given", roster.min == 0 and roster.max == 8)
+check("one number is an exact count", t.map(t.u16, t.u8, 4).min == 4 and t.map(t.u16, t.u8, 4).max == 4)
+check("and no range is everything the count can express", t.map(t.u16, t.u8).max == 65535)
+
+local picked = t.set(t.u16, 1, 3)
+check("a set records its range too", picked.min == 1 and picked.max == 3)
+check("and is still a map to the literal true", (picked.value :: any).literal == true)
+check("an exact set", t.set(t.u16, 2).min == 2 and t.set(t.u16, 2).max == 2)
+
+rejects("a map whose minimum is above its maximum", function()
+	t.map(t.u16, t.u8, 9, 3)
+end)
+
+rejects("a map with a negative count", function()
+	t.map(t.u16, t.u8, -1, 3)
+end)
+
+rejects("a map with more entries than its count can express", function()
+	t.map(t.u16, t.u8, 0, 70000)
+end)
+
+rejects("a map with a fractional count", function()
+	t.map(t.u16, t.u8, 0, 2.5)
+end)
+
+rejects("a map whose count is not a number", function()
+	(t.map :: any)(t.u16, t.u8, "four")
+end)
+
+rejects("a set whose minimum is above its maximum", function()
+	t.set(t.u16, 9, 3)
+end)
+
+rejects("a set with more entries than its count can express", function()
+	t.set(t.u16, 0, 70000)
+end)
+
+rejects("a set with a fractional count", function()
+	t.set(t.u16, 1.5)
+end)
+
 --[[ A default is recorded, and checked against the bounds the descriptor carries — at the
      declaration, which is the line that is wrong. ]]
 local speed = t.optional(t.u8, 16)

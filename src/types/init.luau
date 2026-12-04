@@ -74,7 +74,7 @@ export type Kind =
 	@within Types
 	.kind Kind
 	.encoding Encoding? -- numbers, and vector components
-	.min number? -- value range for numbers, length range for strings, buffers and arrays
+	.min number? -- value range for numbers, length range for strings, buffers and arrays, entry count range for maps
 	.max number?
 	.step number? -- `quantized`: the size of one wire level
 	.utf8 boolean? -- `string`: the bytes must decode as UTF-8
@@ -1859,9 +1859,34 @@ end
 	@function map
 	@param key K -- a netweave type the receiver can look a value up by
 	@param value V -- a netweave type
+	@param min number? -- alone, an exact entry count
+	@param max number?
 	@return Type<MapPayload<K, V>>
 
-	A dictionary, length-prefixed and written as key/value pairs.
+	A dictionary: a count, then the entries as key/value pairs.
+
+	```lua
+	t.map(t.string(1, 16), t.u8)        -- 0..65535 entries
+	t.map(t.u16, Item, 0, 32)           -- at most 32
+	t.map(Slot, Item, 6)                -- exactly 6, and no count on the wire
+	```
+
+	The count range works as [Types.array]'s does: it narrows the count on the wire, a table outside
+	it is refused when it is sent, and a peer claiming more entries than it allows is refused before
+	one of them is read.
+
+	:::caution
+	**Say how many.** A map with no range can hold 65535 entries, and the byte ceiling netweave
+	derives for the channel — what a peer's claimed length is refused against — is that many
+	entries' worth. `t.map(t.string(1, 16), t.u8)` derives 1,179,632 bytes; with `0, 32` it is 577.
+	:::
+
+	:::note
+	A key that can only take a few values bounds the map without being asked: `t.boolean` names two
+	entries, an enum one per variant, `t.u8(1, 10)` ten. netweave holds the count to that and derives
+	the ceiling from it, whether or not a range is declared — the smaller of the two wins. Declaring
+	the range as well is what makes the count itself narrower on the wire.
+	:::
 ]=]
 --[[
 	**What can be a map key, and why the list is this short.**
@@ -1895,7 +1920,48 @@ local MAP_KEYS: { [string]: boolean } = {
 	instance = true,
 }
 
-function t.map<K, V>(key: K, value: V): Type<MapPayload<K, V>>
+--[[
+	How many entries a map or a set may hold, from the two optional numbers its constructor takes.
+
+	Neither took any until issue #3, so every one of them was 0..65535 whatever the game meant, and
+	`Ir.ceiling` multiplied the entry by 65535 for want of anything better: a channel holding a map
+	derived a byte ceiling no real payload approaches. The reading is `t.array`'s — one number is an
+	exact count, two are a range, none is everything the count can express — because a second
+	spelling of the same idea is a spelling to get wrong.
+
+	Returns the first thing wrong with the range rather than raising it, so the caller's `check`
+	stays the frame that reports: `check` blames two levels up, and a raise from in here would name
+	this file instead of the declaration.
+]]
+local function entryRange(label: string, min: any, max: any): (number, number, string?)
+	if (min ~= nil and type(min) ~= "number") or (max ~= nil and type(max) ~= "number") then
+		local offender = if min ~= nil and type(min) ~= "number" then min else max
+
+		return 0,
+			MAX_LENGTH,
+			`{label} entry count was given a {typeof(offender)}, and a count is a number. Write it as `
+				.. `t.{label}(…, 0, 32) for at most 32 entries, or leave it off`
+	end
+
+	local lower: number = min or 0
+	local upper: number = max or (if min then min else MAX_LENGTH)
+	local problem: string? = nil
+
+	if lower < 0 then
+		problem = `{label} entry count {lower} is negative`
+	elseif lower > upper then
+		problem = `{label} entry count range has min {lower} above max {upper}`
+	elseif upper > MAX_LENGTH then
+		problem = `{label} entry count {upper} exceeds {MAX_LENGTH}`
+	elseif lower % 1 ~= 0 or upper % 1 ~= 0 then
+		problem = `{label} entry count {lower}..{upper} is not whole. A count is a number of entries, `
+			.. `and a fractional one is a channel that refuses every table you can build`
+	end
+
+	return lower, upper, problem
+end
+
+function t.map<K, V>(key: K, value: V, min: number?, max: number?): Type<MapPayload<K, V>>
 	check(isType(key), "map needs a netweave key type")
 	check(isType(value), "map needs a netweave value type")
 
@@ -1910,12 +1976,15 @@ function t.map<K, V>(key: K, value: V): Type<MapPayload<K, V>>
 			.. `name and put the rest in the value.`
 	)
 
+	local lower, upper, problem = entryRange("map", min, max)
+	check(problem == nil, problem or "")
+
 	return descriptor({
 		kind = "map" :: Kind,
 		key = key,
 		value = value,
-		min = 0,
-		max = MAX_LENGTH,
+		min = lower,
+		max = upper,
 	})
 end
 
@@ -1923,20 +1992,27 @@ end
 	@within Types
 	@function set
 	@param element E -- a netweave type the receiver can look an entry up by; the same kinds [Types.map] takes as a key
+	@param min number? -- alone, an exact entry count
+	@param max number?
 	@return Type<MapPayload<E, Type<true>>>
 
 	A set of values, carried as `{ [E]: true }`.
 
 	```lua
-	unlocked = t.set(t.string(1, 32)),   -- payload type { [string]: true }
+	unlocked = t.set(t.string(1, 32)),         -- payload type { [string]: true }
+	equipped = t.set(t.u16, 0, 8),             -- at most 8 entries
 	```
+
+	The count range is [Types.map]'s, and so is the reason to give one: without it the set can hold
+	65535 entries and the channel's byte ceiling is derived from that. A set of an enum or of a small
+	integer range is bounded by its element either way — `t.set(Slot)` holds one entry per variant.
 
 	It is a [Types.map] whose value is [Types.literal] `true`, and that is not sugar: a
 	`t.map(k, t.boolean)` spends a flag byte per entry on a bit that is always set, and a literal
 	costs nothing, so a set is its count and its entries and no more. A change replaces the set
 	whole, as it does a map.
 ]=]
-function t.set<E>(element: E): Type<MapPayload<E, Type<true>>>
+function t.set<E>(element: E, min: number?, max: number?): Type<MapPayload<E, Type<true>>>
 	check(isType(element), "set needs a netweave element type")
 
 	local kind = (element :: any).kind
@@ -1950,7 +2026,12 @@ function t.set<E>(element: E): Type<MapPayload<E, Type<true>>>
 			.. `or t.instance, and put the rest of the value in a map keyed by it.`
 	)
 
-	return t.map(element, t.literal(true)) :: any
+	--[[ Checked here rather than left to the map's own check, for the same reason as the kind
+	     above: the refusal names what the author wrote, at the line they wrote it. ]]
+	local lower, upper, problem = entryRange("set", min, max)
+	check(problem == nil, problem or "")
+
+	return t.map(element, t.literal(true), lower, upper) :: any
 end
 
 --[=[

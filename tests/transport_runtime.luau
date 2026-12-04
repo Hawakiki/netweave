@@ -270,6 +270,82 @@ do
 	equals("and the one after it", seen[3].value.a, 33)
 end
 
+do
+	reset()
+
+	--[[
+		Two bytes hold 16,383, and until issue #4 that was where the writer stopped: `t.array(t.u8)`
+		declares up to 65,535 elements, the channel was accepted, and the first send past the cap
+		raised `a packet field of 20002 does not fit two varint bytes`. The reader never had the cap
+		— it takes a varint of up to five bytes — so the widen goes as far as the value needs, and
+		the packets on either side of it survive a two-byte shift as they do a one-byte one.
+	]]
+	local list = table.create(20000, 9)
+
+	Batch.writePacket(Fixed, { a = 11, b = 22 })
+
+	local wrote, failure = pcall(Batch.writePacket, Big, list)
+
+	if not wrote then
+		fail(`a 20,000-element array could not be framed: {tostring(failure)}`)
+		Buffer.take()
+	else
+		Batch.writePacket(Fixed, { a = 33, b = 44 })
+
+		local packed = Buffer.take()
+
+		--[[ Twenty thousand elements behind a two-byte count is 20,002 bytes of payload, behind an
+		     id and a length that now takes three. ]]
+		equals("the length takes three bytes", buffer.len(packed), 1 + 4 + (1 + 3 + 20002) + 4)
+
+		Batch.read(packed, nil, sink)
+
+		equals("three packets arrived", #seen, 3)
+		equals("the one before the widen", seen[1].value.a, 11)
+		equals("the one past two bytes, whole", #seen[2].value, 20000)
+		equals("with its last element intact", seen[2].value[20000], 9)
+		equals("and the one after it", seen[3].value.a, 33)
+	end
+end
+
+do
+	--[[ The two sides of the boundary, and the largest value the vocabulary documents: a payload of
+	     exactly 16,383 keeps its two bytes, one more takes a third, and a bare `t.array(t.u8)` at
+	     its full 65,535 elements — the schema's own ceiling — goes out and comes back. ]]
+	for _, case in
+		{
+			{ elements = 16381, length = 2 },
+			{ elements = 16382, length = 3 },
+			{ elements = 65535, length = 3 },
+		}
+	do
+		reset()
+
+		local wrote, failure = pcall(Batch.writePacket, Big, table.create(case.elements, 3))
+
+		if not wrote then
+			fail(`{case.elements} elements could not be framed: {tostring(failure)}`)
+			Buffer.take()
+			continue
+		end
+
+		local packed = Buffer.take()
+		local payload = 2 + case.elements
+
+		equals(
+			`a payload of {payload} bytes has a {case.length}-byte length`,
+			buffer.len(packed),
+			1 + 1 + case.length + payload
+		)
+
+		Batch.read(packed, nil, sink)
+
+		equals(`and {case.elements} elements arrive`, #(seen[1] or { value = {} }).value, case.elements)
+	end
+
+	equals("which is the ceiling the schema derives", Big.codec.maxSize, 65537)
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- Isolation — guarantee G5
 -- ---------------------------------------------------------------------------------------------

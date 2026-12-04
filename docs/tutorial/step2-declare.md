@@ -53,8 +53,8 @@ that this channel has one, and `nw.allow` alone would not do, because a verdict 
 ## The schema is bounded, and that is where the limits come from
 
 `t.u8(0, 9)` is a byte that must be between 0 and 9. Every netweave type is bounded like that — a
-number by its encoding or its declared range, a string or an array by its length, a struct by its
-fields — and the layout adds them up. So `equip` can never be more than a byte on the wire, a packet
+number by its encoding or its declared range, a string, an array or a map by its length, a struct by
+its fields — and the layout adds them up. So `equip` can never be more than a byte on the wire, a packet
 claiming more is refused before any of it is decoded, and the game declared nothing to get that.
 
 The vocabulary you will use most:
@@ -67,7 +67,7 @@ t.string(0, 32)                                       -- length 0..32
 t.enum({ primary = true, secondary = true })          -- payload type "primary" | "secondary"
 t.optional(t.u16)                                     -- number?
 t.array(t.u8, 0, 8)                                   -- up to eight
-t.map(t.string(1, 16), t.u8)
+t.map(t.string(1, 16), t.u8, 0, 32)                   -- up to 32 entries
 t.struct({ ... })
 t.vector3, t.vector3(t.i16(-2048, 2048)), t.unitVector3, t.cframe, t.color3
 t.instance("BasePart"), t.player

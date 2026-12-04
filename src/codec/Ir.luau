@@ -583,6 +583,44 @@ local function lowerArray(descriptor: Descriptor): Node
 	return node
 end
 
+--[[
+	**How many entries a key can tell apart, where the schema can count them.**
+
+	A map holds one entry per distinct key, so a key with `n` values is a map of at most `n` entries
+	whatever its count prefix can express — and until issue #3 nothing here knew it. `ceiling`
+	multiplied every map's entry by its `max`, which was always 65535: `t.map(t.boolean, t.u8)`, two
+	entries and six bytes at its fullest, derived 131,072, and a third entry — a repeated key, the
+	only kind a third can be — was decoded and folded into the first two.
+
+	Three kinds are counted, and they are the three where the count cannot refuse an honest table:
+
+	  * `boolean` — two.
+	  * `enum` — one per variant.
+	  * a whole number — `max - min + 1`. The key's own writer refuses a value outside the range and
+	    a fraction inside it, so a table with more entries than this could not have been written.
+
+	Everything else answers infinity and leaves the bound to the count. A float range is a claim
+	about magnitude, not a number of values. A string's space is 256 to the length. A **quantised**
+	number is left out on purpose although its levels are countable: its writer *rounds*, so two
+	distinct keys a game holds can land on one level, and a table of more entries than levels is
+	then one the game can honestly build — counting it would turn a silent collision on the far
+	side into a raise at the send, which may be the better behaviour and is not this change's to
+	make.
+]]
+local function keySpace(key: Node): number
+	local kind = key.kind
+
+	if kind == "boolean" then
+		return 2
+	elseif kind == "enum" then
+		return #(key.variants :: { string })
+	elseif kind == "number" and key.whole then
+		return (key.max :: number) - (key.min :: number) + 1
+	end
+
+	return math.huge
+end
+
 local function lowerMap(descriptor: Descriptor): Node
 	local key = lower(descriptor.key :: Descriptor)
 	local value = lower(descriptor.value :: Descriptor)
@@ -618,6 +656,37 @@ local function lowerMap(descriptor: Descriptor): Node
 	}
 
 	lowerLength(node, descriptor.min :: number, descriptor.max :: number)
+
+	--[[
+		The declared range decides how the count is **written**; the key decides how many it may
+		**say**, when that is fewer.
+
+		Applied after `lowerLength` rather than folded into the range it is given, and that order is
+		the wire: `t.map(t.boolean, V)` has always written a two-byte count, and narrowing it to the
+		one byte a bound of two needs would change the bytes of a declaration nobody edited
+		(`docs/WIRE-FORMAT.md` is frozen). So the prefix stays what the declaration makes it, and
+		`max` — which the reader holds a claimed count to, the writer holds a table to, and `ceiling`
+		multiplies by — becomes the smaller of the two. An author who wants the narrower count says
+		so: `t.map(t.boolean, V, 0, 2)`.
+	]]
+	local space = keySpace(key)
+	local least = node.min :: number
+
+	if space < least then
+		local what = if value.kind == "literal" then "t.set" else "t.map"
+
+		error(
+			`{what} was declared with at least {least} entries, and its key can only take {space} `
+				.. `different values — so it can never hold that many, and every table sent on it `
+				.. `would be refused. Lower the count to {space} or less, or key it by a type with `
+				.. `more values.`
+		)
+	end
+
+	if space < (node.max :: number) then
+		node.max = space
+	end
+
 	return node
 end
 
@@ -983,9 +1052,9 @@ end
 
 	The most bytes this node can ever consume, derived from the schema rather than declared.
 
-	Every netweave type is bounded — a number by its encoding, a string and an array by the range
-	their author gave, an unbounded array by the 65535 its length prefix can express — so a
-	ceiling always exists and is often tight. `t.struct({ origin = t.vector3, seq = t.u16 })` can
+	Every netweave type is bounded — a number by its encoding, a string, an array and a map by the
+	range their author gave, an unbounded one by the 65535 its length prefix can express, a map
+	also by how many values its key can take — so a ceiling always exists and is often tight. `t.struct({ origin = t.vector3, seq = t.u16 })` can
 	never be more than fourteen bytes, and a packet claiming more on that channel is refusable
 	before a byte of it is decoded, with the game having declared nothing.
 

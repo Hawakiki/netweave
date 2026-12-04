@@ -1146,6 +1146,7 @@ if ready then
 	local studio = nw.namespace("studio", {
 		hello = nw.event({ data = t.u8, audience = nw.audience.owner }),
 		wide = nw.event({ data = t.array(t.u8), audience = nw.audience.owner, unreliable = true }),
+		bulk = nw.event({ data = t.array(t.u8), audience = nw.audience.owner }),
 		buy = nw.command({ data = t.u8, rate = 1, authorize = stagedPolicy }),
 		sell = nw.command({ data = t.u8, rate = 1, authorize = stagedPolicy }),
 	})
@@ -1201,6 +1202,31 @@ if ready then
 	end
 
 	check("and nothing reached the client", heard(0.5, "netweave") == nil)
+
+	--[[
+		The reliable remote, past what two length bytes hold (issue #4). Until then this publish
+		raised `a packet field of 20002 does not fit two varint bytes` on a channel the declaration
+		had accepted. Under lune the writer and the reader are asserted against each other
+		(`transport_runtime`); what only a place can say is that a `RemoteEvent` carries a batch of
+		that size to a client in one piece, which is the half the fix assumes rather than proves.
+
+		Written without a Studio run: the worker that made the change was not allowed one. The
+		batch is the version byte, a one-byte id, a three-byte length and 20,002 bytes of payload,
+		and the window above it allows for whatever else the frame put in the same batch.
+	]]
+	local framed, why = pcall(function()
+		studio.server.bulk:publish(player, table.create(20000, 1))
+	end)
+
+	check(`a 20,000-byte reliable payload is framed rather than raised: {tostring(why)}`, framed)
+	frames(2)
+
+	local large = heard(5, "netweave")
+	check("and its batch reaches the client", large ~= nil and large[2] == true)
+
+	if large then
+		check(`in one piece: {large[3]} bytes`, large[3] >= 20007 and large[3] <= 20040)
+	end
 
 	--[[ The reset. A test file's tear-down, and the driver has to survive it. ]]
 	Namespace.reset()

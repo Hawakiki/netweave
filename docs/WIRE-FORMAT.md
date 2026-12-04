@@ -10,6 +10,11 @@ ever crossed the wire and there was nothing yet to break. Since then: the `RESYN
 integers, componented vectors, string constraints. Each is an addition a v1 reader that predates it
 refuses or steps over rather than misreads.
 
+Two later changes are not additions to the format at all. The writer frames a payload past 16,383
+bytes, which the grammar in §2 always allowed and the reader always read (issue #4). And a map or a
+set may declare a count range, which lays out exactly as an array's length does (§5, issue #3); a
+declaration that does not use it writes the bytes it wrote before.
+
 Everything is little-endian, matching Roblox's `buffer` accessors. There are no alignment
 requirements.
 
@@ -49,11 +54,24 @@ runtime.
 | `static` | encoded size is known at definition time | *(empty)* |
 | `counted` | size depends on data — arrays, strings, buffers, maps | `length:varint` |
 
-**The writer frames at most 16,383 bytes**, while `t.string`, `t.buffer` and `t.array` document
+~~**The writer frames at most 16,383 bytes**, while `t.string`, `t.buffer` and `t.array` document
 65,535 and the reader accepts a five-byte varint. A `counted` frame reserves one byte for its length
 and widens it to two; past that `Batch.patchVarint` raises at send time. So the type vocabulary
 describes payloads the library cannot put on the wire, and it says so here rather than in a comment
-calling it "a design problem, not a runtime one".
+calling it "a design problem, not a runtime one".~~
+
+**The writer frames whatever the schema allows** (issue #4). The cap above was never the format's:
+the grammar says `length:varint`, and the reader takes up to five bytes of one. It was the writer's
+alone, and it made a channel the declaration accepted raise at the first large `send` — or, for a
+`replicate` channel, report on the tick and never deliver the subject. A `counted` frame still
+reserves one byte for its length and now widens it as far as the value needs: two bytes from 128,
+three from 16,384, ordinary LEB128 like every other varint here. A packet under 16,384 bytes is byte
+for byte what it was, and a reader that predates the change reads a longer one, so no version moves.
+`instances:varint` below is written the same way. Measured in `tests/transport_runtime.luau` at
+16,383, 16,384, 20,002 and 65,537 payload bytes — the last being the ceiling of a bare `t.array(t.u8)`.
+
+What bounds a packet is therefore its schema's ceiling and, on the unreliable remote, Roblox's 908
+bytes, which `Outbound` refuses at stage `send` rather than letting the engine drop it.
 
 A third mode, `derived` — size computable from a fixed-position bitfield, as when the only
 variability is optional presence — is described in §7. It is not part of v1.
@@ -491,6 +509,16 @@ The kinds added in `PLAN-M5` phase 5, each measured the same way:
     a change never moves it.
   * **`set(element)`** — a `map` whose value is the literal `true`: a count, then the entries, and
     no flag byte per entry, which is what `map(k, boolean)` spends on a bit that is always set.
+  * **`map(key, value, min, max)` and `set(element, min, max)`** (issue #3) — the entry count is
+    laid out as an array's length is: `count − min` in the narrowest unsigned storage that holds
+    `max − min`, so `0..32` is one byte, and no count at all when `min == max`. Without a range the
+    count is the `u16` it always was.
+  * **a count bounded by its key** (issue #3) — a map holds one entry per distinct key, so a key
+    with `n` values is at most `n` entries: 2 for `boolean`, one per variant for an `enum`,
+    `max − min + 1` for a whole-number range. The node's `max` becomes the smaller of that and the
+    declared one, which the reader refuses a claim past and the ceiling is derived from. It is
+    hash-visible and **not wire-visible**: it never narrows the count's storage, so
+    `map(boolean, V)` still writes two count bytes, and only a declared range changes them.
   * **`optional(inner, default)`** — the same presence bit as a plain optional, and the same bytes
     when the bit is set. A clear bit reads as the default, and the writer clears the bit for the
     default as well as for nil, so the default is never on the wire. It reaches the hash with its

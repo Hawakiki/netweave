@@ -616,6 +616,71 @@ do
 end
 
 do
+	--[[
+		The same hole on a map and a set, which had no bound to be past until issue #3: `t.map` and
+		`t.set` took no count, so the only thing a claimed count was held to was the bytes behind
+		it. A declared range narrows the count the way an array's does, and the reader holds the
+		claim to it.
+	]]
+	trip("a bounded map writes its count in one byte", t.map(t.u8, t.u16, 0, 8), { [1] = 100, [2] = 200 }, 7)
+	trip("an exact map writes no count at all", t.map(t.u8, t.u16, 2), { [1] = 100, [2] = 200 }, 6)
+	trip("a bounded set is its count and its entries", t.set(t.u8, 0, 4), { [3] = true, [9] = true }, 3)
+	trip("a minimum is subtracted from the count", t.map(t.u16, t.u8, 300, 400), table.create(300, 7), 901)
+
+	refuses("a map over its declared count", t.map(t.u8, t.u16, 0, 2), { [1] = 1, [2] = 2, [3] = 3 })
+	refuses("a map under its declared count", t.map(t.u8, t.u16, 2, 4), { [1] = 1 })
+	refuses("an exact map one entry short", t.map(t.u8, t.u16, 2), { [1] = 1 })
+	refuses("a set over its declared count", t.set(t.u8, 0, 2), { [1] = true, [2] = true, [3] = true })
+
+	rejects(
+		"a map count past its declared bound",
+		t.map(t.u8, t.u8, 0, 4),
+		bytes(5, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5),
+		"length out of range"
+	)
+	rejects(
+		"a set count past its declared bound",
+		t.set(t.u8, 0, 2),
+		bytes(3, 1, 2, 3),
+		"length out of range"
+	)
+	rejects(
+		"a count byte that holds more than the range it was narrowed to",
+		t.map(t.u8, t.u8, 2, 4),
+		--[[ The count byte holds `count - 2`, so 200 claims 202. ]]
+		bytes(200, 1, 1),
+		"length out of range"
+	)
+
+	--[[
+		And the bound nobody declared. A key that can take two values names two entries, so a
+		third is a duplicate — which the reader used to decode, entry by entry, into a table that
+		could only ever hold two. The count keeps the two bytes it had on the wire; what changed is
+		what it is held to. Each entry here is the key's own flag byte and then the value.
+	]]
+	local sided = t.map(t.boolean, t.u8)
+	trip("a boolean-keyed map still writes a two-byte count", sided, { [true] = 1, [false] = 2 }, 6)
+	rejects(
+		"a boolean-keyed map claiming a third entry",
+		sided,
+		bytes(3, 0, 1, 7, 0, 8, 1, 9),
+		"length out of range"
+	)
+
+	local slots = t.set(t.enum({ head = true, body = true, feet = true }))
+	trip("a set of an enum holds every variant", slots, { head = true, body = true, feet = true }, 5)
+	rejects("a set of an enum claiming a fourth", slots, bytes(4, 0, 0, 1, 2, 0), "length out of range")
+
+	local digits = t.map(t.u8(1, 10), t.u8)
+	rejects(
+		"a map keyed by ten values claiming eleven",
+		digits,
+		bytes(11, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 0, 0),
+		"length out of range"
+	)
+end
+
+do
 	--[[ An honest length with nothing behind it. The reader must stop at the limit rather than
 	     reading whatever the batch happens to hold next. ]]
 	rejects("an array that claims more than it carries", t.array(t.u8, 0, 10), bytes(10, 1, 2), nil)

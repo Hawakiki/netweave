@@ -471,6 +471,42 @@ do
 	Namespace.reset()
 end
 
+do
+	--[[
+		The ceiling a map or a set reports, read where a game reads it. Issue #3 was filed from this
+		text: a map keyed by `t.boolean` printed `counted/nil/131072/`, because nothing could tell
+		`ceiling` that a map holds fewer than the 65,535 entries its count can express. The line is
+		`framing/fixedSize/maxSize/`, so the third number is the one a peer's claimed length is
+		refused against.
+	]]
+	Namespace.reset()
+	Namespace.declare("probe", {
+		bounded = nw.signal({ data = t.map(t.u16, t.u8, 0, 8), rate = 20 }),
+		picked = nw.signal({ data = t.set(t.u16, 0, 16), rate = 20 }),
+		sided = nw.signal({ data = t.map(t.boolean, t.u8), rate = 20 }),
+		slots = nw.signal({ data = t.set(t.enum({ head = true, body = true, feet = true })), rate = 20 }),
+		--[[ The control: a key the schema cannot count is still bounded by the count alone. ]]
+		named = nw.signal({ data = t.map(t.string(1, 8), t.u8), rate = 20 }),
+	})
+
+	local text = nw.signature()
+
+	local function lineOf(name: string): string
+		local at = string.find(text, `probe.{name}|signal`, 1, true)
+		local line = if at then string.match(text, "data=[^:]*", at) else nil
+
+		return line or `(no data line for {name})`
+	end
+
+	equals("a bounded map reports its count and eight entries", lineOf("bounded"), "data=counted/nil/25/0")
+	equals("a bounded set reports its count and sixteen", lineOf("picked"), "data=counted/nil/33/0")
+	equals("a boolean-keyed map reports two entries", lineOf("sided"), "data=counted/nil/6/0")
+	equals("a set of an enum reports one per variant", lineOf("slots"), "data=counted/nil/5/0")
+	equals("and a string-keyed map is where it was", lineOf("named"), "data=counted/nil/655352/0")
+
+	Namespace.reset()
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- The control packet
 -- ---------------------------------------------------------------------------------------------

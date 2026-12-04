@@ -467,8 +467,9 @@ function Tick.new(config: Config): () -> ()
 			local settled = held ~= nil and not moved(current, held, shape)
 
 			--[[
-				A subject no recipient could take last time — a change past the packet's two-byte
-				length, which the encoder refuses — is not tried again until the value moves. It used
+				A subject no recipient could take last time — ~~a change past the packet's two-byte
+				length~~ a value the encoder refuses, since issue #4 taught the writer to frame a
+				change of any length — is not tried again until the value moves. It used
 				to be attempted once per recipient per tick for ever, with the same report each
 				time (M4 report, finding 24). `Outbound` reports the attempt through the repeat
 				suppression, so the game is told once per value that cannot be sent.

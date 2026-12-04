@@ -607,8 +607,8 @@ end
 	Opens `by` bytes at `from`, moving everything after it along.
 
 	This exists for one case and should stay that way: a `counted` packet reserves one byte for its
-	length before the payload is written, and a payload of 128 bytes or more needs two. Widening
-	the reservation after the fact is cheaper than the alternatives — serialising into a scratch
+	length before the payload is written, and a payload of 128 bytes or more needs two — three from
+	16,384. Widening the reservation after the fact is cheaper than the alternatives — serialising into a scratch
 	buffer and copying costs a move on **every** counted packet, while this costs one only on the
 	large ones.
 

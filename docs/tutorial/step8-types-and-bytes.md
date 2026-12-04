@@ -85,13 +85,25 @@ t.string(1, 20, { pattern = "%a+%d?" })          -- or a shape, when a set is no
 t.array(t.u8, 0, 8)                              -- length prefix, then up to eight
 t.array(t.u8, 100)                               -- exactly a hundred: no prefix at all
 t.map(t.string(1, 16), t.u8)                     -- count, then key/value pairs
+t.map(t.string(1, 16), t.u8, 0, 32)              -- and at most 32 of them
 t.set(t.string(1, 16))                           -- count, then the entries: { [string]: true }
+t.set(t.u16, 0, 8)                               -- at most eight
 t.buffer(0, 900)                                 -- length prefix, then the bytes
 ```
 
 A length bound is not decoration. It is what gives the channel its byte ceiling, and an array with
 a fixed length has no length prefix at all, which is how the benchmark's array of a hundred structs
-lands at exactly 601 bytes. `utf8`, `charset` and `pattern` write nothing and refuse on both sides.
+lands at exactly 601 bytes.
+
+A map and a set take the same count range an array does, and it matters more there than it looks.
+Left off, the count can say 65,535, so the ceiling is 65,535 entries' worth: the first map above
+derives 1,179,632 bytes and the second 577. A peer claiming a 33rd entry on the second is refused
+before any entry is read; on the first it is a legal packet. One number is an exact count, as with
+an array — `t.map(Slot, Item, 6)` writes no count at all.
+
+A key that can only take a few values bounds the map without being told to. `t.map(t.boolean, V)`
+holds two entries, a map keyed by an enum one per variant, `t.set(t.u8(1, 10))` ten — the ceiling
+is derived from that and a peer claiming more is refused, whether or not you wrote a range. `utf8`, `charset` and `pattern` write nothing and refuse on both sides.
 A `charset` is what goes between the brackets of a Lua character class, and it is the option to
 reach for first: one class, one repetition, so the check is linear in the string whatever a client
 sends. A `pattern` says more, and is refused at declaration when its worst case is unbounded —

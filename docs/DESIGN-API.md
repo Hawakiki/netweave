@@ -261,7 +261,7 @@ decode, at stage `direction`, which G6 needed to be a guarantee about peers rath
 game's own code.
 
 **Every channel carries a byte ceiling, and it derived it from the schema.** Every netweave type is
-bounded — a number by its encoding, a string or array by its range, an unbounded array by the 65535
+bounded — a number by its encoding, a string, array or map by its range, an unbounded one by the 65535
 its prefix can express — so the layout can add them up. `t.struct({ origin = t.vector3, seq = t.u16 })`
 can never be more than fourteen bytes, and a packet claiming more is refused before a byte of it is
 decoded, at stage `budget`, with the game having declared nothing. `RESEARCH §3.7-F` records that no
@@ -275,6 +275,30 @@ elements cost eleven, and an honest three-element packet was refused at stage `b
 own sender. Corrected in M3 phase 9, and `tests/ir_runtime.luau` now asserts the property the number
 claims — encode at the maximum, assert it fits — rather than a table of examples that all happened
 to work.
+
+**A map and a set are bounded twice.** Until issue #3 they were bounded by nothing but the 65,535
+their count can express, because `t.map` and `t.set` took no count: `t.map(t.boolean, t.u8)`, which
+can hold two entries and is six bytes at its fullest, derived a ceiling of 131,072, and any channel
+holding a map derived one no real payload approaches. Both now take the range `t.array` takes —
+`t.map(key, value, min, max)`, `t.set(element, min, max)`, one number for an exact count — and the
+count is also held to the number of values the key can take, where the schema can count them: two
+for `t.boolean`, one per variant for an enum, `max - min + 1` for a whole-number range. The smaller
+bound wins, and it is one number in three places: the writer refuses a table past it, the reader
+refuses a claimed count past it before reading an entry, and the ceiling is derived from it. A
+minimum the key cannot reach is refused at declaration, since no table could satisfy it.
+
+The declared range also narrows the count on the wire, as an array's does. The key's bound does
+not: `t.map(t.boolean, V)` keeps the two count bytes it always wrote, so no declaration changed its
+bytes when the bound arrived, and `t.map(t.boolean, V, 0, 2)` is how an author asks for the one
+byte. A float key, a string key and a quantised key are not counted — a float range is a magnitude
+rather than a number of values, and a quantised key rounds, so two keys a game holds can share a
+level.
+
+**Nothing the schema allows is too large to frame.** ~~`WIRE-FORMAT.md` §2: the writer frames at most
+16,383 bytes~~ — until issue #4 a `counted` packet's length was written in at most two bytes and a
+larger one raised at `send`, on a channel the declaration had accepted, while `t.string`, `t.buffer`
+and `t.array` document 65,535. The writer widens the length as far as it needs now; the reader always
+could read it. The ceiling above is the limit, and for an unreliable channel so is Roblox's 908 bytes.
 
 An inbound class may declare **`maxBytes`** to *tighten* that ceiling, and only to tighten it. Two
 declarations are refused rather than accepted, because both would let an author believe they had set

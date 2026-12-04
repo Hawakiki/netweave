@@ -91,6 +91,17 @@ local declared = Namespace.declare("h", {
 		rate = 1000,
 	}),
 	listed = nw.signal({ data = t.array(t.u8), rate = 1000, maxBytes = 32 }),
+	--[[ Four containers whose entry count is bounded, two by what the key can name and two by what
+	     the declaration says (issue #3). The values of the first and third are strings so that a
+	     packet claiming one entry too many can still sit under the byte ceiling and reach the
+	     reader; the other two are tight, so the same claim is over the ceiling and never does. ]]
+	sided = nw.signal({ data = t.map(t.boolean, t.string(0, 8)), rate = 1000 }),
+	flagged = nw.signal({ data = t.map(t.boolean, t.u8), rate = 1000 }),
+	rostered = nw.signal({ data = t.map(t.u8, t.string(0, 8), 0, 2), rate = 1000 }),
+	slotted = nw.signal({
+		data = t.set(t.enum({ head = true, body = true, feet = true })),
+		rate = 1000,
+	}),
 	carried = nw.signal({ data = t.struct({ who = t.instance("Part"), n = t.u8 }), rate = 1000 }),
 	--[[ The same field with no class declared, which is the worse half of the sidecar defect: with
 	     nothing to test against there was nothing to fail on. ]]
@@ -135,6 +146,10 @@ local Counted = declared.channels.counted
 local Bounded = declared.channels.bounded
 local Choice = declared.channels.choice
 local Listed = declared.channels.listed
+local Sided = declared.channels.sided
+local Flagged = declared.channels.flagged
+local Rostered = declared.channels.rostered
+local Slotted = declared.channels.slotted
 local Carried = declared.channels.carried
 local Maybe = declared.channels.maybe
 local Trickle = declared.channels.trickle
@@ -686,6 +701,120 @@ do
 	equals("at budget, before decode", first().stage, "budget")
 	check("naming the ceiling", string.find(first().reason, "over the 32", 1, true) ~= nil)
 	accounts("over the declared ceiling", 3)
+end
+
+do
+	--[[
+		A map keyed by a boolean can hold two entries, and until issue #3 nothing said so: the count
+		was held only to the 65,535 its two bytes express, so a third entry — a duplicate key, the
+		only kind there can be — was decoded and handed to the handler folded into the first two.
+		Three entries of a flag byte and an empty string are eight bytes, under the ceiling, so this
+		one reaches the reader and is refused there.
+	]]
+	reset()
+
+	Batch.writePacket(Sided, { [true] = "left", [false] = "right" })
+	Buffer.writeVarint(Sided.id)
+	Buffer.writeVarint(8)
+	Buffer.writeU8(3)
+	Buffer.writeU8(0)
+
+	for index = 1, 3 do
+		Buffer.writeU8(index % 2)
+		Buffer.writeU8(0)
+	end
+
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
+
+	local survived = feed()
+
+	check("a map claiming more entries than its key has values does not raise", survived)
+	equals("the full map ahead of it and the packet behind it arrived", delivered, 2)
+	equals("and it alone was refused", #reports, 1)
+	equals("at parse", first().stage, "parse")
+	check("as a count out of range", string.find(first().reason, "length out of range", 1, true) ~= nil)
+	accounts("a map over its key's values", 3)
+end
+
+do
+	--[[ The same claim where the value is a byte: three entries are eight bytes and the ceiling for
+	     two is six, so it is refused on its declared length, before the reader is asked. ]]
+	reset()
+
+	Batch.writePacket(Flagged, { [true] = 1, [false] = 2 })
+	Buffer.writeVarint(Flagged.id)
+	Buffer.writeVarint(8)
+	Buffer.writeU8(3)
+	Buffer.writeU8(0)
+
+	for index = 1, 3 do
+		Buffer.writeU8(index % 2)
+		Buffer.writeU8(index)
+	end
+
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
+
+	local survived = feed()
+
+	check("a map past the ceiling its key gives it does not raise", survived)
+	equals("the full map ahead of it and the packet behind it arrived", delivered, 2)
+	equals("and it alone was refused", #reports, 1)
+	equals("at budget, on its claimed length", first().stage, "budget")
+	equals("the ceiling is two entries and the count", Flagged.maxBytes, 6)
+	accounts("a map over its ceiling", 3)
+end
+
+do
+	--[[ A declared range, which `t.map` did not take: at most two entries, counted in one byte. A
+	     byte holds 255, so the claim of three is the narrowing hole on a count — the bound that
+	     survived lowering is the only thing that refuses it. ]]
+	reset()
+
+	Batch.writePacket(Rostered, { [1] = "ann", [2] = "bo" })
+	Buffer.writeVarint(Rostered.id)
+	Buffer.writeVarint(7)
+	Buffer.writeU8(3)
+
+	for index = 1, 3 do
+		Buffer.writeU8(index)
+		Buffer.writeU8(0)
+	end
+
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
+
+	local survived = feed()
+
+	check("a map claiming more entries than it declares does not raise", survived)
+	equals("the full map ahead of it and the packet behind it arrived", delivered, 2)
+	equals("and it alone was refused", #reports, 1)
+	equals("at parse", first().stage, "parse")
+	check("as a count out of range", string.find(first().reason, "length out of range", 1, true) ~= nil)
+	accounts("a map over its declared count", 3)
+end
+
+do
+	--[[ And a set, which is a map underneath and was unbounded the same way: three variants, so a
+	     fourth entry is a repeat. Six bytes against a ceiling of five. ]]
+	reset()
+
+	Batch.writePacket(Slotted, { head = true, body = true, feet = true })
+	Buffer.writeVarint(Slotted.id)
+	Buffer.writeVarint(6)
+	Buffer.writeU8(4)
+	Buffer.writeU8(0)
+	Buffer.writeU8(0)
+	Buffer.writeU8(1)
+	Buffer.writeU8(2)
+	Buffer.writeU8(0)
+	Batch.writePacket(Fixed, { a = 3, b = 4 })
+
+	local survived = feed()
+
+	check("a set claiming more entries than its element has values does not raise", survived)
+	equals("the full set ahead of it and the packet behind it arrived", delivered, 2)
+	equals("and it alone was refused", #reports, 1)
+	equals("the ceiling is three entries and the count", Slotted.maxBytes, 5)
+	accounts("a set over its element's values", 3)
 end
 
 -- ---------------------------------------------------------------------------------------------

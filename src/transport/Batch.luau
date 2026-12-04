@@ -60,7 +60,6 @@ Batch.VERSION = 1
 	and never on the small ones that dominate.
 ]]
 local ONE_BYTE_MAX = 127
-local TWO_BYTE_MAX = 16383
 
 --[[ Constant, because a peer chooses how often it is said. ]]
 local UNCONSUMED = "the payload does not end where its declared length says it does"
@@ -279,6 +278,19 @@ function Batch.begin()
 	end
 end
 
+--[[ How many bytes a varint takes. A length written ahead of its body needs it to size the body,
+     and one patched in behind needs it to know how far to widen the byte it reserved. ]]
+local function varintSize(value: number): number
+	local size = 1
+
+	while value >= 128 do
+		value = value // 128
+		size += 1
+	end
+
+	return size
+end
+
 --[[
 	A varint whose value is not known until the bytes it measures have been written.
 
@@ -286,6 +298,21 @@ end
 	moves everything after the reservation, so the two reservations in a frame are patched from the
 	back: the instance count first, then the length, whose value counts payload bytes and is
 	therefore unaffected by a shift that happens after it.
+
+	**It widens as far as the value needs.** ~~Two bytes and no further: past 16,383 this raised,
+	under a comment calling a schema that reaches it "a design problem, not a runtime one".~~ Nothing
+	refused that schema at design time — `t.string`, `t.buffer` and `t.array` all declare up to 65,535
+	— so the channel was accepted and the raise arrived at the first large `send`, or on the tick
+	with no call site to raise at (issue #4; M4 report, finding 24). The cap was only ever the
+	writer's: `Buffer.readVarint` takes five bytes and `WIRE-FORMAT.md` §2 says `length:varint`, so a
+	three-byte length is one every reader already reads.
+
+	`PLAN-M3` phase 9 kept the cap on the grounds that a wider frame "costs a byte on every counted
+	packet forever". It does not: the reservation is still one byte, and the widen is a move paid
+	only by a payload that needs it — a packet under 16,384 bytes is byte for byte what it was.
+
+	No upper check, because none can fire: a buffer cannot reach the 2^32 a five-byte varint ends
+	at, and what bounds a payload is the schema's own ceiling.
 ]]
 local function patchVarint(at: number, value: number)
 	if value <= ONE_BYTE_MAX then
@@ -293,15 +320,16 @@ local function patchVarint(at: number, value: number)
 		return
 	end
 
-	if value > TWO_BYTE_MAX then
-		--[[ 16,383 bytes is far past a `RemoteEvent`'s useful payload and past the 908-byte
-		     unreliable limit; a schema that reaches it is a design problem, not a runtime one. ]]
-		error(`[netweave] a packet field of {value} does not fit two varint bytes`)
+	local extra = varintSize(value) - 1
+
+	Buffer.shift(at + 1, extra)
+
+	for offset = at, at + extra - 1 do
+		Buffer.patchU8(offset, bit32.bor(bit32.band(value, 0x7F), 0x80))
+		value = bit32.rshift(value, 7)
 	end
 
-	Buffer.shift(at + 1, 1)
-	Buffer.patchU8(at, bit32.bor(bit32.band(value, 0x7F), 0x80))
-	Buffer.patchU8(at + 1, bit32.rshift(value, 7))
+	Buffer.patchU8(at + extra, value)
 end
 
 --[=[
@@ -516,34 +544,6 @@ end
 
 --[=[
 	@within Batch
-	@function writeResync
-	@param id number -- the replicated channel this peer has lost track of
-
-	"I cannot read your changes any more; send me everything."
-
-	A change is only meaningful against the value it was computed from, so a change that did not
-	arrive makes every change after it unreadable — and the peer that refused the packet is the one
-	that knows. This is that peer saying so, on the reserved control id.
-
-	`PLAN-M4` D-2 expected a sequence number on the wire to find the gap. There is none, because the
-	gap does not have to be found: the endpoint that dropped the packet reported it at the time.
-]=]
---[[ How many bytes a varint takes, so a digest's length can be written ahead of its body rather
-     than patched behind it: a body of several hundred bytes needs a two-byte length, and the
-     one-byte reserve the resync uses would not hold it. ]]
-local function varintSize(value: number): number
-	local size = 1
-
-	while value >= 128 do
-		value = value // 128
-		size += 1
-	end
-
-	return size
-end
-
---[=[
-	@within Batch
 	@function writeDigest
 	@param entries { NamespaceDigest } -- this peer's namespaces, in channel order; a reader must not rely on the order
 
@@ -556,6 +556,8 @@ function Batch.writeDigest(entries: { NamespaceDigest })
 	Buffer.writeVarint(0)
 	Buffer.writeU8(DIGEST)
 
+	--[[ Sized and written ahead of the body rather than reserved and patched behind it, as the
+	     resync below does: the size is a sum that is known before a byte is written. ]]
 	local body = varintSize(#entries)
 
 	for _, entry in entries do
@@ -614,6 +616,20 @@ function Batch.readDigest(): { NamespaceDigest }?
 	return entries
 end
 
+--[=[
+	@within Batch
+	@function writeResync
+	@param id number -- the replicated channel this peer has lost track of
+
+	"I cannot read your changes any more; send me everything."
+
+	A change is only meaningful against the value it was computed from, so a change that did not
+	arrive makes every change after it unreadable — and the peer that refused the packet is the one
+	that knows. This is that peer saying so, on the reserved control id.
+
+	`PLAN-M4` D-2 expected a sequence number on the wire to find the gap. There is none, because the
+	gap does not have to be found: the endpoint that dropped the packet reported it at the time.
+]=]
 function Batch.writeResync(id: number)
 	Batch.begin()
 	Buffer.discardBlock()
