@@ -246,6 +246,55 @@ where moonwave left those out. Written while the M6 audit runs against `audit/m6
 (`88e0252`), which it does not move; it lands before any finding is fixed, so the fixes are made on
 commented code.
 
+### D-16 — an observer cannot suspend a read (owner's choice; M6 audit TRANSPORT-1, CODEC-1)
+
+The read phase calls one piece of game code: the `nw.observe` callbacks, through `Observer.emit`, on a
+refusal — whose timing a peer chooses. A callback that yields suspends the remote handler with the read
+cursor half-way through a batch; the cursor is module-level, so the next batch's `beginRead` takes it,
+and the first resumes into the second's bytes under its own sender: one player's packet runs as
+another's command. The owner chose, of three: observers run on one reused thread, so `emit` returns
+when a callback yields; the yield is reported, and that callback is not called again. Nothing is
+allocated while nothing yields. Weighed and lost: holding reports until the read phase ends (a record
+per refusal, at a rate a peer chooses) and a `task.spawn` per report (the same cost, and the order of
+reports becomes the scheduler's). What games see: an observer may not yield, and is told so once.
+
+### D-17 — a subject must decode to the key it was stored under (owner's choice; TYPES-1, REPL-6)
+
+The client keys a replicated channel's baselines by the decoded subject. A subject kind that decodes to
+a fresh table, buffer or userdata on every read is a new key on every packet: its patches never find
+the baseline the snapshot stored, and the channel loops on resync with nothing it can fix. The owner
+chose refusal at declaration — in the type and at load, naming the fix — over keying subjects by
+something the wire carries (a wire change). Which kinds are refused is measured, not listed from
+memory: a kind is kept if decoding the same bytes twice gives two values that index the same entry.
+
+### D-18 — against nothing, a change is whole only with every bit set (REPL-7, REPL-3, REPL-2)
+
+Since D-14 a change written against nothing sets every presence bit, so a reader holding no baseline
+can tell a whole value from a patch without a new bit: it refuses a change whose bits are not all set.
+That is the reader rule §6 held as a D-2 question for REPL-7, where a patch in flight after a give-up
+is taken as the whole value with defaults the server never held. **The owner took it on a condition:
+the cost — one more ask and one more resend per such patch — is measured first, and if it is more
+than slight the rule comes back to the owner.**
+
+The same rule lets the two refusals that still cost a channel cost their subject: a subject that is
+itself an unseen Instance (REPL-3) and a value the reader refuses (REPL-2). The client drops that
+subject's baseline, so the next patch for it is refused rather than applied to a value the server no
+longer believes it holds, keeps every other subject, and asks at D-12's doubling gap. Of the two
+options §6 gave for REPL-3, this is the first — a whole bit — with W's bits as the bit, so no byte and
+no hash moves; the second, a subject in `RESYNC`'s body, moves the hash and adds per-peer pacing state
+to the server.
+
+### D-19 — a second copy on one side refuses to load (API-5)
+
+The "already installed" guard is a module-local, so a second instance of the package on one side — a
+dependency carrying its own copy, a script under an `Actor`, a plugin requiring game modules in a
+playtest — installs a second endpoint on the same remotes. On a server it seals an empty protocol,
+answers every hello as wrong, and the client then refuses every packet the real endpoint sends, with
+nothing reported on the server. The guard moves to state both copies can see, and the second raises at
+require, naming the fix. Chosen over leaving the second copy without a transport, which is quiet: its
+channels would do nothing and say nothing. API-5's Roblox half is inferred, so the fix is checked in
+Studio with the rest.
+
 ## 6. Tasks
 
 Started 2026-12-04, all twelve at once. Merge order is the order they settle.
@@ -265,9 +314,19 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
 - [x] the standing resync loop below, for a *value* naming an unseen Instance — `b8fc21c` (D-12)
 - [x] `CLAUDE.md` §6 check list and `README.ko.md` brought in step with what landed; `PLAN-M3` phase 9's
       cap struck
-- [ ] Contract headers (D-15): codec and types, transport, replication and api — three workers
-- [ ] The security audit against `audit/m6-snapshot` (`88e0252`): six auditors, three verifiers that see
-      only the claims, then `docs/SECURITY-REPORT-M6.md` and its tracker here
+- [x] Contract headers (D-15): codec and types, transport, replication and api — three workers —
+      `3342d7d` (the rule), `4d0579a`, `aced360`, `c9874c5`
+- [ ] The security audit against `audit/m6-snapshot` (`88e0252`): six auditors, ~~three~~ four verifiers
+      that see only the claims, then `docs/SECURITY-REPORT-M6.md` and its tracker here. The fourth took
+      twelve claims the contract-header workers noticed (`DOC-1`…`DOC-12`). Audited and verified; the
+      report is being drafted. Its outputs are kept outside the tree, at `../netweave-audit-m6/`
+- [ ] Audit fixes, phase 1 — the findings rated 심각, 중대 or 위험 after verification, four workers:
+  - [ ] the read path: an observer that yields (D-16); a nil intent; an agreeing hello re-arming the
+        hello and digest bound
+  - [ ] the API: a second copy (D-19); subject kinds (D-17); a variadic handler into `Trusted<T>`
+  - [ ] replication: an exact array of optionals with a hole; D-18 and the two refusals it scopes
+  - [ ] the codec: a map or set under its minimum; the `?` pattern cost; the bare vector writers
+- [ ] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
