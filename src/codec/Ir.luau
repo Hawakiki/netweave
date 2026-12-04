@@ -313,6 +313,19 @@ end
 
 local lower: (descriptor: Descriptor) -> Node
 
+--[[
+	Does: builds the node for a number descriptor: picks the storage the wire uses (the narrowest
+	      unsigned encoding that holds `max - min` for a whole number, the declared `f32` or `f64`
+	      for a float, `f64` for a `u53`/`i53` whose span passes four bytes, the narrowest
+	      unsigned encoding that holds the count of steps for a quantised one), and records
+	      `offset`, `min`, `max`, `step`, `whole` and `fixedSize` beside it. For a quantised number
+	      `max` is the top the reader reconstructs, which can sit a rounding above the declared one
+	Effects: none; the node is new and shares nothing with the descriptor
+	On error: none of its own. A descriptor with no `min` or `max` can fail with the VM's "attempt
+	          to perform arithmetic on nil"; one built by `netweave.types` always has both
+	Requires: `descriptor.kind == "number"`, built by `netweave.types`: `min` and `max` set, and
+	          either `step` (from `t.quantized`) or `encoding`
+]]
 local function lowerNumber(descriptor: Descriptor): Node
 	local min = descriptor.min :: number
 	local max = descriptor.max :: number
@@ -418,6 +431,15 @@ local function lowerNumber(descriptor: Descriptor): Node
 end
 
 --[[
+	Does: records on `node` how its length travels, from the declared range. `min == max` is an
+	      exact length and gets no prefix; anything else gets the narrowest unsigned prefix that
+	      holds `max - min`, written as `length - min`
+	Effects: writes onto `node`, which the caller passed and keeps: always `min` and `max`, then
+	         `count` for an exact length, or `lengthStorage` and `lengthOffset` otherwise
+	On error: none
+	Requires: `min` and `max` are whole numbers with `0 <= min <= max <= 65535`, which `t.string`,
+	          `t.buffer`, `t.array` and `t.map` check at declaration; nothing here does
+
 	Length prefixes narrow the same way values do: `t.array(e, 10, 20)` writes `count - 10` in one
 	byte. An exact length has no prefix at all, which is what makes `t.array(entity, 100)` a
 	statically sized packet.
@@ -442,6 +464,15 @@ local function lowerLength(node: Node, min: number, max: number)
 	node.lengthOffset = min
 end
 
+--[[
+	Does: builds the node for a struct descriptor: lowers each field in `descriptor.order` (sorted
+	      names, which is the wire order), and sums the fields' flag bits, fixed sizes and instance
+	      counts — a sum is nil as soon as one field's is. Also builds `template`, a table with
+	      every field name set to false, for the reader to clone
+	Effects: freezes the `template` it built. Nothing of the descriptor is changed
+	On error: raises whatever `lower` raises for a field (see `lower`). Declaration time only
+	Requires: `descriptor.kind == "struct"`, with `order` and `fields` as `t.struct` leaves them
+]]
 local function lowerStruct(descriptor: Descriptor): Node
 	local order = descriptor.order :: { string }
 	local source = descriptor.fields :: { [string]: Descriptor }
@@ -510,6 +541,21 @@ local function carriesNothing(node: Node): boolean
 	return node.bits == 0 and node.fixedSize == 0 and (node.instances or 0) == 0
 end
 
+--[[
+	Does: builds the node for an array descriptor. An exact length (`min == max`) unrolls: the
+	      array's bits, bytes and instances are the element's times the count, and when the element
+	      has flag bits it is lowered once per position into `elements`, because each position
+	      needs bit slots of its own (for a count of zero `elements` still holds the one node
+	      already lowered, and no pass gives it a bit position). A variable length has no
+	      `fixedSize`, and an element with flag bits is given a bitfield of its own
+	      (`element.scope`), one per element on the wire
+	Effects: none outside the tree it returns. Inside it, sets `scope` on the element node it has
+	         just lowered, for the variable-length case
+	On error: raises "t.array was given an element that costs no bytes, no flags and no
+	          instances…" for a variable-length array of such an element, and whatever `lower`
+	          raises for the element. Declaration time only; never wire data
+	Requires: `descriptor.kind == "array"`, with `element`, `min` and `max` as `t.array` leaves them
+]]
 local function lowerArray(descriptor: Descriptor): Node
 	local elementDescriptor = descriptor.element :: Descriptor
 	local element = lower(elementDescriptor)
@@ -621,6 +667,21 @@ local function keySpace(key: Node): number
 	return math.huge
 end
 
+--[[
+	Does: builds the node for a map descriptor (a set is a map whose value is a literal). Lowers
+	      the key and the value, gives each a bitfield of its own when it has flag bits, records
+	      the count prefix from the declared range, and then lowers `max` to the number of
+	      distinct keys the key type can take when that is fewer (`keySpace`). The prefix keeps
+	      the width the declared range gave it
+	Effects: none outside the tree it returns. Inside it, sets `scope` on the key node and the
+	         value node it has just lowered
+	On error: raises "t.map was given a key and a value that together cost no bytes…" when
+	          neither carries anything, "t.map (or t.set) was declared with at least N entries,
+	          and its key can only take M different values…" when the declared minimum is past
+	          the key's space, and whatever `lower` raises for the key or the value. Declaration
+	          time only; never wire data
+	Requires: `descriptor.kind == "map"`, with `key`, `value`, `min` and `max` as `t.map` leaves them
+]]
 local function lowerMap(descriptor: Descriptor): Node
 	local key = lower(descriptor.key :: Descriptor)
 	local value = lower(descriptor.value :: Descriptor)
@@ -690,6 +751,22 @@ local function lowerMap(descriptor: Descriptor): Node
 	return node
 end
 
+--[[
+	Does: builds the node tree for one descriptor, recursively: one new node per occurrence, each
+	      with `bits` (flag bits it needs from the enclosing bitfield), `fixedSize` (bytes it
+	      always takes, or nil) and `instances` (sidecar entries it always takes, or nil), plus
+	      what its kind needs. This is the first pass only: no node has a bit *position* yet, and
+	      no root bitfield exists. `Ir.lower` runs the passes that add them
+	Effects: none on module state or on the descriptor. The tree is new, but an enum's or a
+	         union's `variants` list and an instance's `descendantOf` are the descriptor's own,
+	         shared rather than copied
+	On error: raises `[netweave] cannot lower a "<kind>"` for a kind it does not know, and what
+	          `lowerArray` and `lowerMap` raise for a container that carries nothing or a count its
+	          key cannot reach. All at declaration, on a schema the game wrote; wire data never
+	          reaches this function
+	Requires: a descriptor built by `netweave.types`. It is not validated again here: a table that
+	          only looks like one fails with a VM error from inside this pass
+]]
 function lower(descriptor: Descriptor): Node
 	local kind = descriptor.kind
 
@@ -883,7 +960,17 @@ function lower(descriptor: Descriptor): Node
 	error(`[netweave] cannot lower a "{kind}"`)
 end
 
---[[ Locates bit `index` of a scope: which chunk holds it, and its mask within that chunk. ]]
+--[[
+	Does: finds bit `index` (counted from zero) of a bitfield: returns the position in
+	      `scope.chunks` of the chunk that holds it, and its mask within that chunk
+	Effects: none
+	On error: raises `[netweave] bit N is outside a M-bit scope` when the bitfield has no such
+	          bit. That is a layout bug — a bit count and a bit assignment that disagree — and
+	          never wire data: this runs at declaration
+	Requires: `0 <= index < scope.bits`
+
+	Locates bit `index` of a scope: which chunk holds it, and its mask within that chunk.
+]]
 local function locate(scope: Scope, index: number): (number, number)
 	local remaining = index
 
@@ -899,6 +986,22 @@ local function locate(scope: Scope, index: number): (number, number)
 end
 
 --[[
+	Does: gives every flag under `node` its place in the bitfield `scope`, starting at bit `next`
+	      (counted from zero), and returns the first bit it did not use. A boolean and an optional
+	      take one bit; an enum, a union's tag and a compact cframe's index take a run of them; a
+	      union's branches all start from the same bit and the widest decides where the caller
+	      carries on. It does not go into a variable-length array or a map, whose elements have
+	      bitfields of their own (`assignNestedScopes`)
+	Effects: writes onto the nodes themselves — `chunkIndex` and `mask` on a boolean and an
+	         optional, `tagChunks` and `tagMasks` on an enum, a union and a compact cframe —
+	         replacing whatever was there
+	On error: raises `[netweave] bit N is outside a M-bit scope` through `locate` when `scope` is
+	          smaller than the tree needs. A layout bug, at declaration; never wire data
+	Requires: `scope` was made for the bits this tree needs from `next` on (`makeScope` of the
+	          root's `bits`), and the tree is not shared with another layout, which this would
+	          renumber. Every caller skips a node whose `bits` is zero, and nothing here needs
+	          them to
+
 	Hands out bit positions within one scope, depth first, in the order the encoder will visit
 	them. Assignment is per *occurrence*: the same `entity` schema used in two channels gets two
 	independent sets of slots, which is why lowering never shares nodes between parents.
@@ -994,6 +1097,15 @@ local function assignBits(node: Node, scope: Scope, next: number): number
 end
 
 --[[
+	Does: walks the whole tree under `node` and, for every node that carries a bitfield of its own
+	      — the element of a variable-length array, a map's key, a map's value — numbers the flags
+	      under it from bit zero of that bitfield
+	Effects: writes bit positions onto nodes, through `assignBits`
+	On error: raises through `assignBits` if a nested bitfield is smaller than its subtree needs.
+	          A layout bug, at declaration; never wire data
+	Requires: the tree came from `lower` or `patchNode`, so that `scope` is already set on the
+	          nodes that own a bitfield; this assigns into those and makes none
+
 	Elements of dynamic arrays and maps carry their own bitfield, so their slots are numbered from
 	zero inside it rather than continuing the enclosing scope.
 ]]
@@ -1150,6 +1262,11 @@ end
 	@param descriptor Descriptor -- a type from `netweave.types`
 	@return Layout
 
+	@error "t.array was given an element that costs no bytes, no flags and no instances" -- a variable-length array of such an element
+	@error "t.map was given a key and a value that together cost no bytes, no flags and no instances" -- a map whose entries carry nothing
+	@error "was declared with at least N entries, and its key can only take M different values" -- a map or a set whose minimum count its key type cannot reach
+	@error "cannot lower a \"kind\"" -- a descriptor whose kind is not one this pass knows
+
 	Lowers a schema and runs the layout passes over it.
 
 	*Lower*, not *compile*: nothing is generated and there is no build step. This walks a schema
@@ -1161,6 +1278,14 @@ end
 	layout.framing   --> "static"
 	layout.fixedSize --> 100
 	```
+
+	:::caution
+	The descriptor is taken as `netweave.types` built it and is not checked again. A table that
+	only looks like a type does not get one of the messages above: it fails inside this pass with
+	the VM's own error, such as `attempt to perform arithmetic (sub) on nil`. `Channel` and `Trust`
+	ask `Types.isType` before they call this. Every raise here is at declaration, on a schema the
+	game wrote — wire data never reaches it.
+	:::
 ]=]
 function Ir.lower(descriptor: Descriptor): Layout
 	local root = lower(descriptor)
@@ -1206,6 +1331,14 @@ function Ir.lower(descriptor: Descriptor): Layout
 end
 
 --[[
+	Does: returns a deep copy of the tree under `node`, with the four bit positions (`chunkIndex`,
+	      `mask`, `tagChunks`, `tagMasks`) left out of every copied node
+	Effects: none on `node`. The copy is not fully separate: `template`, `scope`, `variants`,
+	         `lookup` and `descendantOf` are the same objects as the original's, which is safe
+	         only because nothing writes to them after lowering
+	On error: none
+	Requires: none. The copy has no bit positions until `assignBits` runs over it
+
 	A node tree is assigned into a scope by `assignBits`, which writes `chunkIndex` and `mask` onto
 	the nodes themselves. A derived layout therefore cannot share nodes with the one it derives
 	from — assigning the patch would renumber the state's flags underneath it. Everything below the
@@ -1296,6 +1429,19 @@ local function optionalOf(inner: Node): Node
 	}
 end
 
+--[[
+	Does: builds the patch shape of one state node. Anything that is not a struct becomes an
+	      optional around a copy of it (`cloneNode`): one bit for "did it change", then the whole
+	      new value. A struct becomes a struct of its fields' patch shapes, itself wrapped in an
+	      optional — one bit for "is anything in here changed" — unless `root` is true, in which
+	      case the bare struct is returned for `Ir.patch` to wrap with a bit that means something
+	      else
+	Effects: none on `node`. The new tree shares no node with it; a patched struct does share the
+	         state struct's frozen `template`
+	On error: none
+	Requires: `node` comes from a layout `Ir.lower` made. The result has no bit positions and no
+	          root bitfield until `Ir.patch` assigns them
+]]
 local function patchNode(node: Node, root: boolean): Node
 	if node.kind ~= "struct" then
 		return optionalOf(cloneNode(node))

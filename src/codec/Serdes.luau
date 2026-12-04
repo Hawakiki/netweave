@@ -242,6 +242,21 @@ local routeOf: (node: Node, scope: Scope?) -> Route
 -- -------------------------------------------------------------------------------------------------
 
 --[[
+	Does: wraps `inner`, the writer of a node that opens a bitfield of its own, and returns the
+	      writer for node and bitfield together. When called, that writer reserves the bitfield's
+	      bytes at the front (`Buffer.reserve`), zeroes its accumulator, runs `inner` with the
+	      accumulator as its `flags` — the flags argument it was called with is ignored — and then
+	      patches each chunk of the bitfield with what `inner` gathered
+	Effects: building allocates one accumulator table, which the returned writer keeps and reuses
+	         on every call. Calling the writer moves the outgoing cursor (or the block cursor,
+	         inside a block) by `scope.bytes` plus whatever `inner` writes
+	On error: none of its own. When `inner` raises — a game value the schema forbids, never wire
+	          data — the bitfield bytes stay reserved and unpatched, and the caller rewinds
+	          (`Buffer.mark` and `Buffer.rollback`)
+	Requires: `scope` is the bitfield `node`'s bits were assigned into (`Ir.assignBits`). The
+	          returned writer must not be entered again while it is running, because the
+	          accumulator is one table
+
 	Reserve, accumulate, backfill. The bitfield sits at the front of its scope but its bits are
 	only known once every value in the scope has been visited, so the bytes are reserved first and
 	patched last. Doing it the other way — a pre-pass to collect flags, then a write pass — walks
@@ -280,6 +295,20 @@ local function scopedWriter(scope: Scope, inner: Writer): Writer
 	end
 end
 
+--[[
+	Does: `scopedWriter`'s mirror. Wraps `inner`, the reader of a node that opens a bitfield of
+	      its own, and returns the reader for both. When called, that reader reads each chunk of
+	      the bitfield off the incoming cursor into its accumulator, then returns what `inner`
+	      returns when given the accumulator as its `flags`; the flags it was called with are
+	      ignored
+	Effects: building allocates one accumulator table, kept and reused by the returned reader, and
+	         separate from the writer's. Calling the reader moves the read cursor by `scope.bytes`
+	         plus whatever `inner` reads
+	On error: never raises. A bitfield cut short by the end of the packet is rejected by `Buffer`
+	          as `truncated`, the missing chunks read as zero, and `inner` still runs
+	Requires: called inside a `Buffer.beginRead`, with the cursor at the bitfield. `scope` is the
+	          bitfield the node's bits were assigned into
+]]
 local function scopedReader(scope: Scope, inner: Reader): Reader
 	local chunks = scope.chunks
 	local count = #chunks
@@ -303,6 +332,18 @@ local function scopedReader(scope: Scope, inner: Reader): Reader
 end
 
 --[[
+	Does: builds the writer for `node` and for the bitfield `scope` when the node opens one. With
+	      no `scope` it is `buildWriter(node)`. With one, a struct that `routeOf` sends down the
+	      flagged route gets `flaggedStructWriter`, which writes the bitfield itself as the first
+	      bytes of its claim; everything else gets `scopedWriter` around `buildWriter(node)`
+	Effects: none of its own. It reads the module-level build flags `fusing` (through `routeOf`)
+	         and `blocked` (through the builders it calls)
+	On error: raises `[netweave] no writer for a "<kind>"` through `buildWriter` for a kind this
+	          file does not know. Build time only, on a layout; never wire data
+	Requires: called while a codec is being built, from `Serdes.build` or `Serdes.nodeCodec`,
+	          which set `blocked` and `fusing` for the subtree; and every node under `node` has
+	          its bit positions (`Ir.lower` or `Ir.patch` has run)
+
 	A node together with the bitfield it opens, when it opens one: the root of a payload, a dynamic
 	array's element, a map's key or value. Everything else inherits the enclosing scope and is built
 	bare.
@@ -323,6 +364,18 @@ local function writerIn(node: Node, scope: Scope?): Writer
 	return owned or scopedWriter(scope, buildWriter(node))
 end
 
+--[[
+	Does: `writerIn`'s mirror: builds the reader for `node` and for the bitfield `scope` when the
+	      node opens one — `buildReader(node)` with no scope, `flaggedStructReader` for a struct
+	      on the flagged route, `scopedReader` around `buildReader(node)` for everything else.
+	      Both ask `routeOf`, so a node's writer and reader always take the same route
+	Effects: none of its own. It reads the module-level build flags `fusing` and `blocked`, as
+	         `writerIn` does
+	On error: raises `[netweave] no reader for a "<kind>"` through `buildReader` for a kind this
+	          file does not know. Build time only; never wire data
+	Requires: the same as `writerIn`: called while a codec is being built, on a tree whose bit
+	          positions are assigned
+]]
 local function readerIn(node: Node, scope: Scope?): Reader
 	if scope == nil then
 		return buildReader(node)
@@ -346,6 +399,18 @@ end
 -- -------------------------------------------------------------------------------------------------
 
 --[[
+	Does: builds the function a string, buffer, array or map writer calls with the length it is
+	      about to write and a word for the message ("string", "array", …). For an exact length
+	      that function writes nothing and only checks; otherwise it checks the length against
+	      the declared `min..max` and writes `count - min` as the prefix
+	Effects: building reads the module-level `blocked` flag, to pick the `put*` or the `write*`
+	         primitive for the prefix. Calling the result appends the prefix to the outgoing buffer
+	On error: the result raises `[netweave] <label> must hold exactly N, got M`, or `[netweave]
+	          <label> holds M, outside the declared A..B`. The length is the game's own value's;
+	          never wire data
+	Requires: `node` went through `Ir.lowerLength`, so it has `min` and `max` and either `count`
+	          or `lengthStorage` and `lengthOffset`
+
 	A length that survives the round trip. The prefix is narrowed against the declared span, so a
 	byte can carry a count the schema forbids; `checkLength` is where that is caught, and it is
 	the single most load-bearing rejection in the codec — everything downstream of it allocates.
@@ -376,8 +441,23 @@ local function lengthWriter(node: Node): (count: number, label: string) -> ()
 	end
 end
 
---[[ Returns the count, or -1 when the stream did not justify one. -1 rather than nil so callers
-     stay on a single numeric path. ]]
+--[[
+	Does: builds the function a reader calls to learn a length. For an exact length it returns
+	      that number and reads nothing. Otherwise it reads the prefix off the incoming cursor,
+	      adds `min` back, and returns the count — or -1 when the count is outside the declared
+	      `min..max`
+	Effects: calling the result moves the read cursor past the prefix, and can set the
+	         `Buffer.reject` slot
+	On error: never raises. A count outside `min..max` sets the reject slot to "length out of
+	          range" and returns -1. A prefix cut off by the end of the packet is rejected by
+	          `Buffer` as `truncated` and reads as zero, so the result is `min`, not -1: a caller
+	          cannot tell a refused length from a real one by the sign alone
+	Requires: the result is called inside a `Buffer.beginRead`. `node` went through
+	          `Ir.lowerLength`
+
+	Returns the count, or -1 when the stream did not justify one. -1 rather than nil so callers
+	stay on a single numeric path.
+]]
 local function lengthReader(node: Node): () -> number
 	local exact = node.count
 
@@ -423,6 +503,21 @@ end
 local FRACTIONAL: { [string]: boolean } = { f32 = true, f64 = true }
 table.freeze(FRACTIONAL)
 
+--[[
+	Does: builds the writer for one number node. When called with a value, that writer checks it
+	      against the declared `min..max` (NaN fails), checks that it is whole where the
+	      declaration says integer, and writes it at the node's storage: `value - offset` for an
+	      ordinary number, the rounded count of steps from `min` for a quantised one. Its `flags`
+	      argument is unused
+	Effects: building reads the module-level `blocked` flag, to pick the `put*` or the `write*`
+	         primitive. Calling the writer appends the storage's bytes to the outgoing buffer
+	On error: the writer raises `[netweave] <value> is outside the declared range A..B`, or
+	          `[netweave] <value> is not a whole number, and this field is stored as <storage>`.
+	          A value that is not a number at all raises the VM's own comparison error instead
+	          ("attempt to compare number <= string"). Always the game's value; never wire data
+	Requires: `node` is a number node from `Ir.lowerNumber`. Called while a codec is being built,
+	          so that `blocked` describes this subtree
+]]
 local function numberWriter(node: Node): Writer
 	local family: { [Encoding]: (value: number) -> () } = if blocked then PUT_NUMBER else WRITE_NUMBER
 	local storage = node.storage :: Encoding
@@ -484,6 +579,19 @@ local function numberWriter(node: Node): Writer
 	end
 end
 
+--[[
+	Does: builds the writer for one enum node. When called with a variant's name, that writer
+	      sets the bits of the variant's index in the `flags` accumulator it is given. It writes
+	      no bytes: an enum's whole value is bits in the enclosing bitfield. A one-variant enum
+	      has no bits, so its writer only checks the name
+	Effects: calling the writer changes entries of the `flags` table it is handed, and nothing
+	         else
+	On error: the writer raises `[netweave] "<value>" is not a variant of this enum`, for nil
+	          too. The game's value; never wire data
+	Requires: the writer is called with the accumulator of the bitfield this node's bits were
+	          assigned into, already zeroed — `scopedWriter` does both for a payload, and `Delta`
+	          keeps an accumulator of its own for a patch. The bits are OR-ed in, not stored
+]]
 local function enumWriter(node: Node): Writer
 	local lookup = node.lookup :: { [string]: number }
 	local bits = node.bits
@@ -677,6 +785,20 @@ local CODE_BOOLEAN = 9
 local CODE_ENUM = 10
 
 --[[
+	Does: decides whether a struct's fields can be written and read by one of the two unrolled
+	      pairs, and if so returns what those pairs need. Three results: the rows, one per field
+	      in wire order (nil when the struct cannot be unrolled); the bytes its number fields take
+	      when every optional is present, not counting a bitfield of the struct's own; and the
+	      index of the bitfield chunk all its flag bits share, or zero when it has none. With
+	      `flagged` false only a struct of one to `FUSED_MAX` fixed-size numbers qualifies; with
+	      `flagged` true booleans, enums and optionals around any of the three do too
+	Effects: none. It allocates a row per field on every call, and is called at build time only
+	         — up to three times for each writer or reader of a struct, by `routeOf` and by the
+	         builder the route names
+	On error: none; a struct it cannot take is a nil first result
+	Requires: with `flagged` true, the fields' bit positions are assigned (`Ir.assignBits`): it
+	          reads `chunkIndex`, `mask`, `tagChunks` and `tagMasks` off the nodes
+
 	Every field, or nothing. A struct with one string in it is not half fusable — the offsets after
 	that field are not known until it is written — so the test is over the whole struct.
 
@@ -832,6 +954,17 @@ local function rowsOf(fields: { Field }, flagged: boolean): ({ Row }?, number, n
 end
 
 --[[
+	Does: names the route a node's writer and reader take. "numbers": a struct of fixed-size
+	      numbers with no bitfield of its own, for `fusedStructWriter` and its reader. "flagged":
+	      a struct `rowsOf` accepts with booleans, enums and optionals, whose own bitfield, if it
+	      opens one (`scope`), is a single chunk. "loop": everything else, including every node
+	      that is not a struct — one closure per field
+	Effects: none. It reads the module-level `fusing` flag, so the answer for one node differs
+	         between a `Serdes.build` given `"none"` or `"flagged"` and an ordinary one
+	On error: none
+	Requires: the node's bit positions are assigned, for `rowsOf`. Outside a build `fusing` is
+	          `"all"`, which is what `Serdes.pathOf` relies on
+
 	Which of the three a struct gets, asked in one place so that the four that build one — a writer
 	and a reader, each with and without a bitfield of the struct's own — cannot come to different
 	answers, and so that `Serdes.pathOf` reports the answer rather than a second derivation of it.
@@ -860,6 +993,18 @@ function routeOf(node: Node, scope: Scope?): Route
 end
 
 --[[
+	Does: raises the message for a field value one of the unrolled struct writers has just found
+	      wrong. It works out which message from the row and the value, and never returns
+	Effects: none
+	On error: always raises, one of: `[netweave] field "<name>" is missing` (nil), `[netweave] a
+	          boolean field was given <type>`, `[netweave] "<value>" is not a variant of this
+	          enum`, `[netweave] <value> is outside the declared range A..B`, and otherwise
+	          `[netweave] <value> is not a whole number, and this field is stored as <storage>`.
+	          The value is the game's; never wire data
+	Requires: the caller's own test has already failed for `value`. This does not test wholeness
+	          itself: a number row's value that is in range gets the whole-number message
+	          whatever it is
+
 	The cold half of every check below, so the hot half is one branch that is almost always false.
 
 	It re-asks the question rather than being told which test failed, because getting here at all
@@ -889,6 +1034,24 @@ local function refuseField(row: Row, value: any): ()
 	error(`[netweave] {value} is not a whole number, and this field is stored as {row.storage}`)
 end
 
+--[[
+	Does: builds the unrolled writer for a struct of one to `FUSED_MAX` fixed-size numbers, or
+	      returns nil when `rowsOf` says the struct is not one. When called with a table, that
+	      writer takes all of the struct's bytes in one `Buffer.claim`, then for each field in
+	      wire order reads `value[name]`, checks it (present, inside `min..max`, whole where the
+	      declaration says integer) and writes it at its fixed offset inside the claim with the
+	      `buffer.write*` primitive named in the body. Its `flags` argument is unused: a struct of
+	      numbers has no flags
+	Effects: none at build time. Calling the writer moves the outgoing cursor by the struct's
+	         whole size before the first field is checked — or the block cursor, inside a block
+	On error: the writer raises through `refuseField`: `field "<name>" is missing`, `<value> is
+	          outside the declared range A..B`, or `<value> is not a whole number…`. A field that
+	          is not a number, or a value that is not a table, raises the VM's own error instead
+	          ("attempt to compare…", "attempt to index…"). The claimed bytes stay claimed and
+	          only partly written; the caller rewinds. Always the game's value; never wire data
+	Requires: none at build time. The writer needs nothing but an outgoing buffer, and works
+	          inside a block or outside one
+]]
 local function fusedStructWriter(fields: { Field }): Writer?
 	local rows, size = rowsOf(fields, false)
 
@@ -1180,6 +1343,30 @@ end
 -- -------------------------------------------------------------------------------------------------
 
 --[[
+	Does: builds the unrolled writer for a struct of up to `FUSED_MAX` numbers, booleans, enums
+	      and optionals around those, or returns nil when `rowsOf` says the struct is not one, or
+	      when `scope` is a bitfield of more than one chunk. `scope` is the bitfield the struct
+	      itself opens, nil when its flags belong to a bitfield further out. When called with a
+	      table, the writer claims the struct's largest size in one `Buffer.claim` — its own
+	      bitfield first, when it has one — and walks the fields in wire order: an optional that
+	      is nil or equal to its default writes nothing and moves every later offset back by its
+	      width; a number is checked and written; a boolean, an enum and a present optional add
+	      their bits to one integer. At the end it gives back the bytes absent optionals did not
+	      use (`Buffer.release`) and stores the integer once: into its own bitfield at the start
+	      of the claim, or OR-ed into `flags[chunk]` of the accumulator it was handed
+	Effects: none at build time. Calling the writer moves the outgoing cursor by the bytes
+	         written (it moves forward by the largest size and back by the release), and with no
+	         `scope` changes one entry of the `flags` table it is given
+	On error: the writer raises through `refuseField`: a missing field, a number out of range or
+	          not whole, a boolean field given something else, a name that is no variant. A value
+	          of the wrong type on a number field, or a value that is not a table, raises the VM's
+	          own error. Either way the claim is left as it was — nothing released, no bits
+	          stored — and the caller rewinds. Always the game's value; never wire data
+	Requires: the fields' bit positions are assigned. With no `scope`, the writer has to be
+	          handed the accumulator of the bitfield those bits were assigned into. A struct with
+	          an optional number must not be inside a block, because releasing there leaves the
+	          block short; the layout guarantees it, since such a struct has no fixed size
+
 	Issue #9. `fusedStructWriter` above takes a struct only when every field is a fixed-size number,
 	so one `t.boolean`, one `t.enum` or one `t.optional` sent the whole struct to the loop — and a
 	row of game state is a few numbers, an alive flag and a state enum more often than it is anything
@@ -1755,6 +1942,20 @@ function flaggedStructWriter(fields: { Field }, scope: Scope?): Writer?
 end
 
 --[[
+	Does: builds the writer for a union node, and one writer per branch inside it. When called
+	      with `{ tag = name, value = payload }`, that writer sets the bits of the branch's index
+	      in `flags` — none for a one-branch union — and then calls that branch's writer with
+	      `value.value` and the same `flags`
+	Effects: building builds every branch's writer, bare: a branch opens no bitfield of its own.
+	         Calling the writer changes entries of the `flags` table it is handed, and writes
+	         whatever the chosen branch writes
+	On error: the writer raises `[netweave] a union field was given <type>, and it takes a tag
+	          and a value…` for anything but a table, `[netweave] "<tag>" is not a branch of this
+	          union` for an unknown or missing tag, and whatever the branch's writer raises. The
+	          game's value; never wire data. Building raises what `buildWriter` raises
+	Requires: called while a codec is being built. The writer is called with the accumulator of
+	          the bitfield this node's bits were assigned into
+
 	A tag, then whichever branch it names.
 
 	The tag half is `enumWriter`'s, bit for bit, because that is what it is — the difference is only
@@ -1810,6 +2011,21 @@ local function unionWriter(node: Node): Writer
 	end
 end
 
+--[[
+	Does: builds the writer for a struct whose flags, if it has any, live in a bitfield further
+	      out. It asks `routeOf` first and returns `fusedStructWriter`'s or `flaggedStructWriter`'s
+	      closure when the struct can be unrolled. Otherwise it builds one writer per field and
+	      returns the loop: when called with a table, it reads each field by name in wire order
+	      (sorted names) and hands it to that field's writer with the same `flags`
+	Effects: building reads the module-level `fusing` flag through `routeOf`. Calling the loop
+	         writes whatever the fields' writers write, and passes `flags` on to them
+	On error: the loop raises `[netweave] field "<name>" is missing` for a nil field that is not
+	          an optional, and whatever a field's writer raises; a value that is not a table
+	          raises the VM's "attempt to index…". Fields before the bad one are already in the
+	          buffer, and the caller rewinds. The game's value; never wire data
+	Requires: called while a codec is being built, on a node whose bit positions are assigned. A
+	          struct that opens its own bitfield comes through `writerIn`, which wraps this
+]]
 local function structWriter(node: Node): Writer
 	local fields = node.fields :: { Field }
 	local count = #fields
@@ -1849,6 +2065,23 @@ local function structWriter(node: Node): Writer
 	end
 end
 
+--[[
+	Does: builds the writer for an array node, in one of three shapes. Exact length with flags in
+	      the element: one writer per position, each with bit slots of its own in the enclosing
+	      bitfield. Exact length without: one element writer, called for positions 1 to the
+	      count. Variable length: checks `#value` against the declared range, writes it as the
+	      prefix, then writes `#value` elements — each with a bitfield of its own when the element
+	      has flags. An exact-length array checks `#value` against the count unless its element is
+	      an optional, where every position is written and `#` is never asked
+	Effects: building builds the element's writer, or one per position. Calling the writer
+	         appends the prefix and the elements to the outgoing buffer
+	On error: the writer raises `[netweave] array must hold exactly N, got M` or `[netweave] array
+	          holds M, outside the declared A..B` through `lengthWriter`, and whatever an
+	          element's writer raises — for a hole in the list, that writer's message for nil. A
+	          value that is not a table raises the VM's "attempt to get length of…". The game's
+	          value; never wire data
+	Requires: called while a codec is being built, on a node whose bit positions are assigned
+]]
 local function arrayWriter(node: Node): Writer
 	local writeLength = lengthWriter(node)
 	local exact = node.count
@@ -1909,6 +2142,22 @@ local function arrayWriter(node: Node): Writer
 	end
 end
 
+--[[
+	Does: builds the writer for a map node (and a set, which is a map whose value is a literal).
+	      When called with a table, that writer counts the entries in one pass, checks the count
+	      against the node's `min..max` and writes it as the prefix, then walks the table again
+	      writing each key and then its value. Entries go out in the order the table iterates,
+	      which is not a defined order; the reader rebuilds a table, so the order carries nothing
+	Effects: building builds the key's and the value's writers, each with a bitfield of its own
+	         when it has flags. Calling the writer appends the prefix and the entries to the
+	         outgoing buffer
+	On error: the writer raises `[netweave] map holds M, outside the declared A..B` (or `must hold
+	          exactly N, got M`) through `lengthWriter` — where B is the smaller of the declared
+	          maximum and the number of values the key can take — and whatever a key's or a
+	          value's writer raises. A value that is not a table raises the VM's "attempt to
+	          iterate over…". The game's value; never wire data
+	Requires: called while a codec is being built, on a node whose bit positions are assigned
+]]
 local function mapWriter(node: Node): Writer
 	local writeLength = lengthWriter(node)
 	local writeKey = writerFor(node.key :: Node)
@@ -1931,6 +2180,51 @@ local function mapWriter(node: Node): Writer
 	end
 end
 
+--[[
+	Does: builds the writer for one node, by kind, and returns it: a function of `(value, flags)`
+	      that appends the value's bytes to the outgoing buffer and sets its bits in `flags`. The
+	      node is built bare — if it opens a bitfield of its own, `writerIn` is the caller that
+	      adds it. What each kind's writer does when called:
+	        boolean   sets its bit for true, nothing for false; no bytes
+	        number    `numberWriter`
+	        string    checks the length, then UTF-8 and the anchored pattern when declared;
+	                  writes the length prefix and the bytes
+	        buffer    checks the length; writes the prefix and the bytes
+	        vector2, vector3   bare: two or three `f32`, unchecked. With a component schema: each
+	                  axis through that number's writer, so its range is checked
+	        color3    three bytes, each channel times 255, rounded and clamped to 0..255
+	        cframe    bare: position and axis-angle as six `f32`, unchecked. With a component
+	                  schema: position through the component's writer, then the rotation as a
+	                  quaternion with its largest component dropped — two bits in `flags`
+	                  saying which, and three `i16`
+	        instance  checks it is an Instance, of the declared class, inside the declared
+	                  container; appends it to the sidecar (`Buffer.writeInstance`), no bytes
+	        enum      `enumWriter`
+	        literal   checks the value is the declared constant; writes nothing
+	        optional  nil, or a value equal to the declared default, writes nothing and leaves
+	                  the presence bit clear; anything else sets the bit and goes to the inner
+	                  writer
+	        array, map, struct, union   `arrayWriter`, `mapWriter`, `structWriter`, `unionWriter`
+	Effects: building reads the module-level `blocked` flag, to pick `put*` or `write*` for the
+	         bytes of a string, buffer, vector, color3 and cframe, and builds the writers of every
+	         node below. Calling a writer moves the outgoing cursor, may append to the outgoing
+	         sidecar (which then holds the Instance until `Buffer.take` or `Buffer.rollback`), and
+	         changes entries of the `flags` table it is handed
+	On error: building raises `[netweave] no writer for a "<kind>"` for a kind not listed above —
+	          a layout bug, never wire data. A writer raises a `[netweave] …` message for a value
+	          its schema forbids: a boolean field given something else, a length outside its
+	          range, a string that is not valid UTF-8 or does not match its pattern, a nil or
+	          non-Instance or wrong-class or outside-the-container instance, a value that is not
+	          the literal. A value of the wrong Luau type mostly raises the VM's own error
+	          instead. Three things are not refused here although the peer's reader refuses or
+	          changes them: a bare vector or cframe with a non-finite component, a `unitVector3`
+	          that is not unit length, and a color3 channel outside 0..1 (clamped; a NaN channel
+	          is stored as 0, measured under lune). Whatever was written before a raise stays in
+	          the buffer and the caller rewinds. Always the game's value; never wire data
+	Requires: called while a codec is being built (`blocked` set for this subtree), on a node
+	          whose bit positions are assigned. A writer has to be handed the accumulator of the
+	          bitfield its node's bits were assigned into; the kinds with no bits ignore it
+]]
 function buildWriter(node: Node): Writer
 	local kind = node.kind
 
@@ -2234,6 +2528,23 @@ end
 -- Readers
 -- -------------------------------------------------------------------------------------------------
 
+--[[
+	Does: builds the reader for one number node. When called, that reader reads the node's
+	      storage off the incoming cursor, turns it back into the value (`+ offset`, or steps
+	      times `step` plus `offset` for a quantised number), and returns it if it is inside the
+	      declared range. A float is held to both bounds, which also refuses NaN; a `u53` or
+	      `i53` carried in an `f64` must be whole as well; an unsigned storage can only be over
+	      the top. For `f32` the bounds compared against are the declared ones rounded to `f32`
+	Effects: for an `f32` node, building calls `asF32`, which writes this file's four-byte scratch
+	         buffer. Calling the reader moves the read cursor by the storage's size and can set
+	         the `Buffer.reject` slot. Its `flags` argument is unused
+	On error: never raises. A value outside the range sets the reject slot to "number out of
+	          range" and the reader returns the minimum instead. A read past the end of the
+	          packet is rejected by `Buffer` as `truncated` and reads as zero, which for an
+	          unsigned storage comes back as the minimum with only that rejection set
+	Requires: the reader is called inside a `Buffer.beginRead`. `node` is a number node from
+	          `Ir.lowerNumber`
+]]
 local function numberReader(node: Node): Reader
 	local read = READ_NUMBER[node.storage :: Encoding]
 	local offset = node.offset :: number
@@ -2334,6 +2645,18 @@ local function numberReader(node: Node): Reader
 	end
 end
 
+--[[
+	Does: builds the reader for one enum node. When called, that reader collects the enum's tag
+	      from its bits in the `flags` accumulator it is given and returns the variant name at
+	      that index. It reads no bytes. A one-variant enum has no bits, and its reader returns
+	      the one name without looking at anything
+	Effects: none; the reader does not move the cursor. It can set the `Buffer.reject` slot
+	On error: never raises. A tag past the last variant — three variants are two bits, and a peer
+	          can put 3 in them — sets the reject slot to "unknown enum variant" and the reader
+	          returns the first variant instead
+	Requires: the reader is called with the accumulator of the bitfield this node's bits were
+	          assigned into, already filled from the wire (`scopedReader` does that)
+]]
 local function enumReader(node: Node): Reader
 	local variants = node.variants :: { string }
 	local bits = node.bits
@@ -2371,6 +2694,24 @@ local function enumReader(node: Node): Reader
 end
 
 --[[
+	Does: builds the unrolled reader for a struct of one to `FUSED_MAX` fixed-size numbers, or
+	      returns nil when `rowsOf` says the struct is not one. When called, that reader asks
+	      `Buffer.span` once for all of the struct's bytes, clones the struct's template, and
+	      fills each field from its fixed offset inside the span with the `buffer.read*` primitive
+	      named in the body, checking each against its range. It returns the new table. Its
+	      `flags` argument is unused
+	Effects: building makes one `blank` table — every field at its declared minimum — that the
+	         reader keeps. Calling the reader moves the read cursor by the struct's whole size,
+	         or not at all when the bytes are not there; allocates the table it returns; and can
+	         set the `Buffer.reject` slot
+	On error: never raises. When the struct's bytes do not fit before the packet's limit,
+	          `Buffer.span` rejects as `truncated` and the reader returns a clone of `blank`. A
+	          field outside its range (NaN included) sets the reject slot to "number out of
+	          range" and reads as its minimum; the fields after it are still read
+	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
+	          the packet. The table it returns after a rejection is a stand-in and must not reach
+	          game code; `Serdes.build`'s `read` drops it
+
 	`fusedStructWriter`'s mirror, and the half of M2's block optimisation that never happened.
 
 	`Buffer.span` bounds the whole struct once, against a size the layout pass already knew, and the
@@ -2697,6 +3038,32 @@ local function fusedStructReader(node: Node): Reader?
 end
 
 --[[
+	Does: builds the unrolled reader for a struct of up to `FUSED_MAX` numbers, booleans, enums
+	      and optionals around those, or returns nil when `rowsOf` says the struct is not one, or
+	      when `scope` is a bitfield of more than one chunk. `scope` is the bitfield the struct
+	      itself opens, nil when its flags are in a bitfield further out. When called, the reader
+	      asks `Buffer.span` for the bytes that are there whatever the flags say — its own
+	      bitfield, and every number that is not optional — and takes the struct's bits from the
+	      start of that span, or from `flags[chunk]` when it has no bitfield of its own. If any
+	      optional number is present it asks for a second span of exactly their bytes. Then it
+	      clones the template and fills each field in wire order: an absent optional reads as its
+	      declared default (nil when none was declared, which drops the key), a number is read
+	      from the span and checked, a boolean and an enum are read out of the bits
+	Effects: building makes one `blank` table that the reader keeps: numbers at their minimum,
+	         booleans false, enums at their first variant, optionals at their default. Calling
+	         the reader moves the read cursor by the bytes present — by nothing when the first
+	         span fails, by the first span only when the second fails — allocates the table it
+	         returns, and can set the `Buffer.reject` slot
+	On error: never raises. A span that does not fit is rejected by `Buffer` as `truncated` and
+	          the reader returns a clone of `blank`. A number outside its range sets the reject
+	          slot to "number out of range" and reads as its minimum; an enum tag naming no
+	          variant sets it to "unknown enum variant" and reads as the first variant. The
+	          fields after a refused one are still read
+	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
+	          the packet; and, with no `scope`, with the accumulator of the bitfield its bits
+	          were assigned into, already filled from the wire. The table returned after a
+	          rejection is a stand-in and must not reach game code
+
 	`flaggedStructWriter`'s mirror (issue #9), and `fusedStructReader`'s with the same three kinds of
 	slot added: a boolean, an enum, and an optional around either or around a number.
 
@@ -3267,6 +3634,23 @@ function flaggedStructReader(node: Node, scope: Scope?): Reader?
 end
 
 --[[
+	Does: builds the reader for a union node, and one reader per branch inside it. When called,
+	      that reader collects the branch index from its bits in `flags` and returns a new table
+	      `{ tag = name, value = … }`, where the value is what that branch's reader returns when
+	      given the same `flags`. A one-branch union has no tag bits and always reads its one
+	      branch
+	Effects: building builds every branch's reader and freezes one table, `{ tag = <first
+	         branch> }` with no `value`, shared by every refusal. Calling the reader allocates
+	         the table it returns, moves the read cursor by whatever the chosen branch reads, and
+	         can set the `Buffer.reject` slot
+	On error: never raises. A tag past the last branch sets the reject slot to "unknown union
+	          branch", reads no bytes, and returns the shared frozen table. Rejections inside the
+	          chosen branch are that branch's reader's
+	Requires: the reader is called inside a `Buffer.beginRead`, with the accumulator of the
+	          bitfield this node's bits were assigned into. The frozen table is a stand-in and
+	          must not reach game code: it is the same object for every refusal and cannot be
+	          written to
+
 	`unionWriter`'s mirror, with the one asymmetry every reader in this file has: the tag is a number
 	a peer chose, and a tag naming no branch has to be refused rather than raised (G4).
 
@@ -3329,6 +3713,21 @@ local function unionReader(node: Node): Reader
 	end
 end
 
+--[[
+	Does: `structWriter`'s mirror. Asks `routeOf` first and returns `fusedStructReader`'s or
+	      `flaggedStructReader`'s closure when the struct can be unrolled. Otherwise it builds
+	      one reader per field and returns the loop: when called, it clones the struct's template
+	      and assigns each field, in wire order, what that field's reader returns for the same
+	      `flags`. An absent optional with no default assigns nil, so the key is not there
+	Effects: building reads the module-level `fusing` flag through `routeOf`. Calling the loop
+	         allocates the table it returns and moves the read cursor by whatever the fields read
+	On error: never raises, and has no rejection of its own: every refusal is a field reader's.
+	          It does not stop at one — the fields after a refused field are still read, each
+	          yielding its reader's stand-in value
+	Requires: the reader is called inside a `Buffer.beginRead`, with the accumulator its fields'
+	          bits were assigned into. A struct that opens its own bitfield comes through
+	          `readerIn`, which wraps this
+]]
 local function structReader(node: Node): Reader
 	local fields = node.fields :: { Field }
 	local count = #fields
@@ -3366,6 +3765,27 @@ local function structReader(node: Node): Reader
 	end
 end
 
+--[[
+	Does: builds the reader for an array node. Exact length with flags in the element: one reader
+	      per position, and the reader returns a list of that many values without reading a
+	      length. Otherwise the reader asks `lengthReader` for the count — the exact count, or
+	      the prefix off the wire — holds it against the bytes left in the packet, allocates the
+	      list, and reads that many elements, each with a bitfield of its own when the element
+	      has flags and the length varies
+	Effects: building builds the element's reader, or one per position. Calling the reader moves
+	         the read cursor, allocates the list it returns — sized by the count or by the bytes
+	         remaining, whichever is smaller — and can set the `Buffer.reject` slot
+	On error: never raises. A count outside the declared range returns `{}` with "length out of
+	          range" set by `lengthReader`. A count whose elements cannot fit in the bytes that
+	          remain (known only when the element has a fixed size above zero) sets the reject
+	          slot to "array claims N elements, needing B bytes, and R remain" — a string built
+	          per refusal — and returns `{}` before anything is allocated. Once any rejection is
+	          set the loop stops and returns the list as far as it got; the per-position shape
+	          has no such check and reads every position
+	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
+	          the packet — `Buffer.remaining` is what the count is held against. A list returned
+	          after a rejection is partial and must not reach game code
+]]
 local function arrayReader(node: Node): Reader
 	local readLength = lengthReader(node)
 	local elements = node.elements
@@ -3450,6 +3870,26 @@ local function arrayReader(node: Node): Reader
 	end
 end
 
+--[[
+	Does: builds the reader for a map node (and a set). When called, that reader asks
+	      `lengthReader` for the entry count, holds it against the bytes left in the packet, and
+	      then reads that many key and value pairs into a new table, each key and each value
+	      with a bitfield of its own when it has flags. Two entries with the same key are both
+	      read and the later one replaces the earlier, with no rejection — so the table can end
+	      up with fewer entries than the count that was read, and fewer than the declared minimum
+	Effects: building builds the key's and the value's readers. Calling the reader moves the
+	         read cursor, allocates the table it returns, and can set the `Buffer.reject` slot
+	On error: never raises. A count outside the node's `min..max` returns `{}` with "length out
+	          of range" set by `lengthReader`. A count whose entries cannot fit in the bytes that
+	          remain (known only when key and value both have a fixed size) sets the reject slot
+	          to "map claims N entries, needing B bytes, and R remain" — a string built per
+	          refusal — and returns `{}`. A key that reads as nil sets "a map key is missing".
+	          Once any rejection is set the loop stops, and the entry that was being read is not
+	          stored
+	Requires: the reader is called inside a `Buffer.beginRead`, with the limit set to the end of
+	          the packet. A table returned after a rejection is partial and must not reach game
+	          code
+]]
 local function mapReader(node: Node): Reader
 	local readLength = lengthReader(node)
 	local key = node.key :: Node
@@ -3517,6 +3957,58 @@ local function mapReader(node: Node): Reader
 	end
 end
 
+--[[
+	Does: `buildWriter`'s mirror: builds the reader for one node, by kind, and returns it — a
+	      function of `(flags)` that reads the node's bytes off the incoming cursor, takes its
+	      bits from `flags`, and returns the value. The node is built bare; `readerIn` adds a
+	      bitfield of the node's own. What each kind's reader does when called:
+	        boolean   returns whether its bit is set; no bytes
+	        number    `numberReader`
+	        string    reads the length, then the bytes; with UTF-8 or a pattern declared,
+	                  refuses a string that fails either
+	        buffer    reads the length, then a copy of the bytes
+	        vector2, vector3   two or three `f32`, or the component's reader that many times;
+	                  refuses a non-finite component, and for `unitVector3` a length that is
+	                  not 1 within the tolerance
+	        color3    three bytes, as `Color3.fromRGB`
+	        cframe    bare: six `f32`, refused when any is non-finite. Compact: the position
+	                  through the component's reader, two bits from `flags` saying which
+	                  quaternion component was dropped, three `i16`; refused when those three
+	                  cannot belong to a unit quaternion
+	        instance  takes the next sidecar entry (`Buffer.readInstance`) and refuses nil, a
+	                  value that is not an Instance, the wrong class, and one outside the
+	                  declared container. While `Buffer.allowUnseen` is on, nil is not refused:
+	                  the reader returns `Buffer.UNSEEN` and `Buffer` counts the miss
+	        enum      `enumReader`
+	        literal   returns the declared constant; reads nothing
+	        optional  presence bit clear: returns the declared default, or nil; set: the inner
+	                  reader
+	        array, map, struct, union   `arrayReader`, `mapReader`, `structReader`, `unionReader`
+	Effects: building builds the readers of every node below, and for an instance with a
+	         container reads the container's `Name` once, so a later rename is not reflected in
+	         the refusal. Calling a reader moves the read cursor, and for an instance the sidecar
+	         cursor — by one even when the entry is refused — allocates the value it returns, and
+	         can set the `Buffer.reject` slot
+	On error: building raises `[netweave] no reader for a "<kind>"` for a kind not listed above —
+	          a layout bug, never wire data. A reader never raises on wire data (G4): it sets the
+	          reject slot and returns a stand-in of the right type. The reasons set here are
+	          "string is not valid UTF-8", "string does not match the declared pattern",
+	          "non-finite vector2", "non-finite vector3", "vector3 is not a unit vector",
+	          "non-finite cframe", "cframe rotation is not a unit quaternion", the missing-instance
+	          sentence, "the sidecar holds a <type> where an instance was declared" (built per
+	          refusal), "instance is not a <class>" and "instance is not inside <name>"; the
+	          rest come from `lengthReader`, `numberReader` and `Buffer` (`truncated`). The
+	          stand-ins: "", an empty buffer, `Vector2.zero`, `Vector3.zero`, `Vector3.zAxis`,
+	          `CFrame.identity`, nil for an instance. A reader that refuses may return before it
+	          has read all of its bytes, so the cursor is then not at the end of the value
+	Requires: a reader is called inside a `Buffer.beginRead`, with the byte limit and the
+	          instance limit set for the packet, and with the accumulator of the bitfield its
+	          node's bits were assigned into, already filled. After any rejection the value is a
+	          stand-in and the cursor is wherever the reader stopped: the caller drops the value
+	          (`Serdes.build`'s `read` does) and places the cursor itself (`Batch.read` seeks to
+	          the packet's end). The vector, color3 and cframe readers construct Roblox
+	          datatypes, so they run only where `Vector3`, `Color3` and `CFrame` exist
+]]
 function buildReader(node: Node): Reader
 	local kind = node.kind
 
@@ -3906,6 +4398,7 @@ export type Codec = {
 	@param layout Layout -- from `Ir.lower`
 	@param route Fusing? -- which struct writers may be used; leave it out
 	@return Codec
+	@error "no writer for a \"kind\"" -- the layout holds a node kind this module does not know; a layout bug, at build time
 
 	Binds a layout into a write/read pair. Call this once per channel, at definition time.
 
@@ -3939,6 +4432,31 @@ export type Codec = {
 	struct writers against the per-field ones they replace: `"none"` is the latter. It changes how
 	fast a payload is written and read and never what is on the wire, so nothing that sends has a
 	reason to pass it.
+	:::
+
+	:::caution
+	What each of the three functions needs and leaves behind:
+
+	- `write(value)` appends to whichever outgoing buffer is loaded, and for a fixed-size layout
+	  opens a block for the payload, which forgets any block already open. It raises a
+	  `[netweave] …` message, or the VM's own error for a value of the wrong Luau type, and then
+	  leaves the block open and the bytes half written: `Buffer.rollback` clears both.
+	- `read()` needs a `Buffer.beginRead` first, and for a packet in a batch the byte and instance
+	  limits set to that packet. It clears any earlier rejection before it reads. On a failure it
+	  returns `nil` and the reason, and the read cursor is wherever the reader stopped — the
+	  caller moves it to the end of the packet. With `Buffer.allowUnseen` on, a value that came
+	  back without a failure can hold `Buffer.UNSEEN` where an Instance was declared.
+	- `check(value)` writes the value into the loaded outgoing buffer and rolls it back, so it
+	  leaves the buffer as it found it but forgets any open block, and it must not run while
+	  another payload is half written into a block. It catches every error the write raises and
+	  returns the message, without the script position, as the reason.
+	:::
+
+	:::caution
+	Building sets two module-level flags for the duration of the call — which primitive family
+	the closures are built against, and which struct routes they may take — and puts back what
+	they held, so it is safe to call from inside another build. It never yields. A build that
+	raises does not put them back.
 	:::
 ]=]
 function Serdes.build(layout: Ir.Layout, route: Fusing?): Codec
@@ -4048,8 +4566,15 @@ end
 	@function fromSchema
 	@param descriptor Descriptor -- a type from `netweave.types`
 	@return Codec
+	@error "t.array was given an element that costs no bytes…" -- and the other three messages of [Ir.lower], which this calls
 
 	`Serdes.build(Ir.lower(descriptor))`, for callers that have a schema rather than a layout.
+
+	:::caution
+	Lowers and builds on every call and keeps nothing: two calls with one schema are two codecs.
+	The descriptor is not checked to be one `netweave.types` built — ask `Types.isType` first, as
+	`Channel` and `Trust` do — and one that is not fails inside [Ir.lower] with the VM's own error.
+	:::
 ]=]
 function Serdes.fromSchema(descriptor: Types.Descriptor): Codec
 	return Serdes.build(Ir.lower(descriptor))
@@ -4076,6 +4601,16 @@ end
 	can skip its own bounds check. A patch is never statically sized — that is what a patch is — so
 	a node built here uses the growth-checked writers, and mixing one built here into a blocked
 	layout would write past the block.
+	:::
+
+	:::caution
+	The pair is the bare [Serdes.build] machinery, without what `build` wraps around it. The
+	writer raises on a value the schema forbids and does not rewind. The reader never raises, and
+	it does not clear an earlier rejection, does not return the reason and does not drop a
+	stand-in value: the caller asks `Buffer.rejected()` after it, and after a rejection must not
+	use what came back. Both take the `flags` accumulator of the bitfield the node's bits were
+	assigned into; when the node carries a bitfield of its own (`node.scope`), that one is
+	written and read here and the argument is ignored.
 	:::
 ]=]
 function Serdes.nodeCodec(node: Ir.Node): (Writer, Reader)

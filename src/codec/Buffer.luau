@@ -214,8 +214,19 @@ end
 --[=[
 	@within CodecBuffer
 	@function closeBlock
+	@error "a fixed-size block was short by N bytes; this is a codec bug" -- the block was not filled exactly
 
 	Ends the innermost block, and checks that it was filled exactly.
+
+	:::caution
+	Only after an [CodecBuffer.openBlock], with nothing but `put*`, [CodecBuffer.claim] and
+	[CodecBuffer.reserve] in between. It raises when the block cursor is not at the end of the
+	buffer: fewer bytes were put than `openBlock` was asked for (N positive), more were (N
+	negative), or a `write*` ran inside the block. It does not ask whether a block is open, so a
+	call with none compares a stale cursor and raises the same message unless the two happen to
+	agree. Never wire data: the count is the layout's against the writers'. The block is closed
+	before the comparison, so the raise leaves none open.
+	:::
 ]=]
 function Codec.closeBlock()
 	blockDepth = 0
@@ -253,6 +264,14 @@ end
 	@within CodecBuffer
 	@function writeU8
 	@param value number
+
+	:::caution
+	This and every other `write*` take their bytes from [CodecBuffer.allocate], at the end of the
+	buffer, and so belong **outside** a block. Inside one they land after the end of the block's
+	claim instead of in it, and [CodecBuffer.closeBlock] raises because the block cursor and the
+	end of the buffer no longer agree. The value is not checked here: `buffer.writeu8` wraps a
+	number outside the byte, which is why the range check is `Serdes`'s to make before the call.
+	:::
 ]=]
 local function writeU8(value: number)
 	local offset = allocate(1)
@@ -339,6 +358,12 @@ end
 
 	Writes the bytes only. The length prefix is the schema's business, because its width depends on
 	the declared bound.
+
+	:::caution
+	`length` has to be the string's own byte count or less. It is handed to `buffer.writestring`
+	unchecked, which raises on a length past the end of the string — after the bytes were already
+	allocated, so the caller's rewind applies ([CodecBuffer.mark]).
+	:::
 ]=]
 function Codec.writeString(value: string, length: number)
 	local offset = allocate(length)
@@ -404,6 +429,15 @@ end
 	remove a call, not a branch: `writeU8` costs a call into `allocate` on top of its own, and that
 	second call is charged six hundred times for one `ArrayHeavy` packet. `Serdes` picks between the
 	two families once, at closure-build time, from the layout.
+
+	:::caution
+	No `put*` checks that a block is open, that the bytes fit the claim, or that the buffer is long
+	enough: each writes at the block cursor and moves it, and that is all. Outside a block the cursor
+	is wherever the last block left it, so the write lands on bytes that were already written —
+	silently, unless it is past the end of the buffer, where `buffer.writeu8` raises.
+	Past the end of the claim it is the same write into bytes nobody claimed, and
+	[CodecBuffer.closeBlock] raises afterwards.
+	:::
 ]=]
 local function putU8(value: number)
 	local offset = blockCursor
@@ -537,6 +571,13 @@ end
 	`claim` outside a block. Write the bytes and drop the reference; never keep it across a field.
 	:::
 
+	:::caution
+	Inside an open block the bytes come out of the block's claim rather than from the end of the
+	buffer: the block cursor moves by `length`, nothing is allocated, and nothing checks that the
+	block has that many left. They count toward the exact fill [CodecBuffer.closeBlock] checks, so
+	a claim the layout did not count is a raise there.
+	:::
+
 	:::note
 	This is the one primitive that pays a call **per struct** rather than per value, and that is the
 	whole of its reason to exist: `PLAN-M4` phase 7 measured a 100-entity payload spending half its
@@ -585,6 +626,13 @@ end
 	Only the claim that was made last, and only before anything else is written: this moves the end
 	of the buffer back, so bytes written after the claim would be the ones given away.
 	:::
+
+	:::caution
+	`length` is not checked against the claim. More than was claimed moves the end of the buffer
+	back over bytes written before it, which the next write then overwrites, and nothing reports
+	it. Inside an open block the block cursor moves back instead, the block ends short, and
+	[CodecBuffer.closeBlock] raises — a writer that releases does not belong in a block.
+	:::
 ]=]
 function Codec.release(length: number)
 	--[[ Inside a block this leaves the block short, and `closeBlock` says so. That is the right
@@ -607,6 +655,14 @@ end
 	Claims bytes now to fill in later. A bitfield's value is not known until every flag in its
 	scope has been visited, so its slot is reserved on the way in and written on the way out
 	(`docs/WIRE-FORMAT.md` §5).
+
+	:::caution
+	The offset is absolute, in whichever buffer is the outgoing one when `patch*` is called. Growth
+	keeps it good, because growth copies. A [CodecBuffer.shift] at or before it, a
+	[CodecBuffer.rollback] to before it, a [CodecBuffer.take] or a [CodecBuffer.load] make it stale,
+	and `patchU8`, `patchU16` and `patchU32` check nothing: a stale offset is a write into another
+	packet's bytes, or a raise from `buffer.writeu8` when it is past the end of the buffer.
+	:::
 ]=]
 function Codec.reserve(length: number): number
 	if blockDepth > 0 then
@@ -736,6 +792,14 @@ end
 
 	Parks the outgoing buffer so another can take its place. The server serialises a broadcast once
 	and then swaps between per-player buffers to copy it (`RESEARCH §3.7-E`).
+
+	:::caution
+	The record holds the outgoing buffer and its sidecar table themselves, not copies, and saving
+	does not switch away from them. Follow it with a [CodecBuffer.load] before the next write: a
+	write made first lands in the buffer the record names without moving the record's `used`, and
+	one that grows the buffer leaves the record naming the old one. An open block is not part of
+	the record.
+	:::
 ]=]
 function Codec.save(): Save
 	return {
@@ -779,6 +843,13 @@ end
 	on the send path — so a `save` per swap is a table per packet, which is exactly the cost M1's
 	benchmark measured as a flat 609.3 B of encode allocation on every schema. A record owned by
 	the caller and refilled costs nothing after the first frame.
+
+	:::caution
+	As with [CodecBuffer.save], the record is given the live buffer and sidecar table by reference,
+	and whatever buffer the record named before is dropped from it. Save into the record again after
+	every run of writes and before loading another: a record filled before a write that grew the
+	buffer names the buffer that was replaced.
+	:::
 ]=]
 function Codec.saveInto(record: Save)
 	record.buffer = outgoing
@@ -816,6 +887,14 @@ end
 	keeping. What is undone is the *content*: the bytes past `used` are unreachable and the sidecar
 	entries past `instanceCount` are cleared, so a retained Instance does not outlive the packet
 	that was abandoned.
+
+	:::caution
+	It also forgets any open block, as [CodecBuffer.discardBlock] does — which is what an encode
+	that raised inside one needs, and is a surprise anywhere else. The two numbers have to be a
+	[CodecBuffer.mark] of the buffer that is loaded now, taken since its last
+	[CodecBuffer.take]: neither is checked, and a `used` past the current end puts bytes nobody
+	wrote into the batch.
+	:::
 ]=]
 function Codec.rollback(used: number, instanceCount: number)
 	for index = instanceCount + 1, outgoingInstanceCount do
@@ -831,6 +910,17 @@ end
 	@within CodecBuffer
 	@function load
 	@param saved Save? -- nil starts a fresh, empty buffer
+
+	Makes a parked record the outgoing buffer — its buffer, its sidecar table and how much of each
+	is used — or, given nil, a new 64-byte buffer and an empty sidecar.
+
+	:::caution
+	Whatever was the outgoing buffer is let go without a word: bytes not parked first with
+	[CodecBuffer.save] or [CodecBuffer.saveInto], or handed over with [CodecBuffer.take], are lost.
+	Any open block is forgotten. And the record is read, not kept in step: once something is
+	written the record is behind, so it has to be saved into again before it is loaded a second
+	time.
+	:::
 ]=]
 function Codec.load(saved: Save?)
 	blockDepth = 0
@@ -935,6 +1025,13 @@ export type Read = {
 	It allocates a record. That is affordable exactly once, on the escape hatch it exists for; the
 	receive path never needs it, because a payload that decoded is valid by construction.
 	:::
+
+	:::caution
+	The record does not carry the [CodecBuffer.allowUnseen] mode or its count, and the
+	[CodecBuffer.beginRead] a parked read is parked for turns the mode off and zeroes the count.
+	[CodecBuffer.loadRead] puts neither back, so a read that had the mode on must not be parked
+	half way.
+	:::
 ]=]
 function Codec.saveRead(): Read
 	return {
@@ -970,6 +1067,21 @@ end
 	@param instances { Instance }?
 
 	Points the reader at a freshly arrived batch and clears any previous rejection.
+
+	:::caution
+	It replaces the whole read side, and there is one: the cursor goes to zero, the byte limit to
+	the end of `source`, the sidecar cursor to zero with its bound lifted
+	([CodecBuffer.limitInstances]), and [CodecBuffer.allowUnseen] is turned off. A read already in
+	progress is lost unless it was parked with [CodecBuffer.saveRead] first — which is the case for
+	anything a handler can call while a batch is being read. `instances` is kept by reference and
+	read in place, never copied.
+	:::
+
+	:::caution
+	Every `read*`, [CodecBuffer.span] and [CodecBuffer.readInstance] reads what this last pointed
+	at. Before the first call that is an empty buffer and an empty sidecar, so a read of any bytes
+	rejects as `truncated` and answers its zero, and `readInstance` answers nil.
+	:::
 ]=]
 function Codec.beginRead(source: buffer, instances: { unknown }?)
 	incoming = source
@@ -1248,6 +1360,13 @@ end
 	@function readString
 	@param length number
 	@return string -- empty if the read would run past the limit
+
+	:::caution
+	`length` has to be a whole number that is not negative, and on this path it is a number a peer
+	chose. Only the far end is checked here: a negative length passes the limit test and raises
+	inside `buffer.readstring`, which is wire data reaching an error (G4). `Serdes` holds a length
+	to its declared range first and `Batch` reads it as a varint, which is never negative.
+	:::
 ]=]
 function Codec.readString(length: number): string
 	if incomingCursor + length > incomingLimit then
@@ -1264,7 +1383,12 @@ end
 	@within CodecBuffer
 	@function readBuffer
 	@param length number
-	@return buffer
+	@return buffer -- a copy `length` bytes long, or an empty buffer if the read would run past the limit
+
+	:::caution
+	The same precondition as [CodecBuffer.readString], for the same reason: a negative `length`
+	passes the limit test and raises inside `buffer.create`.
+	:::
 ]=]
 function Codec.readBuffer(length: number): buffer
 	if incomingCursor + length > incomingLimit then
