@@ -232,9 +232,10 @@ every require in it is a relative string that resolves the same way in Studio an
 copy `src/` into your project as a folder named `netweave`, or build the package with
 `rojo build default.project.json -o netweave.rbxm` and insert it where both sides can reach it. On
 both sides, `local nw = require(ReplicatedStorage.netweave.netweave)` and `local t = nw.types` is all
-there is. Requiring it inside Roblox installs the transport, and there is nothing to configure and no
-step to remember, because a game that declared its channels has already said everything the transport
-needs. [Step 1 of the tutorial](docs/tutorial/step1-install.md) walks through it in an empty place.
+there is. Requiring it in a running game installs the transport, and there is nothing to configure and
+no step to remember, because a game that declared its channels has already said everything the transport
+needs. In Studio's Edit mode it installs nothing, so a unit test there can require it and declare.
+[Step 1 of the tutorial](docs/tutorial/step1-install.md) walks through it in an empty place.
 
 ## What it costs
 

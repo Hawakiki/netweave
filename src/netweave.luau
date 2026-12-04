@@ -66,15 +66,53 @@ local Types = require("./types")
 local View = require("./api/View")
 
 --[[
-	Requiring netweave inside Roblox installs the transport. There is nothing to configure and no
-	step to remember: a game that declared its channels correctly has already said everything the
-	transport needs, and an install call in every game would be a step to forget.
+	Requiring netweave inside a running game installs the transport. There is nothing to configure
+	and no step to remember: a game that declared its channels correctly has already said
+	everything the transport needs, and an install call in every game would be a step to forget.
 
 	The guard is a check rather than a `pcall`, so that a genuine failure inside `install` is loud.
 	Under lune there is no `game`, and the whole transport is testable there because Roblox lives
 	behind `Link` and `Recipients` (`tests/transport_runtime.luau`).
+
+	~~`typeof(game) == "Instance"` was the whole guard.~~ Studio's Edit DataModel is an Instance too,
+	and it answers `IsClient` with no server behind it: the install took `Link`'s client branch,
+	yielded thirty seconds on `WaitForChild("NETWEAVE")` and then asserted, so a test runner working
+	in Edit mode could not require anything that imports netweave (issue #15; measured there as
+	`IsEdit=true IsRunning=false IsServer=false IsClient=true`).
+
+	Two questions, because each one alone gets a case wrong:
+
+	  - **Is the game running?** False in Edit mode, which is the measured case. Alone it lets
+	    through a plugin's `RunService:Run()`, which makes the Edit DataModel run while it is still
+	    a client with no server, and that is the same thirty-second wait.
+	  - **Is there an endpoint to be?** A server, or a client that has a `LocalPlayer` — which a real
+	    client has before its first script runs. Alone it would not need the first question on a
+	    solo Edit session, but a Team Create Edit session is recalled to have a `LocalPlayer`
+	    (inferred, not measured), and the first question is the one with a measurement behind it.
+
+	What `IsRunning` costs: it is also false while a playtest is paused, so a *first* require made at
+	that moment — from the command bar or a plugin, since the game's own scripts are not running —
+	installs nothing, and a later `send` raises the "none is installed" message instead of sending.
+	Accepted, because the alternative is the hang, and that message names what happened.
+
+	Declaring, validating and attaching handlers all work with no transport, which is what a unit
+	test wants from Edit mode and what lune already gets (`tests/editmode_runtime.luau`).
 ]]
-if typeof(game) == "Instance" then
+local function live(): boolean
+	if typeof(game) ~= "Instance" then
+		return false
+	end
+
+	local RunService = game:GetService("RunService")
+
+	if not RunService:IsRunning() then
+		return false
+	end
+
+	return RunService:IsServer() or game:GetService("Players").LocalPlayer ~= nil
+end
+
+if live() then
 	Driver.install()
 end
 

@@ -78,11 +78,17 @@ local t = require(ReplicatedStorage.netweave.types)
 this tutorial. The direct require is the one to prefer because it also carries the *type names* —
 `t.PayloadOf`, `t.Type` — and a value cannot; Step 2 uses the first of those on its first schema.
 
-Requiring `netweave` inside Roblox installs the transport. It creates a folder named `NETWEAVE` under
-`ReplicatedStorage` with one `RemoteEvent` and one `UnreliableRemoteEvent`, connects a flush to
-`PostSimulation`, and waits. There is nothing to configure: a game that declares its channels has
-already said everything the transport needs, and the rate, the audience and the batching are not
-decisions to be made per game (`docs/DESIGN-API.md` §1).
+Requiring `netweave` in a running game — Play, Run or a live server — installs the transport. It
+creates a folder named `NETWEAVE` under `ReplicatedStorage` with one `RemoteEvent` and one
+`UnreliableRemoteEvent`, connects a flush to `PostSimulation`, and waits. There is nothing to
+configure: a game that declares its channels has already said everything the transport needs, and the
+rate, the audience and the batching are not decisions to be made per game (`docs/DESIGN-API.md` §1).
+
+In Studio's Edit mode the same require installs nothing: it creates no folder, connects nothing and
+returns at once, because there is no server there to have made the remotes. That is what lets a unit
+test runner working in Edit mode require a module that imports netweave. Declaring a namespace,
+validating a payload and attaching a handler all work; `send`, `publish`, `broadcast` and `invoke`
+raise `... needs a transport, and none is installed`, which is also what they do under lune.
 
 You can check it took:
 

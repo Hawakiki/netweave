@@ -792,7 +792,11 @@ end
 
 do
 	--[[ Requiring netweave inside Roblox installed the transport, and the link it built created the
-	     remotes. Both are facts about `Driver.install` that lune can never see. ]]
+	     remotes. Both are facts about `Driver.install` that lune can never see.
+
+	     Since issue #15 this is also the only place the install guard meets a real DataModel: it
+	     asks `IsRunning` and for a server or a `LocalPlayer`, `tests/editmode_runtime.luau` holds it
+	     to a stand-in's answers, and this line is what goes red if Play mode's real ones differ. ]]
 	check("requiring netweave in Roblox installs the transport", Transport.installed())
 
 	local folder = ReplicatedStorage:FindFirstChild("NETWEAVE")

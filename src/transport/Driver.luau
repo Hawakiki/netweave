@@ -8,7 +8,7 @@
 
 	`src/api/Transport.luau` is the seam: every `send`, `publish`, `broadcast` and `invoke` in the
 	library ends there, and until this installs itself they all raise with a message naming this
-	milestone. Requiring `netweave` inside Roblox is what installs it.
+	milestone. Requiring `netweave` inside a running game is what installs it.
 
 	Internal.
 ]=]
@@ -40,8 +40,9 @@ local Driver = {}
 	@within Driver
 	@function install
 
-	Builds the transport and installs it. Called once, from `src/netweave.luau`, and only inside
-	Roblox — the link needs real remotes.
+	Builds the transport and installs it. Called once, from `src/netweave.luau`, and only inside a
+	running game — the link needs real remotes, and on a client it waits for a server to have made
+	them. Studio's Edit mode has neither, which is why the caller asks before calling (issue #15).
 ]=]
 function Driver.install()
 	local RunService = game:GetService("RunService")

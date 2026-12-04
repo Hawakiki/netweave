@@ -94,12 +94,17 @@ function Transport.driver(operation: string): Driver
 		error(
 			--[[ The message named unfinished milestones until M3 phase 7, which was true when it was
 			     written and became a lie the moment the transport landed. What is left is the one
-			     case that can still reach here: netweave required somewhere `game` does not exist. ]]
-			`{operation} needs a transport, and none is installed. Requiring netweave inside Roblox `
-				.. `installs it; outside Roblox — under lune, or in a plain Luau host — there are no `
-				.. `remotes to install, so a channel can be declared, its schema exercised and its `
-				.. `handlers attached, and nothing crosses the wire. In a test, install a loopback `
-				.. `with Transport.install(...).`,
+			     case that can still reach here: netweave required somewhere `game` does not exist.
+
+			     ~~That was the one case.~~ Studio's Edit mode is the second since issue #15: `game`
+			     exists there and nothing is running, so "inside Roblox installs it" told the one
+			     reader who could see this message something false. ]]
+			`{operation} needs a transport, and none is installed. Requiring netweave in a running `
+				.. `game — Play, Run or a live server — installs it; in Studio's Edit mode, and `
+				.. `outside Roblox under lune or a plain Luau host, there are no remotes to install, `
+				.. `so a channel can be declared, its schema exercised and its handlers attached, and `
+				.. `nothing crosses the wire. In a test, install a loopback with `
+				.. `Transport.install(...).`,
 			3
 		)
 	end
