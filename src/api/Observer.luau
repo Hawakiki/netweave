@@ -143,6 +143,14 @@ local function NOOP() end
 local emitting = 0
 local tombstones = false
 
+--[[
+	Does: removes the `NOOP` tombstones from the observer list, keeping the others in registration
+	      order. Does nothing when there are none, or while `emit` is walking the list.
+	Effects: rewrites the module-level `observers` list in place, lowers `count` and clears the
+	         `tombstones` flag.
+	On error: none.
+	Requires: none. It checks the module-level `emitting` depth itself.
+]]
 local function compact()
 	if not tombstones or emitting > 0 then
 		return
@@ -241,6 +249,14 @@ function Observer.pace(channel: string)
 	paced[channel] = (paced[channel] or 0) + 1
 end
 
+--[[
+	Does: counts one refusal and its bytes against a channel and stage, for `Observer.diagnostics`.
+	Effects: writes the module-level `tallies` and adds one to `total`. Allocates a table the first
+	         time a channel is seen and another the first time a stage is seen on it, and nothing
+	         after that.
+	On error: none.
+	Requires: none.
+]]
 local function tally(channel: string, stage: Stage, bytes: number)
 	local byStage = tallies[channel]
 
@@ -262,6 +278,19 @@ local function tally(channel: string, stage: Stage, bytes: number)
 	total += 1
 end
 
+--[[
+	Does: writes one refusal to the console sink, unless the stage's severity is "off" or this
+	      channel and stage have already printed `repeatsPerDiagnostic` times. The last line allowed
+	      says that the rest are suppressed; at "error" the line carries a traceback.
+	Effects: adds one to the module-level `seen` count for this channel and stage, and calls the
+	         module-level `sink` (`warn` unless a test replaced it). Builds the suppression key on
+	         every call that is not "off", and the line only when it prints. Reads two values from
+	         `Config` on every call — the stage's severity and the `repeatsPerDiagnostic` limit — so
+	         `nw.configure` takes effect on the next refusal.
+	On error: never raises on its own, at any severity: "error" changes the output and nothing else.
+	          A replaced `sink` that raises is not caught.
+	Requires: `stage` is a rule name in `Config`; an unknown one reads as "off" and prints nothing.
+]]
 local function announce(channel: string, stage: Stage, reason: string, player: Player?)
 	local level = Config.severityOf(stage)
 
@@ -363,6 +392,14 @@ end
 	@private
 
 	Fills the shared record and hands it to every observer. Called by the transport, not by games.
+
+	:::caution
+	It never raises on wire data, and it is not free of effects: it overwrites the one shared
+	[Observer.Rejection] record, counts the refusal for [Observer.diagnostics], runs every observer —
+	game code — and then writes to the console sink, subject to the stage's severity and the
+	`repeatsPerDiagnostic` limit, both read from `Config` on each call. An observer that raises is
+	caught and its error is discarded: nothing reports it.
+	:::
 ]=]
 function Observer.emit(channel: string, player: Player?, stage: Stage, reason: string, bytes: number)
 	record.channel = channel
@@ -500,6 +537,12 @@ end
 	@private
 
 	Drops every observer. Exists for tests; a game has no reason to call it.
+
+	:::caution
+	It clears more than the observers: the refusal counters and their `since`, the paced counts, the
+	repeat suppression (so every channel and stage prints again), and a sink set with
+	[Observer.setSink].
+	:::
 ]=]
 function Observer.reset()
 	table.clear(observers)

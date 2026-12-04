@@ -188,6 +188,11 @@ local VERDICT: Verdict = {
 
 	Passing a value is how a policy becomes a *narrowing* step rather than only a gate: clamp a
 	number, resolve an id to the object it names, drop a field the caller must not set.
+
+	:::caution
+	It returns the one shared [Policy.Verdict] record after overwriting it, so an earlier verdict
+	still held is now this one.
+	:::
 ]=]
 function Policy.allow(value: any?): Verdict
 	VERDICT.ok = true
@@ -213,6 +218,11 @@ end
 	The reason is developer-facing telemetry, not a message for the player. It is never sent back
 	over the wire — telling a client *why* it was refused is how an attacker maps your checks.
 	:::
+
+	:::caution
+	It returns the one shared [Policy.Verdict] record after overwriting it, so an earlier verdict
+	still held is now this one. `reason` is not checked: what is passed is what is reported.
+	:::
 ]=]
 function Policy.deny(reason: string): Verdict
 	VERDICT.ok = false
@@ -222,6 +232,14 @@ function Policy.deny(reason: string): Verdict
 end
 
 --[[
+	Does: calls a policy's factory with `config` and returns what it built: the per-request check,
+	      and a list holding the server stage if the factory returned one, empty if it did not.
+	Effects: runs the factory, which is game code. Nothing of netweave's is written.
+	On error: raises at level 3 when the factory's first return is not a function, or its second is
+	          neither nil nor a function. Whatever the factory itself raises goes through
+	          unchanged. Game source, never wire data.
+	Requires: `factory` is a function, and `config` a table: both callers check before calling.
+
 	Runs a factory and checks the shape of what came back. Shared by the bare form and the
 	configured one, so the two cannot drift on what a second return means.
 ]]
@@ -249,6 +267,18 @@ local function build<T>(factory: Factory<T>, config: any): (Check<T>, { Stage })
 	return check, if stage then { stage } else {}
 end
 
+--[[
+	Does: builds the value a game holds as a policy: a table carrying the check as `__nwCheck` and
+	      the stages as `__nwStages`, with a metatable that makes it callable. Calling it with a
+	      table of options runs `factory` again and returns a new policy configured with them.
+	      `factory` nil is a composition from `Policy.all`, which cannot be configured.
+	Effects: none at build beyond the two tables. The table returned is not frozen, and it keeps
+	         `stages` by reference. A call runs the factory, which is game code.
+	On error: none at build. The call raises at level 2, which is the line that called the policy:
+	          when there is no factory, and when the argument is neither nil nor a table. It also
+	          raises whatever `build` raises.
+	Requires: `check` is a function, and `stages` a list of functions.
+]]
 local function callable<T>(check: Check<T>, factory: Factory<T>?, stages: { Stage }): Policy<T>
 	local self = { __nwCheck = check, __nwStages = stages }
 
@@ -331,6 +361,15 @@ end
 	recycled the moment it returns; since `PLAN-M5` a yield across another packet of the same player
 	is reported at `authorize`.
 	:::
+
+	:::caution
+	`factory` is called here, once, with an empty table, before this returns — and once more for each
+	reconfiguration. What it raises is raised from this call.
+	:::
+
+	@error "nw.policy takes a factory that returns the per-request check, got ..." -- `factory` is not a function
+	@error "a policy factory returns the per-request function, and this one returned ..." -- the factory's first return is not a function
+	@error "a policy factory's second return is its server stage ..." -- the factory's second return is neither nil nor a function
 ]=]
 function Policy.policy<T>(factory: Factory<T>): Policy<T>
 	if type(factory) ~= "function" then
@@ -373,6 +412,10 @@ end
 	character, then a part, then subtracts two vectors. Under a flood that difference is the whole
 	cost of the channel.
 	:::
+
+	@error "nw.all composes policies and was given none ..." -- called with no arguments
+	@error "nw.all takes policies; argument ... is a ..." -- an argument that did not come from `nw.policy` or `nw.all`
+	@error "this policy takes no configuration ..." -- the result was called; raised by that call, not by `nw.all`
 ]=]
 function Policy.all<T>(...: Configured<T>): Configured<T>
 	local count = select("#", ...)
@@ -415,6 +458,18 @@ function Policy.all<T>(...: Configured<T>): Configured<T>
 		end
 	end
 
+	--[[
+		Does: the per-request check of the composition. Runs the members' checks in order, handing
+		      each the value the one before it allowed, and stops at the first denial. Returns a
+		      denial with that member's reason ("denied" if it gave none), or an allow carrying the
+		      last value.
+		Effects: runs every member up to the first denial, each of which is game code, and overwrites
+		         the shared verdict record through `Policy.allow` or `Policy.deny`. Allocates nothing.
+		On error: a denial is the verdict returned. What a member raises goes through unchanged, to
+		          the transport that called the check.
+		Requires: each member returns the verdict from `nw.allow` or `nw.deny`. It is read before the
+		          next member runs, because that member overwrites it.
+	]]
 	local function composed(ctx: Context.Ctx, payload: T): Verdict
 		local current: any = payload
 

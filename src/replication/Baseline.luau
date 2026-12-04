@@ -156,14 +156,30 @@ function Baseline.new(bounded: boolean?): Baseline
 	     `held` minus the limit, which they can read at any time. ]]
 	local announced: { [any]: { [any]: boolean } } = {}
 
-	--[[ Back under the line, so the next crossing is worth saying again. Called from every path that
-	     releases one — a subject dropped, a channel given up on, a player gone. ]]
+	--[[
+		Does: lets the over-limit report be made again for one client, once that client holds fewer
+		      baselines than the limit.
+		Effects: may clear `announced[key]`, which is that client's "already told" marks for every
+		         channel. Reads the `baselinesPerClient` limit from `Config` at the call, so a value
+		         changed by `nw.configure` is the one compared.
+		On error: none.
+		Requires: `key` from `keyOf`.
+
+		Back under the line, so the next crossing is worth saying again. Called from every path that
+		releases one — a subject dropped, a channel given up on, a player gone.
+	]]
 	local function rearm(key: any)
 		if announced[key] and counts[key] and counts[key] < Settings.limitOf("baselinesPerClient") then
 			announced[key] = nil
 		end
 	end
 
+	--[[
+		Does: returns one client's table of channels, making it the first time the client is seen.
+		Effects: on first use, writes `records[key]` and sets `counts[key]` to 0.
+		On error: none.
+		Requires: `key` from `keyOf`.
+	]]
 	local function channelsOf(key: any): Channels
 		local channels = records[key]
 
@@ -188,6 +204,20 @@ function Baseline.new(bounded: boolean?): Baseline
 			return if subjects then subjects[subject] else nil
 		end,
 
+		--[[
+			Does: records `value` as what this client holds for one subject on one channel, and
+			      answers whether it was recorded. Replacing a record, a `STALE` one included, always
+			      succeeds. A new record is refused, with false, when this store is bounded and the
+			      client already holds `baselinesPerClient` records across all its channels.
+			Effects: writes the record and the client's count, creating the client's and the channel's
+			         tables on first use. Holds `value` by reference: the caller must not write to it
+			         afterwards. On a refusal, calls `Observer.emit` at stage `replicate`, once per
+			         client per channel until `rearm` clears the mark. Reads the `baselinesPerClient`
+			         limit from `Config` on every new record, so `nw.configure` binds from the next one.
+			On error: a refusal is the value false. Never raises.
+			Requires: `channel.qualified` is a string (read only on a refusal). `who` nil means the
+			          server, as seen from a client.
+		]]
 		keep = function(who: any, channel: any, subject: any, value: any): boolean
 			local key = keyOf(who)
 			local channels = channelsOf(key)
@@ -254,6 +284,13 @@ function Baseline.new(bounded: boolean?): Baseline
 			return true
 		end,
 
+		--[[
+			Does: forgets what this client holds for one subject on one channel. Does nothing when
+			      there is no record.
+			Effects: clears the record, lowers the client's count by one and calls `rearm`.
+			On error: none.
+			Requires: none.
+		]]
 		drop = function(who: any, channel: any, subject: any)
 			local key = keyOf(who)
 			local channels = records[key]
@@ -273,11 +310,19 @@ function Baseline.new(bounded: boolean?): Baseline
 			rearm(key)
 		end,
 
-		--[[ Everything this client had on this channel, gone. ~~The next tick therefore sends
-		     snapshots, which is the resnapshot path D-2's break detector and D-4's audience entry
-		     both end in — one mechanism, reached three ways.~~ That is what a **client** does to its
-		     own record when it gives a channel up. The server answering it calls `stale` below
-		     instead: the tick still sends snapshots, and still knows what to take away. ]]
+		--[[
+			Does: forgets every subject this client holds on one channel.
+			Effects: removes the channel's table from the client's record, lowers the client's count
+			         by the number of records it held, and calls `rearm`.
+			On error: none.
+			Requires: none.
+
+			Everything this client had on this channel, gone. ~~The next tick therefore sends
+			snapshots, which is the resnapshot path D-2's break detector and D-4's audience entry
+			both end in — one mechanism, reached three ways.~~ That is what a **client** does to its
+			own record when it gives a channel up. The server answering it calls `stale` below
+			instead: the tick still sends snapshots, and still knows what to take away.
+		]]
 		desync = function(who: any, channel: any)
 			local key = keyOf(who)
 			local channels = records[key]
@@ -303,10 +348,19 @@ function Baseline.new(bounded: boolean?): Baseline
 			rearm(key)
 		end,
 
-		--[[ This client asked for the channel again. Every subject it holds stays held and answers
-		     `STALE`, so the next tick writes each one whole and the removal passes still find the
-		     ones to take away. Nothing is released, so there is nothing to count or re-arm; a
-		     subject already stale is assigned the same value again. ]]
+		--[[
+			Does: marks every subject this client holds on one channel as held but unusable as a
+			      baseline, so `of` answers `STALE` for each.
+			Effects: replaces each record's value with the shared `STALE` table. The count, the
+			         "already told" marks and the set of subjects are unchanged.
+			On error: none.
+			Requires: none. Meant for the server's store: a client's own never holds `STALE`.
+
+			This client asked for the channel again. Every subject it holds stays held and answers
+			`STALE`, so the next tick writes each one whole and the removal passes still find the
+			ones to take away. Nothing is released, so there is nothing to count or re-arm; a
+			subject already stale is assigned the same value again.
+		]]
 		stale = function(who: any, channel: any)
 			local channels = records[keyOf(who)]
 			local subjects = if channels then channels[channel] else nil
@@ -320,9 +374,17 @@ function Baseline.new(bounded: boolean?): Baseline
 			end
 		end,
 
-		--[[ They left. Tested the way `PLAN-M3` tested the queue drop, because it is the same
-		     defect waiting in a different table: state that outlives the connection that justified
-		     it. ]]
+		--[[
+			Does: forgets one client entirely.
+			Effects: clears that client's records on every channel, its count and its "already told"
+			         marks.
+			On error: none.
+			Requires: none.
+
+			They left. Tested the way `PLAN-M3` tested the queue drop, because it is the same
+			defect waiting in a different table: state that outlives the connection that justified
+			it.
+		]]
 		forget = function(who: any)
 			local key = keyOf(who)
 			records[key] = nil
@@ -334,10 +396,19 @@ function Baseline.new(bounded: boolean?): Baseline
 			return counts[keyOf(who)] or 0
 		end,
 
-		--[[ A callback rather than the table, because the table is the record. The one caller is
-		     `Inbound.drain`, which on a client treats these baselines as the queue for a listener
-		     attached late (PLAN-M4-BUG D-3); it fills a list inside the visit and dispatches after,
-		     so nothing here is mutated mid-walk. ]]
+		--[[
+			Does: calls `visit(subject, value)` once for every subject this client holds on one
+			      channel, in no particular order. The value is the record itself, not a copy.
+			Effects: none of its own.
+			On error: whatever `visit` raises is raised to the caller, with the walk abandoned.
+			Requires: `visit` must not `keep` a new subject on this channel for this client while the
+			          walk runs, because the walk is over the live table.
+
+			A callback rather than the table, because the table is the record. The one caller is
+			`Inbound.drain`, which on a client treats these baselines as the queue for a listener
+			attached late (PLAN-M4-BUG D-3); it fills a list inside the visit and dispatches after,
+			so nothing here is mutated mid-walk.
+		]]
 		each = function(who: any, channel: any, visit: (any, any) -> ())
 			local channels = records[keyOf(who)]
 			local subjects = if channels then channels[channel] else nil

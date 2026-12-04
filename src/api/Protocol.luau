@@ -119,6 +119,15 @@ local ATTRIBUTES: { string } = {
 }
 table.freeze(ATTRIBUTES)
 
+--[[
+	Does: writes one lowered node as text, and every node under it: its kind, each of `ATTRIBUTES`
+	      that is set, its literal and default with their types, then its children in wire order.
+	      Two nodes that would read different bytes, or accept different values, give different
+	      text.
+	Effects: appends strings to `out`. Reads the node and changes nothing on it.
+	On error: none.
+	Requires: `node` from `Ir.lower` or `Ir.patch`.
+]]
 local function describe(node: Ir.Node, out: { string })
 	table.insert(out, node.kind)
 	table.insert(out, "(")
@@ -211,6 +220,14 @@ local function describe(node: Ir.Node, out: { string })
 	table.insert(out, ")")
 end
 
+--[[
+	Does: writes one layout of a channel as one line: the label, the layout's framing, fixed size,
+	      maximum size and Instance count, then its node tree through `describe`. A nil layout — a
+	      class that has no such schema — writes nothing.
+	Effects: appends strings to `out`, ending with a newline.
+	On error: none.
+	Requires: none.
+]]
 local function describeLayout(label: string, layout: Ir.Layout?, out: { string })
 	if not layout then
 		return
@@ -236,6 +253,11 @@ end
 
 	Exposed because a hash that differs tells you nothing about *why*. Two peers can print their
 	signatures and diff them, and the line that differs is the declaration that differs.
+
+	:::caution
+	`channel` has to be a record a namespace has already named: before `nw.namespace` its
+	`qualified` is `""`, and the signature starts with an empty name. Nothing here checks.
+	:::
 ]=]
 function Protocol.signatureOf(channel: any): string
 	local out: { string } = {}
@@ -320,6 +342,12 @@ end
 	@param names { string } -- qualified names, already sorted into id order
 	@param byName { [string]: any }
 	@return Protocol
+
+	:::caution
+	It keeps `names` and **freezes the caller's table**: that list becomes the `names` of the result.
+	Every name has to have its channel in `byName`; one that does not raises the VM's index error,
+	which is a programmer error. The order of `names` is trusted, not checked.
+	:::
 ]=]
 function Protocol.digest(names: { string }, byName: { [string]: any }): Protocol
 	--[[
@@ -341,6 +369,14 @@ function Protocol.digest(names: { string }, byName: { [string]: any }): Protocol
 	local current: string? = nil
 	local parts: { string } = {}
 
+	--[[
+		Does: ends the namespace group being collected: hashes the signatures gathered in `parts` and
+		      records the hash under the name in `current`. Does nothing before the first group.
+		Effects: appends one entry to `namespaces`. It does not clear `parts` or `current`; the loop
+		         below replaces both.
+		On error: none.
+		Requires: called from this function's loop, and once more after it.
+	]]
 	local function close()
 		if current ~= nil then
 			--[[ The list is frozen below; the entries are not, because `table.freeze` gives them a
@@ -400,6 +436,12 @@ end
 
 	:::note
 	Where a list repeats a name, the first entry is the one compared.
+	:::
+
+	:::caution
+	`theirs` is wire data and this does not raise on it, provided each entry is a `name` string and a
+	`hash` number, which is what `Batch.readDigest` hands over. It changes neither list, and builds
+	one string, only when there is a difference to name.
 	:::
 ]=]
 function Protocol.difference(mine: { NamespaceDigest }, theirs: { NamespaceDigest }): string?
@@ -547,6 +589,19 @@ function Protocol.new(config: Config): Agreement
 	end
 
 	return {
+		--[[
+			Does: judges a peer's hello. `hash` is the protocol hash the peer sent and `who` the peer
+			      (nil for the server, on a client). A hash equal to this peer's lifts any refusal.
+			      A different one refuses the peer and returns the reason, once: a peer already
+			      refused gets nil, and so does one that agrees.
+			Effects: writes or clears the peer's entry in `refusals` and `named`. On the first
+			         mismatch from a peer, on a server, calls `config.announce(who)`, which puts this
+			         peer's own hello in the outgoing batch. Calls `config.hash()` every time; the
+			         driver's reads `Namespace.protocol()`, which seals the protocol if nothing has.
+			On error: never raises on wire data. `hash` is wire data and is only compared and
+			          formatted; the refusal is the string returned, for the caller to report.
+			Requires: `hash` is a number, which the hello's decoder guarantees.
+		]]
 		greet = function(who: any?, hash: number): string?
 			local mine = ours()
 			local key = keyOf(who)
@@ -607,6 +662,13 @@ function Protocol.new(config: Config): Agreement
 			return refusals[keyOf(who)] == nil
 		end,
 
+		--[[
+			Does: drops everything recorded about one peer, for when a player leaves.
+			Effects: clears that peer's entry in `refusals` and `named`.
+			On error: none for a player. `who` nil raises the VM's "table index is nil": unlike the
+			          other methods this one does not map nil to the server.
+			Requires: `who` is not nil. The one caller is the server's `PlayerRemoving`.
+		]]
 		forget = function(who: any)
 			refusals[who] = nil
 			named[who] = nil
@@ -617,6 +679,19 @@ function Protocol.new(config: Config): Agreement
 			return refusals[key] ~= nil and not named[key]
 		end,
 
+		--[[
+			Does: takes a refused peer's per-namespace digest and, if it shows where the two differ,
+			      rewrites that peer's refusal to name the namespace and returns the new reason.
+			      Returns nil when the peer is not refused, was already named, this side has no
+			      `config.namespaces`, or no difference is found.
+			Effects: marks the peer in `named` before comparing, so only the first digest from a
+			         refused peer is ever looked at; may replace the peer's entry in `refusals`.
+			         Calls `config.namespaces()`.
+			On error: never raises on wire data. `theirs` is wire data, read through
+			          `Protocol.difference`.
+			Requires: `theirs` as `Batch.readDigest` decodes it. The caller asks `wants` first so
+			          that a digest nobody needs is not decoded at all.
+		]]
 		digest = function(who: any?, theirs: { NamespaceDigest }): string?
 			local key = keyOf(who)
 

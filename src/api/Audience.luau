@@ -98,6 +98,8 @@ Audience.owner = table.freeze({
 	the radius still receives the data. It narrows what an attacker can see to what they could
 	plausibly see anyway.
 	:::
+
+	@error "nw.audience.nearby takes a radius in studs, got ..." -- `studs` is not a number, or is NaN, zero, negative or infinite
 ]=]
 function Audience.nearby(studs: number): Audience<"subset">
 	if type(studs) ~= "number" or studs ~= studs or studs <= 0 or studs == math.huge then
@@ -135,6 +137,13 @@ end
 	Returning every player here is not the same as `everyone`: it does not unlock `broadcast`, and
 	it should not, because the type system cannot check that the list is complete.
 	:::
+
+	:::caution
+	`chooser` is game code that the transport calls later, on the send path: once per publish, and
+	on a replicated channel once per subject per tick. What it returns is not checked here.
+	:::
+
+	@error "nw.audience.select takes a function from the subject to a list of players, got ..." -- `chooser` is not a function
 ]=]
 function Audience.select(chooser: (subject: any) -> { Player }): Audience<"subset">
 	if type(chooser) ~= "function" then

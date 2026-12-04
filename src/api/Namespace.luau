@@ -63,6 +63,14 @@ local namespaces: { [string]: Namespace } = {}
 local order: { string } = {}
 local sealed = false
 
+--[[
+	Does: refuses a namespace name that cannot be one: not a string, empty, holding a dot, or
+	      already declared. Returns nothing when the name is usable.
+	Effects: none. Reads the module-level `namespaces` table.
+	On error: raises at level 3 with the fix in the message. The name is the game's own argument
+	          to `nw.namespace`, never wire data.
+	Requires: called directly from `Namespace.declare`, which is what level 3 is counted from.
+]]
 local function checkName(name: string)
 	if type(name) ~= "string" or name == "" then
 		error(
@@ -121,6 +129,25 @@ end
 	This cannot be fixed by deferring the seal: decoding an inbound packet needs the id numbering,
 	and the numbering needs every declaration. See `docs/WIRE-FORMAT.md` §3.
 	:::
+
+	:::caution
+	It writes onto the channel records it is given: each one's `key` and `qualified` name, which is
+	what makes a record belong to one namespace for good. It keeps a frozen copy of `channels`, not
+	the caller's table, and registers the namespace in this module's tables until [Namespace.reset].
+	A call that raises on one channel has already named the channels walked before it, and has
+	registered nothing.
+	:::
+
+	@error "nw.namespace takes the name first and the channels second, got ..." -- `name` is not a string, or is empty
+	@error "the namespace name ... contains a dot ..." -- `name` holds a `.`
+	@error "the namespace ... is already declared ..." -- a second namespace with the same name
+	@error "nw.namespace needs a table of channels, got ..." -- `channels` is not a table
+	@error "the namespace ... is declared in ..., which the client cannot require ..." -- `source` starts with `ServerScriptService.` or `ServerStorage.`
+	@error "the namespace ... was declared after the protocol was sealed ..." -- [Namespace.seal] has already run, by a call or by the first packet
+	@error "... has a non-string channel key ..." -- `channels` was written as an array
+	@error "... is not a channel ..." -- a field that was not made by one of the channel constructors
+	@error "... is already declared as ..." -- a channel record that already belongs to a namespace
+	@error "the namespace ... declares no channels ..." -- `channels` is empty
 ]=]
 function Namespace.declare(name: string, channels: { [string]: any }, source: string?): Namespace
 	checkName(name)
@@ -290,6 +317,13 @@ local replicated: { any } = NONE
 
 	Ids are `1..n` over all qualified names in the program, sorted. **Id 0 is reserved** for
 	control traffic — the schema handshake, and whatever v2 needs.
+
+	:::caution
+	The first call writes `id` onto every declared channel record, fills the id table the receive
+	path resolves through and the frozen list of `replicate` channels, and from then on
+	[Namespace.declare] raises. Every later call returns the same frozen [Protocol] and changes
+	nothing. It does not run the policies' server stages; [Namespace.runStages] does.
+	:::
 ]=]
 function Namespace.seal(): Protocol
 	local existing = protocol
@@ -450,6 +484,15 @@ local stagesRan = false
 	A stage that raises or yields is a startup error and is raised as one, with the channel named:
 	a check that ran before its stage did would be a policy deciding on nothing, and a seal parked
 	on a yield would be a server that never opens (`PLAN-M5` D-5).
+
+	:::caution
+	Each stage is game code, run on a coroutine of its own. A stage that yields is left suspended
+	and never resumed. After a raise the stages that had not run yet never run: the call is marked
+	done before the first one starts, so the next call returns at once.
+	:::
+
+	@error "the server stage of a policy on ... raised: ..." -- a stage raised; level 0, so no position is added
+	@error "the server stage of a policy on ... yielded ..." -- a stage did not finish synchronously
 ]=]
 function Namespace.runStages()
 	if stagesRan then
@@ -531,6 +574,12 @@ end
 
 	Forgets every namespace. Exists so one test file can declare a namespace and the next can too;
 	a game that calls this has renumbered every channel out from under its peer.
+
+	:::caution
+	It clears this module's tables and nothing on the channel records: a record declared before the
+	reset keeps its `qualified` name, `key` and `id`, so it cannot be declared again and a new one
+	has to be built. It also lets [Namespace.runStages] run again.
+	:::
 ]=]
 function Namespace.reset()
 	table.clear(namespaces)

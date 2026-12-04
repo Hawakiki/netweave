@@ -240,6 +240,15 @@ export type Described = {
 	silencing one costs visibility and nothing else. A future rule that *does* gate something
 
 --[[
+	Does: checks the argument of `nw.configure` where the call is written. It runs inside the
+	      analyzer, not in the game: `spec` is the type of the table passed and `snapshot` the type
+	      to answer with. It refuses a setting, rule or limit name that does not exist, and a value
+	      of the wrong kind, and otherwise returns a copy of `snapshot` as the call's result type.
+	Effects: none at run time. Nothing here exists in a running game.
+	On error: raises, which the analyzer prints verbatim as a type error on the `nw.configure` line.
+	          The same mistakes are refused again at run time by `Config.configure`.
+	Requires: none.
+
 	Width subtyping accepts extra properties, so `Settings` listing only the fields that exist
 	forbids nothing: `{ rules = { handlers = "warn" } }` type-checks against a type with no
 	`handlers`, and the author reads that as "configured" while the default quietly stays in force.
@@ -291,8 +300,16 @@ export type function CheckedSettings(spec, snapshot)
 		resyncTicks = true,
 	}
 
-	--[[ Annotated `any` throughout: inside a type function the values are the analyzer's own type
-	     objects, and letting it infer them produces a cyclic type it then cannot print. ]]
+	--[[
+		Does: raises the "no such setting, rule or limit" type error for `name`, listing the names
+		      in `allowed` in alphabetical order. Never returns.
+		Effects: none.
+		On error: always raises; the analyzer shows the message at the `nw.configure` call.
+		Requires: inside the type function. `allowed` is a set keyed by name.
+
+		Annotated `any` throughout: inside a type function the values are the analyzer's own type
+		objects, and letting it infer them produces a cyclic type it then cannot print.
+	]]
 	local function refuse(field: any, name: any, allowed: any)
 		local names = {}
 
@@ -305,6 +322,13 @@ export type function CheckedSettings(spec, snapshot)
 		error(`nw.configure: no such {field} \`{name}\`. Known {field}s: {table.concat(names, ", ")}`)
 	end
 
+	--[[
+		Does: checks that every property name of the table type `container` is in `allowed`.
+		Effects: none.
+		On error: raises through `refuse` on the first name that is not; a type error at the call.
+		Requires: inside the type function. `container` is a table type whose keys are string
+		          singletons.
+	]]
 	local function reject(container: any, field: any, allowed: any)
 		for key in container:properties() do
 			local name: any = (key :: any):value()
@@ -384,6 +408,13 @@ export type function CheckedSettings(spec, snapshot)
 	end
 
 	--[[
+		Does: strips `nil` from a union type and returns what is left: the type an optional field
+		      would have if it were required. A type that is not a union, or no type at all, comes
+		      back as it is; a union of nothing but `nil` comes back as nil.
+		Effects: none.
+		On error: none.
+		Requires: inside the type function, where `types` exists.
+
 		**Every field this function reads is declared optional, so every field it reads is a union.**
 
 		`Settings.rules` is `Rules?`, `Limits.queueCapacity` is `number?`, `contextGuard` is
@@ -418,6 +449,14 @@ export type function CheckedSettings(spec, snapshot)
 		return rest
 	end
 
+	--[[
+		Does: checks every property of the table type `container` with the predicate `ok`, after
+		      `present` has stripped `nil` from it. A property that is only `nil` is passed over.
+		Effects: none.
+		On error: raises "`<name>` takes <expected>, got <what it is>" on the first property `ok`
+		          refuses; a type error at the call.
+		Requires: inside the type function, after `reject` has passed the same `container`.
+	]]
 	local function values(container: any, field: any, ok: any, expected: any)
 		for key, property in container:properties() do
 			local value: any = present(property.read)
@@ -431,6 +470,14 @@ export type function CheckedSettings(spec, snapshot)
 
 	reject(settings, "setting", sections)
 
+	--[[
+		Does: checks one section of the settings, `rules` or `limits`: that it is a table, that every
+		      name in it is in `allowed`, and that every value passes `ok`. A section left out passes.
+		Effects: none. Reads `settings`, the copy of the argument's type made at the top.
+		On error: raises "`<name>` takes a table of <field>s" for a section that is not a table, and
+		          whatever `reject` and `values` raise; each a type error at the call.
+		Requires: inside the type function.
+	]]
 	local function section(name: any, field: any, allowed: any, ok: any, expected: any)
 		local declared: any = present(settings:readproperty(types.singleton(name)))
 
@@ -609,6 +656,15 @@ local severity: { [string]: Severity } = {}
 local limit: { [string]: number } = {}
 local contextGuard: boolean? = nil
 
+--[[
+	Does: puts every rule's severity and every limit back to its default, and `contextGuard` back
+	      to nil.
+	Effects: overwrites the module-level `severity` and `limit` tables in place and the
+	         module-level `contextGuard`. Every reader — `severityOf`, `raises`, `limitOf`,
+	         `contextGuard` — sees the defaults from its next call.
+	On error: none.
+	Requires: none. Runs once when this module loads, and again from `Config.reset`.
+]]
 local function restoreDefaults()
 	for name, rule in RULES do
 		severity[name] = rule.default
@@ -636,6 +692,13 @@ local function known(set: { [string]: any }): string
 end
 
 --[[
+	Does: raises the "no such setting, rule or limit" error for `name`, listing the names in `set`
+	      in alphabetical order. Never returns.
+	Effects: none.
+	On error: always raises, at level 3. The value is the game's own argument to `nw.configure`,
+	          never wire data.
+	Requires: called while `Config.configure` is running, before it has written anything.
+
 	An unknown key is an error rather than a shrug, and that is the one place this module is
 	stricter than ESLint. A misspelled rule in a linter costs a rule; a misspelled rule here reads
 	as "I configured this" while the default silently stays in force, and the author finds out from
@@ -645,6 +708,15 @@ local function reject(field: string, name: string, set: { [string]: any }): neve
 	error(`nw.configure: no such {field} \`{name}\`. Known {field}s: {known(set)}`, 3)
 end
 
+--[[
+	Does: checks one entry of `settings.rules` and returns its value unchanged: `name` has to be a
+	      rule, `value` one of "off", "warn" and "error", and not below the rule's `floor`.
+	Effects: none. It does not write the `severity` table; `Config.configure` does, once every
+	         entry has passed.
+	On error: raises at level 3, naming the rule and what was given: no such rule (through
+	          `reject`), not a severity, or below the floor. Game source, never wire data.
+	Requires: called directly from `Config.configure`, which is what level 3 is counted from.
+]]
 local function readSeverity(name: string, value: any): Severity
 	local rule = RULES[name]
 
@@ -668,6 +740,15 @@ local function readSeverity(name: string, value: any): Severity
 	return value
 end
 
+--[[
+	Does: checks one entry of `settings.limits` and returns its value unchanged: `name` has to be a
+	      limit, and `value` a whole number inside that limit's `min` and `max`.
+	Effects: none. It does not write the `limit` table; `Config.configure` does, once every entry
+	         has passed.
+	On error: raises at level 3, naming the limit and what was given: no such limit (through
+	          `reject`), not a whole number, or out of range. Game source, never wire data.
+	Requires: called directly from `Config.configure`, which is what level 3 is counted from.
+]]
 local function readLimit(name: string, value: any): number
 	local bounds = LIMITS[name]
 
@@ -707,6 +788,22 @@ end
 	the number this function reports and not that queue. Configuring first makes all of them behave
 	alike.
 	:::
+
+	:::caution
+	It writes module-level state that every part of netweave reads afterwards, on both the send and
+	the receive path. A call that raises has written nothing: every value is checked before the
+	first is applied.
+	:::
+
+	@error "nw.configure takes a table of settings, got ..." -- `settings` is not a table
+	@error "nw.configure: no such setting ..." -- a key other than `rules`, `limits` and `contextGuard`
+	@error "nw.configure: `rules` is a table of rule names, got ..." -- `rules` is not a table; the same for `limits`
+	@error "nw.configure: no such rule ..." -- a rule name that does not exist; the same for a limit
+	@error "nw.configure: rule ... takes \"off\", \"warn\" or \"error\", got ..." -- a severity that is not one of the three
+	@error "nw.configure: rule ... cannot go below ..." -- a severity under the rule's floor
+	@error "nw.configure: limit ... takes a whole number, got ..." -- a limit that is not an integer
+	@error "nw.configure: limit ... is ..., outside ..." -- a limit outside its range
+	@error "nw.configure: `contextGuard` is a boolean, got ..." -- `contextGuard` is neither a boolean nor nil
 ]=]
 function Config.configure(settings: Settings)
 	if type(settings) ~= "table" then
@@ -775,6 +872,11 @@ end
 
 	One table index. Called on the rejection path, which is cold by construction — the hot path is
 	the packet that was not refused.
+
+	:::caution
+	Read live: `nw.configure` can change the answer between two calls. A name that is not a rule
+	answers `"off"`, not an error.
+	:::
 ]=]
 function Config.severityOf(rule: string): Severity
 	return severity[rule] or "off"
@@ -790,6 +892,11 @@ end
 	Whether this rule at its current severity should raise. True only for a declaration rule set to
 	`"error"`; a wire rule answers false at every severity, which is G4 expressed as a function
 	rather than as a convention someone has to remember.
+
+	:::caution
+	Read live: the answer is for the severity at the moment of the call, so a declaration made
+	before `nw.configure` is judged by the default. A name that is not a rule answers false.
+	:::
 ]=]
 function Config.raises(rule: string): boolean
 	local entry = RULES[rule]
@@ -803,6 +910,12 @@ end
 	@param name string
 	@return number
 	@private
+
+	:::caution
+	Read live: `nw.configure` can change the answer between two calls, so a caller that needs one
+	value across a loop reads it once. A name that is not a limit answers nil, not an error, whatever
+	the return type says.
+	:::
 ]=]
 function Config.limitOf(name: string): number
 	return limit[name]

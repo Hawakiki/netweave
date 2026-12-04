@@ -54,6 +54,8 @@ local driver: Driver? = nil
 	@private
 
 	Attaches the transport. Called once, by M2.
+
+	@error "a transport is already installed ..." -- one is installed and [Transport.uninstall] was not called first
 ]=]
 function Transport.install(installed: Driver)
 	if driver ~= nil then
@@ -86,6 +88,8 @@ end
 	@param operation string -- what was attempted, for the message
 	@return Driver
 	@private
+
+	@error "<operation> needs a transport, and none is installed ..." -- nothing is installed: Edit mode, lune, or a test that has not installed one. Raised at level 3, so the caller of the function that asked is the one blamed
 ]=]
 function Transport.driver(operation: string): Driver
 	local installed = driver

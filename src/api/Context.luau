@@ -77,6 +77,16 @@ local GUARDED = detectStudio()
 local records: { [any]: Record } = {}
 
 --[[
+	Does: wraps a player's context record in a new proxy that is valid for one acquisition. Reads
+	      through the proxy return the record's fields; once the record's generation has moved
+	      (`Context.release`), every read raises instead.
+	Effects: allocates two tables, the proxy and its metatable. Captures the record's `generation`
+	         as it is at the call.
+	On error: none at build. The proxy raises "this ctx expired" on a read after its acquisition
+	          was released, and "a ctx is read-only" on any write, both at level 2: the game's line.
+	          That is game code misusing a `ctx`, never wire data.
+	Requires: called from `Context.acquire`, after the record's fields were refreshed.
+
 	One proxy per *acquisition*, not per player, and only in Studio.
 
 	A single proxy per player cannot work, and the first version of this file shipped that bug: the
@@ -132,6 +142,19 @@ local function guard(record: Record): Ctx
 end
 
 --[[
+	Does: returns the one context record a player has, building it the first time. The record's
+	      `live` table is what a handler reads as `ctx` in production: `player`, `channel` and `now`
+	      are plain fields, and `character` and `humanoid` are looked up on the first read of either
+	      and cached on the table.
+	Effects: on first use, stores the record in the module-level `records` table, keyed by the
+	         player, until `Context.forget`. A first read of `character` or `humanoid` reads
+	         `player.Character`, calls `FindFirstChildOfClass`, writes both keys with `rawset` and
+	         sets `record.looked`.
+	On error: none at build. A write to a key the `live` table does not hold raises "a ctx is
+	          read-only" at level 2; a key that exists (`player`, `channel`, `now`, and the two
+	          cached ones once read) can be written, and `Context.acquire` resets each per packet.
+	Requires: `player` answers `.Character`: a `Player`, or a test's stand-in.
+
 	**The character is looked up when something reads it, and not before.**
 
 	It used to be refreshed in `acquire`, which runs per packet — two property reads and a
@@ -221,6 +244,14 @@ end
 	@private
 
 	Refreshes this player's context and hands it out. Called by the transport per packet.
+
+	:::caution
+	Every call for one player overwrites the same record: `player`, `channel`, `now`, and the cached
+	`character` and `humanoid` are dropped. In production that record is what is returned, so a
+	`ctx` held from an earlier call now reads this packet's values. With the guard on it returns a
+	new proxy instead, two tables per call. The caller pairs it with [Context.release] when the
+	handler or policy returns. It creates the player's record on first use and never raises.
+	:::
 ]=]
 function Context.acquire(player: any, channel: string): Ctx
 	local record = recordFor(player)

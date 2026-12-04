@@ -108,6 +108,12 @@ export type Store = {
 	one that mutates in place pays the walk.~~ Both pay the same walk over the schema's keys: the tick
 	compares against its own snapshot, never against the game's table (M4 report finding 59).
 	:::
+
+	:::caution
+	`source` is not checked here and is held by reference. Something that is not a table raises
+	inside the first tick, where it is caught and reported at stage `replicate` once a frame, and the
+	channel replicates nothing.
+	:::
 ]=]
 function Store.of(source: { [any]: any }): Store
 	--[[ Rebuilt per call rather than cached, because a cached list would go stale exactly when a
@@ -160,6 +166,13 @@ end
 	atom's immutability buys is correctness: the tick's snapshot can never alias a table the game
 	then writes into.
 	:::
+
+	:::caution
+	`getter` is not checked here. It is called once a tick for the list of subjects and once more
+	for every subject read, so it has to be cheap. If it raises, or returns something that is not a
+	table, the tick catches the raise, reports it at stage `replicate`, and the channel loses that
+	frame.
+	:::
 ]=]
 function Store.charm(getter: () -> { [any]: any }): Store
 	local function subjects(): { any }
@@ -203,6 +216,11 @@ end
 	That polling is also the win. Six mutations to one replica in one frame are six RemoteEvent
 	calls per player under ReplicaService and one batched patch under netweave, because the tick
 	sees the state after all six rather than each of them in turn.
+	:::
+
+	:::caution
+	`replicas` is not checked here and is held by reference. An entry with no `Data` reads as nil,
+	which the tick treats as a subject that is gone.
 	:::
 ]=]
 function Store.replica(replicas: { [any]: { Data: any } }): Store

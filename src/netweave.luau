@@ -66,6 +66,15 @@ local Types = require("./types")
 local View = require("./api/View")
 
 --[[
+	Does: answers whether this require is inside a running game that has an endpoint to be: `game`
+	      is an Instance, `RunService:IsRunning()` is true, and this is a server or a client with a
+	      `LocalPlayer`. False under lune, in Studio's Edit mode, and while a playtest is paused.
+	Effects: none of its own. Its answer decides the one side effect of requiring this module: when
+	         true, the line below calls `Driver.install`, which builds the transport, connects it to
+	         the remotes and to `PostSimulation`, and on a client waits for the server's remotes.
+	On error: none.
+	Requires: none. It runs once, when the module loads.
+
 	Requiring netweave inside a running game installs the transport. There is nothing to configure
 	and no step to remember: a game that declared its channels correctly has already said
 	everything the transport needs, and an install call in every game would be a step to forget.
@@ -265,6 +274,15 @@ nw.diagnostics = Observer.diagnostics
 	because a warning is annoying removes the only notice a game gets that it is dropping traffic,
 	which is the failure `RESEARCH §3.7-K` documents in Warp and the reason these defaults are on.
 	:::
+
+	:::caution
+	It writes state the whole library reads afterwards, and one thing [Config.configure] does not: a
+	`contextGuard` that is set is pushed into `Context`, switching the expired-`ctx` check on or off
+	from the next packet. It returns the settings now in force, frozen. A call that raises has
+	applied nothing.
+	:::
+
+	@error "nw.configure ..." -- every refusal [Config.configure] lists: an unknown setting, rule or limit, a value of the wrong kind, a limit outside its range
 ]=]
 --[[ `S` alone, not `S & Config.Settings`. The intersection reads correctly and rejects every call:
      Luau binds `S` to the argument's own type and then wants the intersection to be exactly that,
@@ -324,6 +342,15 @@ nw.config = Config
 	The views are typed per channel class: a `command` has `listen` on the server and `send` on the
 	client, and neither has the other. `combat.server.fireWeapon:send(...)` is an analysis error,
 	not a runtime check — guarantee G6.
+
+	:::caution
+	It writes onto the channel records passed in — each one's `key` and `qualified` name — and
+	registers the namespace until the process ends. It reads the calling module's name with
+	`debug.info`, to refuse a declaration under `ServerScriptService` or `ServerStorage`. It has to
+	run before the protocol is sealed; [Namespace.declare] says what seals it.
+	:::
+
+	@error "nw.namespace ..." -- every refusal [Namespace.declare] lists: a name that is not a usable string, a second namespace of the same name, a server-only module, a declaration after the seal, a field that is not a channel, a channel already in a namespace, no channels at all
 ]=]
 function nw.namespace<D>(name: string, channels: D): View.Views<D>
 	--[[ Level 2 is the module calling `nw.namespace`: its full name on Roblox, a path under lune.
@@ -351,6 +378,11 @@ end
 	`unreliable`. Those are one side's policy, and a hash that moved when a server tuned a rate limit
 	would force a client redeploy for a server-side edit.
 	:::
+
+	:::caution
+	The first call seals the protocol if nothing has yet: every channel gets its id, and `nw.namespace`
+	raises from then on. The table returned is frozen, and it is the same one on every call.
+	:::
 ]=]
 nw.protocol = Namespace.protocol
 
@@ -371,6 +403,12 @@ nw.protocol = Namespace.protocol
 	A hash that differs tells you *that* two builds disagree and nothing about where. Print this on
 	both sides and diff it: the line that differs is the declaration that differs. That is the whole
 	affordance, and without it "the hashes do not match" is a dead end.
+
+	:::caution
+	It seals the protocol if nothing has yet, as [netweave.protocol] does, so `nw.namespace` raises
+	after it. The text is rebuilt on every call, with a search per channel, so it is for a console
+	and not for a loop.
+	:::
 ]=]
 nw.signature = function(): string
 	local protocol = Namespace.protocol()

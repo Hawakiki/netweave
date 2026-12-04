@@ -88,6 +88,19 @@ end
 -- -------------------------------------------------------------------------------------------
 
 --[[
+	Does: builds the equality test for one node of a state schema, recursing into optionals,
+	      structs, unions, arrays and maps. The closure it returns takes two values of that node's
+	      type, either of which may be nil, and answers whether the differ may treat them as
+	      unchanged: an absent optional equals its default, buffers compare by bytes, tables by the
+	      schema's own fields.
+	Effects: none, at build or in the closure — it reads both values and writes neither.
+	On error: the build raises nothing. The closure raises the VM's own error for a value of the
+	          wrong shape — a number where the schema says struct, array, map or buffer. That is game
+	          data from the store, never wire data: `buildDiffer` is the only caller.
+	Requires: `node` is the node under a presence bit of a patch tree (`Ir.patch`), so `inner`,
+	          `fields`, `branches`, `lookup`, `element` and `value` are set for the kinds that read
+	          them.
+
 	Whether two values of this node's type are the same.
 
 	Reference equality first, at every level. ~~That is how Charm's immutable atoms make their own
@@ -282,6 +295,16 @@ type Merger = (base: any, flags: Flags) -> (any, boolean)
 local buildDiffer, buildMerger
 
 --[[
+	Does: decides at build whether a nested struct has a value when its bit is clear and there is no
+	      baseline, and returns a maker for that value, or nil. The maker returns a new table
+	      holding each optional field's default and a blank table for each nested struct. Nil means
+	      some field below is required, so no such value exists.
+	Effects: none at build. The maker allocates one table per struct per call and keeps no reference
+	         to it.
+	On error: none. Nil is the answer "no blank value"; the merger then refuses with `NO_BASELINE`.
+	Requires: `node` is a struct node of a patch tree (`Ir.patch`), so every field's node is a
+	          presence bit with an `inner`.
+
 	What a nested struct is when **nothing below it moved and there is nothing to fall back on**, or
 	nil where there is no such value.
 
@@ -356,6 +379,25 @@ local function buildBlank(node: Node): (() -> any)?
 	end
 end
 
+--[[
+	Does: builds the walk that writes a change for one node of a patch tree. The closure it returns
+	      takes the recipient's baseline (`old`), the current value (`new`) and the flag
+	      accumulator. For each field that differs by `sameFor` it sets that field's presence bit in
+	      the accumulator and writes the new value to the outgoing buffer, in schema order, and it
+	      returns whether anything differed. A nested struct's bit is set only when something below
+	      it was written. `old` nil compares every field against nil.
+	Effects: the closure appends to the outgoing buffer, and to its Instance sidecar for a field that
+	         carries Instances, and sets bits in the `flags` table it is handed. It does not write
+	         the flag bytes; `commit` in `Delta.build` does.
+	On error: the closure raises on game data the schema refuses: the message of `Serdes`' writer for
+	          that field, or the VM's own for a value of the wrong shape. Never wire data — both
+	          values come from the tick. Bytes written before the raise stay in the buffer and bits
+	          stay in `flags`; the caller rolls back (`Outbound.change`).
+	Requires: `node` from `Ir.patch`, with its bits assigned. For the closure: an outgoing buffer
+	          loaded with no block open (the writers are `Serdes.nodeCodec`'s, which append past a
+	          block instead of filling it; `Batch.writeChange` discards any block first), and `flags`
+	          holding one number per chunk of the patch scope, zeroed.
+]]
 function buildDiffer(node: Node): Differ
 	if node.kind == "struct" then
 		local fields = node.fields :: { Field }
@@ -457,6 +499,22 @@ end
 ]]
 type Whole = (new: any, flags: Flags) -> ()
 
+--[[
+	Does: builds the walk that writes a whole value for one node of a patch tree: the change against
+	      nothing. The closure it returns takes the current value and the flag accumulator — no
+	      baseline, and it compares nothing. It sets every presence bit under the node, present or
+	      not, and writes every field to the outgoing buffer in schema order; an absent optional is
+	      written as "changed, and not there now". `path` is the dotted field path down to this
+	      node, used only in the refusal message, and nil at the root.
+	Effects: the closure appends to the outgoing buffer and its Instance sidecar, and sets bits in the
+	         `flags` table it is handed. It does not write the flag bytes; `commit` does.
+	On error: the closure raises `[netweave] field "<path>" is missing` for a required field that is
+	          nil, and the message of `Serdes`' writer for any other value the schema refuses. Game
+	          data only, never wire data. Bytes written before the raise stay in the buffer; the
+	          caller rolls back (`Outbound.change`).
+	Requires: as `buildDiffer`: `node` from `Ir.patch` with bits assigned; for the closure, an
+	          outgoing buffer loaded with no block open and a zeroed `flags`.
+]]
 local function buildWhole(node: Node, path: string?): Whole
 	if node.kind == "struct" then
 		local fields = node.fields :: { Field }
@@ -513,6 +571,25 @@ local function buildWhole(node: Node, path: string?): Whole
 	end
 end
 
+--[[
+	Does: builds the walk that reads a change for one node of a patch tree and folds it into a
+	      baseline. The closure it returns takes the baseline (`base`, nil for none) and the flag
+	      accumulator already filled from the packet. It reads from the incoming buffer the value of
+	      each field whose bit is set, keeps the baseline's value for each whose bit is clear, and
+	      returns the merged value and whether that is a new one. A struct is cloned on its first
+	      changed field and returned by reference when none changed, so `base` is never written to
+	      and the result shares every untouched subtree with it.
+	Effects: the closure moves the read cursor, and the Instance sidecar cursor, past the values it
+	         reads, and may set the `Buffer.reject` slot.
+	On error: never raises on wire data. A clear bit on a required field with no baseline sets the
+	          reject slot to `NO_BASELINE`; a value that is short or out of range sets it through
+	          `Serdes`' reader. The closure still returns in both cases and what it returns is to be
+	          thrown away: the caller asks `Buffer.rejected()` afterwards, as `apply` does.
+	Requires: `node` from `Ir.patch`, with its bits assigned. For the closure: inside a read
+	          (`Buffer.beginRead`, the limit at the packet's end), the cursor just past the patch's
+	          flag bytes, `flags` holding those bytes, and `base` nil or a value of this schema's
+	          shape — in practice one this merger returned earlier.
+]]
 function buildMerger(node: Node): Merger
 	if node.kind == "struct" then
 		local fields = node.fields :: { Field }
@@ -666,6 +743,23 @@ export type Delta = {
 	frames the result has to ask before it frames, because a patch of nothing is not an empty patch,
 	it is the absence of a packet.
 	:::
+
+	:::caution
+	`write` **raises** on a value the schema refuses: the message of `Serdes`' writer for the field,
+	or `[netweave] field "<path>" is missing` for a required field left nil when `old` is nil. The
+	values are the game's, never wire data. It appends to whichever outgoing buffer is loaded, with
+	no block open, and a raise leaves the bytes it had written — the caller takes a `Buffer.mark`
+	first and rolls back, as `Outbound.change` does.
+	:::
+
+	:::caution
+	`apply` never raises on wire data. Call it inside a read, with the cursor at the patch's flag
+	bytes and the limit at the packet's end. It clears the `Buffer.reject` slot first, moves the read
+	cursor, and answers `(nil, reason)` for a patch it could not read, leaving the cursor wherever the
+	read stopped. `base` is not written to; the value returned shares what the patch did not touch.
+
+	`write` and `apply` share one flag accumulator per built `Delta`, so neither is re-entrant.
+	:::
 ]=]
 function Delta.build(state: Ir.Layout): Delta
 	local layout = Ir.patch(state)
@@ -707,6 +801,15 @@ function Delta.build(state: Ir.Layout): Delta
 	     (SECURITY-REPORT-M4 73; `bench/residue` rung 73). ]]
 	local flagsAt = 0
 
+	--[[
+		Does: writes the accumulated flag chunks into the bytes `write` reserved for them, and
+		      answers true so that `write` can return the call.
+		Effects: patches the outgoing buffer at `flagsAt` plus each chunk's offset. Moves no cursor.
+		On error: none.
+		Requires: called from `write`, in the same call that set the `flagsAt` upvalue from
+		          `Buffer.reserve` and filled `accumulator`, with the same outgoing buffer still
+		          loaded.
+	]]
 	local function commit(): boolean
 		for index = 1, count do
 			patches[index](flagsAt + offsets[index], accumulator[index])

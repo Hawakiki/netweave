@@ -53,6 +53,13 @@ local View = {}
 	`tests/api_ok.luau` asserts they do by assigning one to the other.
 ]]
 --[[
+	Does: returns the payload type with the brand `name` on it: a table type intersected with
+	      `{ [name]: true }`, a union with each of its table components branded, and any other type
+	      unchanged. It runs inside the analyzer, not in the game.
+	Effects: none. It works on a copy of `payload`.
+	On error: none.
+	Requires: `name` is `"__nwTrusted"` or `"__nwUntrusted"`, the two names `Trust.luau` uses.
+
 	The same rule as `Trust.luau`'s `branded`, and a copy rather than a call: a type function's body
 	cannot reach a value from another module, so `Trust.Trusted` is not callable from in here. The
 	two are held together by `tests/api_ok.luau`, which asserts a handler's parameter is assignable
@@ -100,13 +107,34 @@ type function brandedAs(payload: type, name: string): type
 	return value
 end
 
+--[[
+	Does: builds the type of one channel as one side sees it. It runs inside the analyzer. It reads
+	      the channel type's phantom fields (`__class`, `__audience`, `__payload`, `__response`,
+	      `__subject`) and returns a table type holding only the methods that side may call:
+	      `listen` or `handle` on the receiving side, `send` or `invoke` on the sending side,
+	      `publish` (and `broadcast`, when the audience is everyone) for a server's `state` or
+	      `event`, and nothing at all for the server side of a `replicate`. `ctx` is the context
+	      type a handler's first parameter gets.
+	Effects: none.
+	On error: raises when the field is not a channel type, which the analyzer prints as a type
+	          error on the line that wrote the namespace.
+	Requires: `side` is the singleton `"server"` or `"client"`.
+]]
 -- selene: allow(undefined_variable)
 type function channelView(channel: type, side: type, ctx: type): type
-	--[[ Every `Channel` carries all five of these, `nil` where a class has no response or subject,
-	     so a property that is absent means the field is not a channel. A schema is a table too, and
-	     it used to get past the shape test and raise `attempt to index nil` on `__class` — the
-	     analyzer's message, not netweave's, which luau-lsp 1.70 started pointing out by typing the
-	     reads `type?`. ]]
+	--[[
+		Does: reads one phantom field off the channel type and returns its type.
+		Effects: none.
+		On error: raises "a namespace holds channels, and this field is not one" when `channel` is
+		          not a table type or has no such property; a type error at the declaration.
+		Requires: inside this type function.
+
+		Every `Channel` carries all five of these, `nil` where a class has no response or subject,
+		so a property that is absent means the field is not a channel. A schema is a table too, and
+		it used to get past the shape test and raise `attempt to index nil` on `__class` — the
+		analyzer's message, not netweave's, which luau-lsp 1.70 started pointing out by typing the
+		reads `type?`.
+	]]
 	local function field(name: string): type
 		local value = if channel:is("table") then channel:readproperty(types.singleton(name)) else nil
 
@@ -164,6 +192,13 @@ type function channelView(channel: type, side: type, ctx: type): type
 		return ctx :: type
 	end
 
+	--[[
+		Does: gives the view its `listen` method: a function taking the view and a handler, where the
+		      handler takes `seen` and, when `withContext` is set, the context before it.
+		Effects: sets the `listen` property on the `view` type being built.
+		On error: none.
+		Requires: inside this type function, after `view` exists.
+	]]
 	local function listener(seen, withContext)
 		local handler = if withContext
 			then types.newfunction({ head = { context(), seen } }, { head = {} })
@@ -264,6 +299,12 @@ end
 	@within View
 
 	Maps a declaration table to what the server may do with each channel.
+
+	:::caution
+	A type function: it runs in the analyzer and has no runtime half. A field that is not a channel,
+	or one with no readable type, raises there, and the message is printed as a type error where the
+	namespace is written.
+	:::
 ]=]
 -- selene: allow(undefined_variable)
 export type function ServerView(declaration, ctx)
@@ -292,6 +333,11 @@ end
 	@within View
 
 	Maps a declaration table to what the client may do with each channel.
+
+	:::caution
+	A type function, as [View.ServerView] is: a field that is not a channel, or one with no readable
+	type, is a type error where the namespace is written.
+	:::
 ]=]
 -- selene: allow(undefined_variable)
 export type function ClientView(declaration, ctx)
@@ -368,6 +414,17 @@ export type Views<D> = {
 }
 
 --[[
+	Does: attaches the one handler a channel has. `what` is the method the game called, "listen"
+	      or "handle", and is used in the messages.
+	Effects: writes `channel.handler`. That field is on the channel record, which the server view
+	         and the client view of a namespace share, so there is one handler per channel in a
+	         process, not one per view. If a transport is installed, calls its `dispatch`, which
+	         delivers what arrived before the handler existed — so the handler can be called before
+	         `:listen` returns. With no transport installed the handler is only recorded.
+	On error: raises at level 3, which is the game's `:listen` line: for a handler that is not a
+	          function, and for a channel that already has one. Game source, never wire data.
+	Requires: called directly from a view's method, which is what level 3 is counted from.
+
 	The runtime objects the types above describe.
 
 	One table per channel per side, built once at declaration. The methods close over the channel
@@ -400,6 +457,20 @@ local function attach(channel: any, handler: any, what: string)
 	end
 end
 
+--[[
+	Does: builds the table a game reaches as `namespace.server.<key>`. It holds the channel record
+	      as `channel`, and the methods the class has on a server: `listen` for a command, intent
+	      or signal, `handle` for a query, nothing for a replicate, and `publish` (plus `broadcast`
+	      when the audience's scope is "everyone") for a state or event.
+	Effects: none at build; the table returned is new and is not frozen. When called: `listen` and
+	         `handle` go through `attach`; `publish` and `broadcast` hand the value to the installed
+	         driver, which writes a packet into the outgoing batch.
+	On error: none at build. `publish` and `broadcast` raise when no transport is installed
+	          (`Transport.driver`, level 3: the game's line), and re-raise what the encoder raises
+	          for a value the schema refuses. Game data, never wire data.
+	Requires: `channel` is a channel record (`View.build` checks). Nothing here checks which side
+	          the process is on: direction is enforced by the types, and by the receive path.
+]]
 local function serverView(channel: any): any
 	local class = channel.class
 
@@ -446,6 +517,24 @@ local function serverView(channel: any): any
 	return view
 end
 
+--[[
+	Does: builds the table a game reaches as `namespace.client.<key>`. It holds the channel record
+	      as `channel`, and the one method the class has on a client: `send` for a command, intent
+	      or signal, `invoke` for a query, and `listen` for a state, event or replicate.
+	Effects: none at build; the table returned is new and is not frozen. When called: `send` hands
+	         the value to the installed driver, which writes a packet into the outgoing batch — or,
+	         for an intent, gives it to the pacer, which sends it now or keeps the newest value
+	         until the declared rate allows; `invoke` sends a request and yields the calling thread
+	         until the answer, a refusal or the timeout; `listen` goes through `attach`.
+	On error: none at build. `send` and `invoke` raise when no transport is installed
+	          (`Transport.driver`, level 3: the game's line), and re-raise what the encoder raises
+	          for a value the schema refuses; `invoke` also raises from a thread that cannot yield.
+	          An intent the pacer held is encoded later, on the frame's tick, so a value the schema
+	          refuses raises there and not at `:send`. A query that is refused or times out is not
+	          a raise: `invoke` returns nil and a reason.
+	Requires: `channel` is a channel record (`View.build` checks). Nothing here checks which side
+	          the process is on.
+]]
 local function clientView(channel: any): any
 	local class = channel.class
 
@@ -487,6 +576,8 @@ end
 	@private
 
 	Builds one side of a namespace. Called by `nw.namespace`.
+
+	@error "... is not a channel; declare it with ..." -- a value in `channels` was not made by a channel constructor
 ]=]
 function View.build(channels: { [string]: any }, side: "server" | "client"): { [string]: any }
 	local built: { [string]: any } = {}

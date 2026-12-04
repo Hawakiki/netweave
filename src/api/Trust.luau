@@ -94,6 +94,14 @@ local Trust = {}
 	:::
 ]=]
 --[[
+	Does: returns the payload type with the brand `name` on it: a table type intersected with
+	      `{ [name]: true }`, a union with each of its table components branded, and any other type
+	      unchanged. It runs inside the analyzer, not in the game.
+	Effects: none. It works on a copy of `payload`.
+	On error: none.
+	Requires: `name` is `"__nwTrusted"` or `"__nwUntrusted"`; `View.luau`'s `brandedAs` is a copy of
+	          this and has to build the same type.
+
 	**A union is branded component by component, and until M4 it was not branded at all.**
 
 	`T?` is a union, and the test that guarded these functions was `value:is("table")` — false for a
@@ -200,6 +208,13 @@ type _instantiateUntrusted = Untrusted<{ probe: boolean }>
 	`src/types/init.luau` already had to use for `t.struct`, for the same reason.
 ]]
 --[[
+	Does: returns the table part of a schema's type that carries `__payload`. A type that is not an
+	      intersection comes back as it is, and so does an intersection with no such part. It runs
+	      inside the analyzer.
+	Effects: none.
+	On error: none. The caller decides what a type without `__payload` means.
+	Requires: none.
+
 	A callable constructor's table half.
 
 	`t.u8`, `t.string`, `t.vector3` and `t.instance` are `Type<T> & ((…) -> Type<T>)` since
@@ -227,6 +242,15 @@ type function carrierOf(ty: type): type
 	return ty
 end
 
+--[[
+	Does: the return type of `nw.validate`, worked out in the analyzer from the type of the schema
+	      argument: the schema's `__payload`, branded `__nwTrusted` the way `Trusted` brands it.
+	Effects: none.
+	On error: raises when `schema` is not a netweave type — not a table type, or one with no
+	          `__payload`. The analyzer prints the message as a type error on the `nw.validate`
+	          line. `Trust.validate` refuses the same mistake again at run time.
+	Requires: none.
+]]
 -- selene: allow(undefined_variable)
 export type function TrustedPayload(schema)
 	local descriptor = carrierOf(types.copy(schema))
@@ -277,6 +301,15 @@ end
 ]]
 local codecs: { [Types.Descriptor]: Serdes.Codec } = setmetatable({}, { __mode = "k" }) :: any
 
+--[[
+	Does: returns the codec for a schema, building it with `Serdes.fromSchema` the first time that
+	      descriptor is seen.
+	Effects: on first use, stores the codec in the module-level `codecs` table, keyed weakly by
+	         the descriptor.
+	On error: raises whatever `Serdes.fromSchema` raises for a descriptor it cannot lower. That is
+	          the game's schema, never wire data.
+	Requires: `schema` passed `Types.isType`, as `Trust.validate` checks before it calls.
+]]
 local function codecFor(schema: Types.Descriptor): Serdes.Codec
 	local existing = codecs[schema]
 
@@ -334,6 +367,15 @@ end
 	truncate. All three are refused now, and the reason to say so here is that the two ways this
 	function is reached — a DataStore row and an HTTP body — are exactly the values nobody wrote.
 	:::
+
+	:::caution
+	A `value` the schema refuses is not a raise: the answer is nil and the reason. While it runs it
+	parks the outgoing buffer and the read state, writes and reads in a buffer of its own, and puts
+	both back, so it is safe inside a handler, a policy or a `:publish`. It builds the schema's codec
+	on the first call and keeps it.
+	:::
+
+	@error "nw.validate takes a netweave type as its first argument and the value as its second, got ..." -- `schema` is not a netweave type
 ]=]
 function Trust.validate<S>(schema: S, value: any): (TrustedPayload<S>?, string?)
 	if not Types.isType(schema) then

@@ -91,6 +91,15 @@ export type Config = {
 	@return () -> ()
 
 	The loop, bound to its collaborators once.
+
+	:::caution
+	The function returned is for the server, once a frame, after the frame's handlers and before
+	`outbound.flush`: each call runs game code (every replicated channel's store and selector), writes
+	change packets into recipients' outgoing buffers and moves `baselines`. A raise inside one
+	channel is caught and reported to the observer under the `replicate` stage, and that channel
+	loses the frame; `roster.all` and `channels` are called outside that guard. The driver passes
+	`Namespace.replicated` as `channels`, and that seals the protocol the first time it is called.
+	:::
 ]=]
 function Tick.new(config: Config): () -> ()
 	local outbound = config.outbound
@@ -123,6 +132,15 @@ function Tick.new(config: Config): () -> ()
 		branches: { [string]: any }?,
 	}
 
+	--[[
+		Does: turns one node of a channel's lowered state layout into the shape `snapshot` and `moved`
+		      walk: a table naming a struct's `fields`, an array's `element` (and `count`, for an
+		      exact length), a map's `value` or a union's `branches`, or `false` for a leaf. An
+		      optional has the shape of what it wraps; an exact array takes its first element's.
+		Effects: none.
+		On error: none.
+		Requires: `node` from `Ir.lower`, so each kind carries the children its kind names.
+	]]
 	local function shapeOf(node: Ir.Node): any
 		local kind = node.kind
 
@@ -169,6 +187,15 @@ function Tick.new(config: Config): () -> ()
 	     conclude nothing (`bench/tick`, `select-all`). One table, cleared per subject. ]]
 	local marked: { [any]: boolean } = {}
 
+	--[[
+		Does: returns this loop's record for a channel — `held`, `scratch`, `kept`, `stuck` and the
+		      schema's `shape` — building it the first time the channel is seen.
+		Effects: on first use, adds the record to the `slots` table of this `Tick.new`, keyed by the
+		         channel record. Nothing removes it.
+		On error: none for a channel `Namespace.replicated` lists. A record without
+		          `codec.layout.root` raises the VM's index error; that is a programmer error, not data.
+		Requires: `channel` is a `replicate` channel record from `Channel.make`.
+	]]
 	local function slotOf(channel: any): Slot
 		local slot = slots[channel]
 
@@ -187,6 +214,13 @@ function Tick.new(config: Config): () -> ()
 	end
 
 	--[[
+		Does: returns a copy of `value` as deep as `shape` goes, holding only the keys the schema
+		      reads. A value that is not a table, or whose shape is `false` (a leaf), is returned as
+		      it is — so a buffer, or a table where the schema says leaf, is shared and not copied.
+		Effects: none on `value`. Allocates one table per struct, array, map and union in it.
+		On error: none.
+		Requires: `shape` from `shapeOf`, for the schema `value` belongs to.
+
 		A baseline must not be the store's own table.
 
 		Found by the first end-to-end run. `Replica.Data.hp = 4` mutates in place — that is what
@@ -259,6 +293,13 @@ function Tick.new(config: Config): () -> ()
 	end
 
 	--[[
+		Does: answers whether `current` differs from `last` in any key the schema reads, walking both
+		      by `shape`. The same reference is unmoved; leaves compare with `~=`; a value that is not
+		      a table where the shape says table is moved.
+		Effects: none.
+		On error: none.
+		Requires: `shape` from `shapeOf`, and `last` a snapshot `snapshot` took with that shape.
+
 		`snapshot`'s inverse, and the reason the snapshot is worth taking at all.
 
 		Every recipient that is up to date holds *the same table* — the one `send` below returned and
@@ -381,10 +422,27 @@ function Tick.new(config: Config): () -> ()
 		return false
 	end
 
-	--[[ Returns the snapshot it kept, so a caller sending the same subject to several recipients
-	     copies once and hands the copy on; and whether the attempt *failed* rather than merely
-	     wrote nothing, which is the difference between a recipient who is up to date and a change
-	     that cannot be written at all. ]]
+	--[[
+		Does: writes one subject's change for one recipient, against that recipient's baseline, and
+		      moves the baseline to match. `current` nil takes the subject away from them. `kept` is a
+		      snapshot of `current` already taken this tick, or nil. Returns the snapshot the baseline
+		      now points at (`kept`, or a new one; `kept` unchanged when nothing was written) and
+		      whether the write failed, as opposed to having nothing to say.
+		Effects: `outbound.change` switches the outgoing buffer to this recipient's and appends a
+		         change packet, or nothing. When one was written: `baselines.keep` with the snapshot,
+		         or `baselines.drop` for a removal. A `keep` the `baselinesPerClient` limit refuses is
+		         not acted on here, so that recipient is sent the subject whole again next tick.
+		On error: a value the encoder refuses does not raise here: `outbound.change` catches it,
+		          reports it to the observer and returns the reason, and this returns `(kept, true)`
+		          with the baseline left as it was.
+		Requires: on the server. `shape` is this channel's slot shape, and `kept`, when given, is a
+		          snapshot of this same `current`.
+
+		Returns the snapshot it kept, so a caller sending the same subject to several recipients
+		copies once and hands the copy on; and whether the attempt *failed* rather than merely
+		wrote nothing, which is the difference between a recipient who is up to date and a change
+		that cannot be written at all.
+	]]
 	local function send(
 		channel: any,
 		who: any,
@@ -431,6 +489,24 @@ function Tick.new(config: Config): () -> ()
 		return copy, false
 	end
 
+	--[[
+		Does: one replicated channel's frame. For each subject the store lists with a value: resolves
+		      its audience, sends a change to every recipient whose baseline is not already the
+		      current snapshot, then a removal to every player who holds a baseline for it and is no
+		      longer in the audience. Last, a removal to every holder of each subject the store listed
+		      on the previous tick and does not list now.
+		Effects: calls game code — `store.subjects`, `store.read`, and the audience's selector through
+		         `Recipients.of`. Through `send`, appends change packets to recipients' outgoing
+		         buffers and keeps or drops their baselines. Updates this channel's slot: `kept`,
+		         `stuck`, and `held` swapped with `scratch`. Refills the shared `recipients` and
+		         `marked` scratch tables of this `Tick.new`.
+		On error: raises whatever the store or the selector raises. That is game code, never wire
+		          data, and the loop below calls this under `pcall`. What was sent before the raise
+		          stays sent, with its baselines; `held` is not swapped, so the next tick still knows
+		          what was listed. A value the encoder refuses does not raise: see `stuck`.
+		Requires: on the server. `everyone` is this frame's roster and is only read. `channel` is a
+		          `replicate` channel record.
+	]]
 	local function tickChannel(channel: any, everyone: { any })
 		local store = channel.store
 		local slot = slotOf(channel)
