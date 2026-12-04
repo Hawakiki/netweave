@@ -49,11 +49,14 @@ solver by default. Open **Workspace Properties → Scripting** and enable the ne
 place. ~~Without it, every declaration in this tutorial still runs, but the lines marked "does not
 type-check" will type-check.~~ **That sentence was wrong in direction, and it was measured** (luau-lsp
 1.69.0, `--flag:LuauSolverV2=false`, the flags `analyze` uses): with the old solver the first thing
-you see is netweave's own folder turning red — 390 errors inside `src/`, mostly `This syntax is not
+you see is netweave's own folder turning red — ~~390~~ about 600 errors inside `src/`, mostly `This syntax is not
 supported` on every `type function` and `read keyword is illegal here` on every read-only field —
 plus a handful of knock-on errors in your own declaration file (`Unknown type 't.PayloadOf'`, an
 `Expected 'Type<a>', got 'Ranged'`), and not one of the guarantee diagnostics: `tests/api_reject.luau`
-produces 76 errors under the old solver, none of them the 24 it declares. The library still *runs*,
+produces ~~76 errors under the old solver, none of them the 24 it declares~~ 132 errors under the old
+solver, 120 of them inside `src/` and none of them one of the guarantee refusals it declares (re-measured 2026-12-04 with
+luau-lsp 1.70.1 after the M6 audit found the first numbers stale; `docs/DESIGN-API.md` §0 has the
+breakdown). The library still *runs*,
 because the VM does not type-check; the editor does not, and what it says is noise in files you did
 not write. So turn the solver on before anything else, and if you see those two messages inside
 `ReplicatedStorage.netweave`, that is the setting, not the library.

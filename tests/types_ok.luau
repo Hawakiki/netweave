@@ -359,4 +359,38 @@ end
 local _took: number = takeUnion({ tag = "wait", value = 3 })
 local _unionPayload: UnionShape = { tag = "move", value = { x = 1 } }
 
+--[[
+	**A field analysis cannot see is not a field analysis refuses** (M6 audit, `M6-37`).
+
+	Four declarations in the audit's matrix were refused by the analyzer and accepted at load, and
+	two of them were these: a field built at runtime, which `StructPayload` refused where the
+	optional, array and map forms pass `any` through, and a field written `= nil`, which is no key
+	at all once the table exists. Both were "a struct field is not a netweave type" on a correct
+	declaration. The first carries `any`; the second carries nothing.
+]]
+local builtAtRuntime: any = t.u8
+
+local partlyKnown = t.struct({ id = t.u16, extra = builtAtRuntime })
+local _partly: Type<{ id: number, extra: any }> = partlyKnown
+
+local withAbsent = t.struct({ id = t.u16, later = nil })
+local _onlyId: Type<{ id: number }> = withAbsent
+
+local eitherBranch = t.union({ known = t.u8, runtime = builtAtRuntime })
+
+local function takeEither(action: t.PayloadOf<typeof(eitherBranch)>): number
+	return if action.tag == "known" then action.value else 0
+end
+
+local _either: number = takeEither({ tag = "known", value = 1 })
+local _eitherSchema: Type<{ tag: "known", value: number } | { tag: "runtime", value: any }> = eitherBranch
+
+--[[ And the keys the three table forms now ask about are still the keys a declaration writes: a
+     set of a string, a map keyed by an enum, an enum whose variants are `true`. ]]
+local _flags: Type<{ [string]: true }> = t.set(t.string(0, 8))
+
+type Mode = "ranked" | "casual"
+
+local _byMode: Type<{ [Mode]: number }> = t.map(t.enum({ ranked = true, casual = true }), t.u8)
+
 return nil

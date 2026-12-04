@@ -205,7 +205,9 @@ require합니다. 각 채널의 id가 전체에 의존하므로 모든 네임스
 `t.string(0, 32)`, `t.array(t.u8, 0, 8)`, `t.struct`, `t.enum({ a = true, b = true })`,
 `t.optional`, `t.map`, `t.union`, `t.quantized`, `t.vector3`, `t.cframe`,
 `t.instance("BasePart")`, `t.player`. 어떤 스키마든 그 페이로드 타입은
-`t.PayloadOf<typeof(schema)>`라서 헬퍼가 스키마에 이미 적힌 타입을 다시 쓸 일이 없습니다.
+`t.PayloadOf<typeof(schema)>`라서 헬퍼가 스키마에 이미 적힌 타입을 다시 쓸 일이 없습니다. 단 이 줄에서는
+`t`를 `local t = require(ReplicatedStorage.netweave.types)`로 묶어야 합니다. `nw.types`는 값이고 값은 타입
+이름을 실어 나르지 못합니다(`docs/tutorial/step9-naming-the-types.md`).
 `nw.policy(factory)`는 정책을 두 단계로 만듭니다. 팩토리는 한 번, 검사는 요청마다 돌고, 검사는
 `nw.allow(value)`나 `nw.deny(reason)`을 돌려줍니다. `nw.all(...)`은 정책을 합성하고 첫 거부에서
 멈춥니다. `nw.audience`에는 `everyone`, `owner`, `nearby(studs)`, `select(fn)`이 있습니다.

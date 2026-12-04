@@ -320,6 +320,7 @@ lune run tests/store_runtime
 lune run tests/replication_runtime
 lune run tests/editmode_runtime  # a lune DataModel answering as Studio's Edit mode does; one process per scenario
 lune run tests/fused_runtime    # every unrolled struct against the per-field route: bytes, values, refusals
+lune run tests/matrix_runtime   # 130 declarations asked of analysis and of load; the four counts are asserted
 lune run tools/messages       # every error( in src/api names the fix, not the rule
 lune run tools/exports        # every public type is written in an _ok file, or listed as a gap
 lune run bench/envelope        # the netweave batch envelope, without Studio
@@ -381,6 +382,13 @@ Half the guarantees in `docs/DESIGN-API.md` are type errors, so a file that *mus
   alone let a case be swapped for junk; the line alone let junk be swapped onto the marked line. Both
   were measured before the text was added.
 - `tests/*_runtime.luau` — executed by lune, and must also analyze clean
+- `tests/matrix_runtime.luau` with `tests/matrix_reject.luau` — the one pair that is a single test. Each of
+  130 declarations is written once, as a function: the rows analysis refuses sit on marked lines in the
+  rejection file, the rows it accepts sit in the runtime file, and the runtime file calls all of them and
+  asserts how many load refuses. The M6 audit found the two layers disagreeing on 78 of those rows and
+  nobody had counted; the counts are at the foot of the runtime file, and a row that changes sides fails by number. The runtime file
+  reaches the rejection file through a `require` held in a local, because a file that requires a rejection
+  file reports its diagnostics as its own.
 - `tests/puppet.client.luau` — not a test: the client the Studio suite does not otherwise have. Emitted as
   a client `Script` under `ReplicatedStorage`, it waits for `roblox_runtime` to create `NETWEAVE_PUPPET`,
   then echoes what arrives on the netweave remotes and on a probe remote, so the server-side suite can

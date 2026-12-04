@@ -45,7 +45,11 @@ spelling. An enum of one variant costs nothing; two cost one bit; three or four 
 
 An optional with a default has the payload type of its inner type, not `T?`: the reader hands the
 default back where the bit is clear, and the writer clears the bit for the default too, so the
-common value costs a bit rather than its bytes. A literal is the one value both sides already
+common value costs a bit rather than its bytes. The default has to be a value the inner type itself
+accepts — in range, on a quantised field's step, inside the length, matching the pattern, valid
+UTF-8 where the string asks — because an absent field *reads* as it; one that is not is refused at
+the declaration (until the M6 audit only the range and the length were asked, so a field could
+read as a string its own pattern refuses). A literal is the one value both sides already
 know — a payload version, a union branch that carries a name and nothing else — and the writer
 refuses any other. Both reach the protocol hash, so two builds that disagree on a default or a
 literal are refused at the first packet rather than reading each other wrongly.

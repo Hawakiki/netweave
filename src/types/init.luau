@@ -8,7 +8,7 @@
 	serialisation — you never write a schema and a type guard that can drift apart.
 
 	```lua
-	local t = require(Packages.netweave).types
+	local t = require(Packages.netweave.types)
 
 	local Shot = t.struct({
 		origin = t.vector3,
@@ -17,6 +17,15 @@
 	})
 	-- Shot : Type<{ origin: Vector3, direction: Vector3, seq: number }>
 	```
+
+	:::caution
+	**The type names live on the module, not on `nw.types`.** ~~`local t =
+	require(Packages.netweave).types`~~ — and `local t = nw.types` — bind the *value*: the same
+	constructors, and no `t.PayloadOf`, `t.Type` or `t.InstanceOptions`, because a table field
+	cannot carry a type namespace. Written that way, `type Shot = t.PayloadOf<typeof(Shot)>` is
+	`Unknown type 't.PayloadOf'` (M6 audit, `M6-50`: this docstring prescribed it). Require this
+	module itself where the names are needed; the constructors are identical either way.
+	:::
 
 	Constraints live inside the type rather than beside it. `t.f32(-90, 90)` is a pitch, and the
 	codec derives both the range check and a narrower encoding from that one expression.
@@ -213,7 +222,10 @@ end
 	Extracts the payload type out of a `Type<T>`.
 
 	```lua
-	type Shot = t.PayloadOf<typeof(ShotType)>
+	local t = require(Packages.netweave.types) -- the module: `nw.types` is a value and has no types
+
+	local ShotType = t.struct({ origin = t.vector3, seq = t.u16 })
+	type Shot = t.PayloadOf<typeof(ShotType)> -- { origin: Vector3, seq: number }
 	```
 
 	:::caution
@@ -285,6 +297,7 @@ type _instantiatePayloadOf = PayloadOf<Type<{ probe: boolean }>>
 	@within Types
 
 	@error "t.optional takes a netweave type, as in t.optional(t.u16) or t.optional(Entity)" -- the inner argument's type carries no `__payload`
+	@error "t.optional cannot wrap an optional" -- the inner type's payload may already be nil
 	@error "t.optional takes a default only for a number, a string, a boolean or an enum" -- a default was given and the payload is none of those
 	@error "t.optional was given a default of the wrong kind" -- the default's primitive kind is not the payload's
 
@@ -295,7 +308,10 @@ type _instantiatePayloadOf = PayloadOf<Type<{ probe: boolean }>>
 	Evaluated by the analyzer at each `t.optional(...)` call; the errors are type errors at that
 	line, and nothing here runs in the game. An inner type of `any` — a schema built at runtime —
 	answers `any` with no error. The runtime checks of the same default are [Types.optional]'s
-	own, and they are stricter: this compares kinds only, not ranges or variants.
+	own, and they are stricter: this compares kinds only, not ranges, variants, lengths or what a
+	string may contain — a number or a string is a value to the game and a `number` or a `string`
+	to the analyzer. An inner optional that carries a default is not seen here either, because its
+	payload is never nil.
 	:::
 ]=]
 --[[ A schema built at runtime reaches these through `any`, and `any` carries no `__payload`. It
@@ -321,6 +337,19 @@ export type function OptionalPayload(inner: type, default: type)
 
 	if not payload then
 		error(advice)
+	end
+
+	--[[ The runtime's own refusal, where the type can see it: only `t.optional` gives a payload
+	     that may be nil (M6 audit, `M6-37`). ]]
+	if (payload :: type):is("union") then
+		for _, part in (payload :: type):components() do
+			if part:is("nil") then
+				error(
+					"t.optional cannot wrap an optional: the inner type is already one, and one "
+						.. "presence bit says everything two could. Write t.optional(T) once."
+				)
+			end
+		end
 	end
 
 	--[[ An absent second argument arrives as `unknown` (measured, `spike/additions`), and nil is
@@ -426,13 +455,17 @@ end
 	@within Types
 
 	@error "t.map takes two netweave types, a key and a value, as in t.map(t.u16, Entity)" -- the key's or the value's type carries no `__payload`
+	@error "a map key is …, and a map key has to be something the receiver can look it up by" -- the key's payload is a table, a buffer, or may be nil; "a set of …" when the value is literal `true`
 
 	What [Types.map] carries: the key type's payload indexing the value type's. Applied for you.
 
 	:::caution
-	Evaluated by the analyzer at each `t.map(...)` and `t.set(...)` call; the error is a type
-	error at that line. A key or a value of type `any` contributes `any` with no error. Which
-	kinds may be a key is not asked here: that is [Types.map]'s runtime check.
+	Evaluated by the analyzer at each `t.map(...)` and `t.set(...)` call; the errors are type
+	errors at that line. A key or a value of type `any` contributes `any` with no error. ~~Which
+	kinds may be a key is not asked here~~ A key that decodes to a table, to a buffer, or to nil
+	is refused here as well as by [Types.map] at runtime; a `t.literal` key and a Roblox datatype
+	key are refused only there, because a literal's payload is an enum's and a type function
+	cannot tell a `Vector3` from an `Instance`.
 	:::
 ]=]
 -- selene: allow(undefined_variable)
@@ -464,6 +497,55 @@ export type function MapPayload(key, value)
 	local index = payloadOf(key)
 	local payload = payloadOf(value)
 
+	--[[ What `MAP_KEYS` refuses at runtime, for the kinds whose payload gives them away (M6 audit,
+	     `M6-37`): the payload is asked because the kind cannot be — `kind` is typed as the whole
+	     `Kind` union. A set is a map to literal `true`, so the words follow the value. ]]
+	local function fresh(ty: type): string?
+		if ty:is("nil") then
+			return "an optional, which is nil when absent, and nil cannot be a key at all"
+		end
+
+		if ty:is("table") then
+			return "a struct, an array, a map or a union, which decodes to a fresh table on the other side"
+		end
+
+		if ty:is("buffer") then
+			return "a buffer, which decodes to a fresh buffer on the other side"
+		end
+
+		if ty:is("union") then
+			for _, part in ty:components() do
+				local why = fresh(part)
+
+				if why then
+					return why
+				end
+			end
+		end
+
+		return nil
+	end
+
+	local why = fresh(index)
+
+	if why then
+		local set = payload:is("singleton") and payload:value() == true
+
+		error(
+			(
+				if set
+					then "a set of this element cannot be looked up on the other side: it is "
+					else "a map key is "
+			)
+				.. why
+				.. (if set
+					then ". "
+					else ", and a map key has to be something the receiver can look it up by. ")
+				.. "Use t.u16, t.string(0, 32), t.boolean, an enum or t.instance, and put the rest of "
+				.. "the value in a map keyed by it."
+		)
+	end
+
 	return types.newtable(nil, { index = index, readresult = payload, writeresult = payload })
 end
 
@@ -471,7 +553,9 @@ end
 	@type StructPayload<F> F
 	@within Types
 
-	@error "a struct field is not a netweave type" -- a field's type is not a table type with a `__payload` property, `any` included
+	@error "struct field \"name\" is not a netweave type" -- a field's type is not a table type with a `__payload` property
+	@error "a struct field is named by a string key" -- the table is a list, or has a numbered entry among its fields
+	@error "a struct needs at least one field" -- the table type has no fields
 
 	Maps a table of types to a table of their payloads. This is what lets [Types.struct] infer its
 	own result.
@@ -479,9 +563,11 @@ end
 	Rarely written by hand — `t.struct` applies it for you.
 
 	:::caution
-	Evaluated by the analyzer at each `t.struct(...)` call; the error is a type error at that
-	line and does not say which field. Unlike the optional, array and map forms it has no pass
-	for `any`, so a field whose schema was built at runtime is an error here.
+	Evaluated by the analyzer at each `t.struct(...)` call; the errors are type errors at that
+	line. ~~Unlike the optional, array and map forms it has no pass for `any`~~ A field of type
+	`any` — a schema built at runtime — contributes `any` with no error, as it does in the
+	optional, array and map forms, and a field written `= nil` is no field, as it is none at
+	runtime (M6 audit, `M6-37`: both were refused here and accepted there).
 	:::
 ]=]
 --[[
@@ -492,24 +578,60 @@ end
 -- selene: allow(undefined_variable)
 export type function StructPayload(fields)
 	local result = types.newtable()
+	local count = 0
+
+	--[[ A table with numbered entries is a list to the analyzer — an indexer, not properties — so
+	     `t.struct({ [1] = t.u8 })` used to map nothing and pass (M6 audit, `M6-37`). The sentence
+	     is the runtime's. A table indexed by string is a struct built where the analyzer cannot
+	     see the names, and still passes with nothing mapped. ]]
+	local indexer = if fields:is("table") then fields:indexer() else nil
+
+	if indexer and indexer.index:is("number") then
+		error(
+			"a struct field is named by a string key, and this table has numbered entries. Write "
+				.. "the fields as names — t.struct({ id = t.u8, name = t.string }) — or use t.array "
+				.. "for a list."
+		)
+	end
 
 	for key, property in fields:properties() do
 		--[[ Through `carrierOf` before the shape test, not after: a callable constructor is an
 		     intersection and `is("table")` is false for one, so the guard would refuse every
 		     `t.u8` in a struct (`PLAN-M5` D-1). ]]
-		local field = if property.read then carrierOf(property.read) else nil
+		local declared = property.read
 
-		if not field or not field:is("table") then
-			error("a struct field is not a netweave type")
+		--[[ `b = nil` in a table literal is a property typed `nil`, and at runtime it is no key. ]]
+		if declared and declared:is("nil") then
+			continue
 		end
 
-		local payload = field:readproperty(types.singleton("__payload"))
+		count += 1
+
+		if declared and declared:is("any") then
+			result:setproperty(key, types.any)
+			continue
+		end
+
+		local field = if declared then carrierOf(declared) else nil
+		local payload = if field and field:is("table")
+			then field:readproperty(types.singleton("__payload"))
+			else nil
 
 		if not payload then
-			error("a struct field is not a netweave type")
+			error(
+				'struct field "'
+					.. tostring(key:value())
+					.. '" is not a netweave type. Every field is one the type library built — '
+					.. "t.u8, t.string(0, 32), t.optional(t.u16), another t.struct — because the "
+					.. "field is serialised from it."
+			)
 		end
 
 		result:setproperty(key, payload)
+	end
+
+	if count == 0 and not indexer then
+		error("a struct needs at least one field: t.struct({ id = t.u8 }). An empty one carries nothing.")
 	end
 
 	return result
@@ -520,13 +642,16 @@ end
 	@within Types
 
 	@error "an enum needs at least one variant" -- the table type passed to `t.enum` has no properties
+	@error "an enum variant is named by a string key" -- the table is a list, or has a numbered entry
+	@error "enum variant \"name\" must be set to true" -- a variant's value is not a boolean
 
 	Turns a set of variant names into a union of string singletons. Applied by [Types.enum].
 
 	:::caution
-	Evaluated by the analyzer at each `t.enum(...)` call; the error is a type error at that line.
-	It reads the keys of the table's type and never the values, so `{ a = false }` is a variant
-	to the analyzer and a raise at runtime ([Types.enum]).
+	Evaluated by the analyzer at each `t.enum(...)` call; the errors are type errors at that line.
+	~~It reads the keys of the table's type and never the values~~ A value that is not a boolean
+	is refused here; `{ a = false }` is still a variant to the analyzer — `true` and `false` are
+	both `boolean` in a table literal — and a raise at runtime ([Types.enum]).
 	:::
 ]=]
 --[[
@@ -536,7 +661,8 @@ end
 --[=[
 	@type UnionPayload<B> B
 	@within Types
-	@error "a union branch is not a netweave type" -- a branch's type is not a table type with a `__payload` property
+	@error "union branch \"name\" is not a netweave type" -- a branch's type is not a table type with a `__payload` property
+	@error "a union branch is named by a string key" -- the table is a list, or has a numbered entry among its branches
 	@error "a union needs at least one branch" -- the table type passed to `t.union` has no properties
 
 	Turns a table of branch schemas into a **discriminated union** of `{ tag, value }` pairs. Applied
@@ -547,9 +673,8 @@ end
 	`if action.tag == "move" then` narrows `action.value` to the move payload and nothing else.
 
 	:::caution
-	Evaluated by the analyzer at each `t.union(...)` call; both errors are type errors at that
-	line, and the first does not say which branch. A branch of type `any` is an error here, as a
-	struct field is.
+	Evaluated by the analyzer at each `t.union(...)` call; the errors are type errors at that
+	line. A branch of type `any` carries `any`, as a struct field does.
 	:::
 ]=]
 --[[
@@ -564,18 +689,38 @@ end
 export type function UnionPayload(branches)
 	local result = nil
 
-	for key, property in branches:properties() do
-		--[[ `carrierOf` first, for the reason `StructPayload` gives. ]]
-		local branch = if property.read then carrierOf(property.read) else nil
+	--[[ The three things `StructPayload` asks, for the same three reasons. ]]
+	local indexer = if branches:is("table") then branches:indexer() else nil
 
-		if not branch or not branch:is("table") then
-			error("a union branch is not a netweave type")
+	if indexer and indexer.index:is("number") then
+		error(
+			"a union branch is named by a string key, and this table has numbered entries. Name "
+				.. "each branch — t.union({ move = Move, attack = Attack }) — because the name is "
+				.. "the tag a handler compares."
+		)
+	end
+
+	for key, property in branches:properties() do
+		local declared = property.read
+
+		if declared and declared:is("nil") then
+			continue
 		end
 
-		local payload = branch:readproperty(types.singleton("__payload"))
+		--[[ `carrierOf` first, for the reason `StructPayload` gives. ]]
+		local branch = if declared and not declared:is("any") then carrierOf(declared) else nil
+		local payload = if declared and declared:is("any")
+			then types.any
+			elseif branch and branch:is("table") then branch:readproperty(types.singleton("__payload"))
+			else nil
 
 		if not payload then
-			error("a union branch is not a netweave type")
+			error(
+				'union branch "'
+					.. tostring(key:value())
+					.. '" is not a netweave type. Every branch is one the type library built — a '
+					.. "t.struct, t.u8, t.literal(true) for a branch that carries only its name."
+			)
 		end
 
 		local case = types.newtable()
@@ -596,7 +741,37 @@ end
 export type function EnumPayload(variants)
 	local result = nil
 
-	for key in variants:properties() do
+	--[[ A list is an indexer and no properties, so it used to fall through to "needs at least one
+	     variant" — true, and not the mistake (M6 audit, `M6-37`). ]]
+	local indexer = if variants:is("table") then variants:indexer() else nil
+
+	if indexer and indexer.index:is("number") then
+		error(
+			"an enum variant is named by a string key, and this table has numbered entries. Write "
+				.. "the variants as keys set to true — t.enum({ primary = true, secondary = true }) "
+				.. "— because a list of strings is a `{ string }` to Luau and the names are lost."
+		)
+	end
+
+	for key, property in variants:properties() do
+		local value = property.read
+
+		--[[ What a table literal's `true` can be typed as: a boolean, the singleton, or `any`. ]]
+		local set = value == nil
+			or value:is("any")
+			or value:is("boolean")
+			or (value:is("singleton") and value:value() == true)
+
+		if not set then
+			error(
+				'enum variant "'
+					.. tostring(key:value())
+					.. '" must be set to true: t.enum({ '
+					.. tostring(key:value())
+					.. " = true }). The names are the keys, and the value is only there to make them keys."
+			)
+		end
+
 		result = if result then types.unionof(result, key) else key
 	end
 
@@ -2122,17 +2297,35 @@ local INTEGER: { [string]: boolean } = {
 --[[
 	Does: checks the second argument of `t.optional` against the schema it is the default of. A
 	      number field takes a finite number inside the field's range, whole when the field is
-	      an integer encoding; a string field a string whose length is inside the field's; a
-	      boolean field a boolean; an enum field one of its variants. It returns nothing
-	Effects: none
+	      an integer encoding and on a step when it is quantised; a string field a string whose
+	      length is inside the field's, valid UTF-8 where the field says `utf8`, and matching
+	      the field's pattern where it has one; a boolean field a boolean; an enum field one of
+	      its variants. It returns nothing
+	Effects: none. It runs the field's pattern once over the default, which is the game's own
+	         constant and no longer than the field allows
 	On error: raises `[netweave] t.optional's default…` through `check` for a default of the
-	          wrong type, not finite, out of range, not whole, of the wrong length, or not a
-	          variant; and `[netweave] t.optional takes a default only for a number, a string, a
-	          boolean or an enum, not a <kind>…`, also through `check`, for any other kind of field.
-	          Declaration time; never wire data
+	          wrong type, not finite, out of range, not whole, off its step, of the wrong length,
+	          not valid UTF-8, not matching the pattern, or not a variant; and `[netweave]
+	          t.optional takes a default only for a number, a string, a boolean or an enum, not a
+	          <kind>…`, also through `check`, for any other kind of field. Declaration time; never
+	          wire data
 	Requires: `inner` is a schema value (the caller has asked `isType`) and `default` is not
-	          nil. What a string field says about its *contents* — `utf8`, a pattern — is not
-	          asked of the default, and neither is a quantised field's step
+	          nil. A float field's default is not asked to be exactly what `f32` can hold: a
+	          value equal to the default is never written, so the reader hands back the
+	          declaration's own number and not a rounded one
+
+	**A default is a value the field itself accepts** (M6 audit, `M6-34`). The length was asked
+	and the contents were not, so `t.optional(t.string(1, 8, { pattern = "%d+" }), "abc")` was a
+	declaration, and the field then *read* as `"abc"` whenever a peer left it out — a string its
+	own pattern refuses, inside a `Trusted<T>`, with the writer treating `"abc"` as "absent" and
+	never checking it. The same for bytes that are not UTF-8 on a `utf8` field, and for a number
+	between two steps of a `t.quantized`, which a sent value could never be.
+
+	The pattern is anchored here as `Serdes` anchors it, because the descriptor stores what the
+	author wrote; this module cannot require the codec, so the two lines are the same test written
+	twice. The step uses `t.quantized`'s own tolerance: `0.3` on a step of `0.1` is three steps to
+	within a rounding of the division, and refusing it would refuse the declaration the type is
+	for.
 ]]
 local function checkDefault(inner: { [string]: any }, default: any)
 	local kind = inner.kind
@@ -2154,6 +2347,21 @@ local function checkDefault(inner: { [string]: any }, default: any)
 			not INTEGER[inner.encoding] or default % 1 == 0,
 			`t.optional's default {default} is not whole, and the field is an integer`
 		)
+
+		local step = inner.step
+
+		if step then
+			local levels = (default - inner.min) / step
+			local whole = math.floor(levels + 0.5)
+
+			check(
+				math.abs(levels - whole) <= 1e-9 * math.max(1, whole),
+				`t.optional's default {default} is not on the field's step: {inner.min} + n × {step} `
+					.. `reaches {inner.min + math.floor(levels) * step} and {inner.min + math.ceil(levels) * step} `
+					.. `around it, and a value that is sent can only ever arrive as one of those. Use `
+					.. `one of them as the default`
+			)
+		end
 	elseif kind == "string" then
 		check(given == "string", `t.optional's default for a string field is a string, got {given}`)
 		check(
@@ -2161,6 +2369,17 @@ local function checkDefault(inner: { [string]: any }, default: any)
 			`t.optional's default is {#default} bytes, outside the field's length {tostring(inner.min)}..{tostring(
 				inner.max
 			)}`
+		)
+		check(
+			not inner.utf8 or utf8.len(default) ~= nil,
+			`t.optional's default is not valid UTF-8, and the field is declared utf8 = true. A peer `
+				.. `that leaves the field out would be handed bytes the field refuses when they are sent`
+		)
+		check(
+			inner.pattern == nil or string.find(default, `^{inner.pattern}$`) ~= nil,
+			`t.optional's default "{default}" does not match the field's own pattern `
+				.. `{tostring(inner.pattern)}. A peer that leaves the field out would be handed a `
+				.. `value the field refuses when it is sent; use a default the pattern accepts`
 		)
 	elseif kind == "boolean" then
 		check(given == "boolean", `t.optional's default for a boolean field is a boolean, got {given}`)
@@ -2269,7 +2488,7 @@ end
 	@return Type<OptionalPayload<I, D>>
 	@error "optional needs a netweave type" -- `inner` was not built by this module
 	@error "optional cannot wrap an optional" -- `inner` is itself a `t.optional`
-	@error "t.optional's default …" -- the default is the wrong type for the field, not finite, outside its range, not whole on an integer, the wrong length, or not a variant
+	@error "t.optional's default …" -- the default is the wrong type for the field, not finite, outside its range, not whole on an integer, off a quantised field's step, the wrong length, not valid UTF-8 on a `utf8` field, not matching the field's pattern, or not a variant
 	@error "t.optional takes a default only for a number, a string, a boolean or an enum, not a K" -- a default on any other kind of field
 
 	A value that may be absent. Presence costs one bit in the enclosing bitfield, not a byte.
@@ -2284,6 +2503,14 @@ end
 	common value costs a bit rather than its bytes. The default is part of the protocol — two peers
 	declaring different ones disagree — and it is a primitive, because a table default would be a
 	fresh table on every read and no two of them equal.
+
+	:::caution
+	**The default has to be a value the inner type accepts**, because an absent field reads as it:
+	inside the range, on the step of a `t.quantized`, inside the length, matching the pattern or
+	charset, valid UTF-8 where the string says so, one of the enum's variants. Anything else is
+	refused here, at the declaration. The analyzer sees only that the default is the right *kind*
+	of value, so these are load errors and not type errors.
+	:::
 ]=]
 function t.optional<I, D>(inner: I, default: D?): Type<OptionalPayload<I, D>>
 	check(isType(inner), "optional needs a netweave type")

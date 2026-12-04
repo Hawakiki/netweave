@@ -814,12 +814,14 @@ check(
 	(unlocked.value :: any).kind == "literal" and (unlocked.value :: any).literal == true
 )
 
+--[[ Through `any` since the M6 audit's `M6-37`: `MapPayload` refuses both at analysis now, and
+     `tests/matrix_reject.luau` holds that half. ]]
 rejects("a set of a kind a map cannot key by", function()
-	t.set(t.struct({ x = t.u8 }))
+	(t.set :: any)(t.struct({ x = t.u8 }))
 end)
 
 rejects("a set of an optional", function()
-	t.set(t.optional(t.u8))
+	(t.set :: any)(t.optional(t.u8))
 end)
 
 rejects("a set of a non-type", function()
@@ -921,6 +923,61 @@ end)
 rejects("a default on an array", function()
 	(t.optional :: any)(t.array(t.u8), 1)
 end)
+
+--[[
+	A default is a value the field itself accepts (M6 audit, `M6-34`). The length was asked and the
+	contents were not, so a field could *read* as a string its own pattern refuses whenever a peer
+	left it out. Each refusal is asserted by its message, because every one of these declarations
+	was already a call that could raise for another reason, and a `rejects` that passes on the wrong
+	raise is the `maxBytes` test of M3 again.
+]]
+local function refusedDefault(name: string, needle: string, body: () -> ())
+	local ok, message = pcall(body)
+	check(
+		`{name}: refused, saying "{needle}" — {tostring(message)}`,
+		not ok and string.find(tostring(message), needle, 1, true) ~= nil
+	)
+end
+
+refusedDefault("a default its field's pattern refuses", "does not match the field's own pattern", function()
+	t.optional(t.string(1, 8, { pattern = "%d+" }), "abc")
+end)
+
+refusedDefault("a default its field's charset refuses", "does not match the field's own pattern", function()
+	t.optional(t.string(1, 8, { charset = "%l" }), "Abc")
+end)
+
+refusedDefault("a default that is not UTF-8 on a utf8 field", "is not valid UTF-8", function()
+	t.optional(t.string(0, 8, { utf8 = true }), "\255\254")
+end)
+
+refusedDefault("a default between two steps of a quantised field", "is not on the field's step", function()
+	t.optional(t.quantized(0, 1, 0.25), 0.3)
+end)
+
+check(
+	"a default the pattern accepts is recorded",
+	t.optional(t.string(1, 8, { pattern = "%d+" }), "123").default == "123"
+)
+check("and one the charset accepts", t.optional(t.string(1, 8, { charset = "%l" }), "abc").default == "abc")
+check(
+	"and valid UTF-8 on a utf8 field",
+	t.optional(t.string(0, 8, { utf8 = true }), "caf\195\169").default == "caf\195\169"
+)
+check(
+	"and bytes that are not UTF-8 where the field does not ask",
+	t.optional(t.string(0, 8), "\255").default == "\255"
+)
+check("a quantised default on a step", t.optional(t.quantized(0, 1, 0.25), 0.75).default == 0.75)
+check("at either end of the range", t.optional(t.quantized(-1, 1, 0.5), -1).default == -1)
+
+--[[ `0.3 / 0.1` is 2.9999999999999996. Refusing it would refuse the declaration the type is for,
+     so the step is asked with `t.quantized`'s own tolerance. ]]
+check(
+	"and one that is on a step to within a rounding",
+	t.optional(t.quantized(0, 1, 0.1), 0.3).default == 0.3
+)
+check("a float field's default is not asked to be exact in f32", t.optional(t.f32, 0.1).default == 0.1)
 
 -- ---------------------------------------------------------------------------------------------
 -- A hand-built table is not a schema (M4 report finding 7)

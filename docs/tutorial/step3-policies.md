@@ -60,6 +60,12 @@ policy can narrow or rewrite what the handler receives. `nw.deny(reason)` refuse
 what the observer sees in Step 5 — it is never sent back to the client, because the authorization
 model is not the client's to learn.
 
+One thing a rewrite takes on: the value passed to `nw.allow` is **not checked against the schema
+again**. What came off the wire was — a `t.u8(0, 100)` field is in 0..100 by the time any check
+runs — and what a policy hands on in its place is the policy's word. The handler's parameter is
+typed `nw.Trusted<T>` either way, so pass on a value of the channel's own payload type and keep its
+fields inside the ranges the schema states (`docs/DESIGN-API.md` §6).
+
 ## What a check can see
 
 `ctx` is the context for this request. It carries `player`, the sender; `channel`, the qualified
@@ -204,12 +210,24 @@ one taking `Equip` is wanted.
 ~~What works is a helper that takes the schema as a witness, so each channel gets its own
 instance.~~ That was the spelling until `PLAN-M5` phase 1, and it is no longer needed.
 
-**`any` is the one spelling to avoid.** As a channel's only policy it is harmless; composed through
+~~**`any` is the one spelling to avoid.** As a channel's only policy it is harmless; composed through
 `nw.all` it reaches the channel class's type function as an error type and takes the whole
 namespace's views down with it — thirteen diagnostics for one such channel beside two healthy ones,
 three of them on the healthy channels' own handlers. Measured. That is Luau's behaviour around
 `any`, not netweave's, and `unknown` is the word that means what a payload-agnostic policy means
-anyway: *this check does not look*.
+anyway: *this check does not look*.~~
+
+**Leaving the request out works too, since the M6 audit.** A check written `function()` or
+`function(ctx)` names no request at all, and Luau types the policy `Policy<any>` — which used to
+be the spelling above, and the one a first policy is most likely to be written in. `nw.all` takes
+each member as its own type now and steps over the ones that ask nothing, so
+`nw.all(policy.alive, policy.canAfford)` composes whichever way `alive` was written. `unknown` is
+still the better word, because it says *this check does not look* rather than leaving it unsaid.
+
+**And a policy that does name its request is held to the channel.** Attach `policy.canAfford`,
+written for an `Offer`, to the `decide` command and the declaration is a type error naming the
+field `Decision` does not have — alone or inside `nw.all`. A check may read fewer fields than the
+channel carries; it may not read one that is not there.
 
 ## Compose them
 
@@ -267,6 +285,9 @@ says which channel it was meant for, so `todo(` in a diff is a question somebody
 ## What does not type-check
 
 `nw.all()` with no arguments is refused at declaration: it composes policies and was given none.
+So is `nw.all(policy.alive, 5)`, and so is `authorize = true` or a bare function: a policy is what
+`nw.policy` returns. A composition types its first eight members; a ninth still runs, and is not
+part of what the channel is checked against, so nest two `nw.all`s rather than writing a long one.
 And the composition is not itself configurable: `nw.all(policy.alive)({ ... })` is refused at
 analysis, because `nw.all` returns `nw.Configured<T>` — the policy without the call — which is also
 what `policy.ownsSlot({ slots = 3 })` is. Configure the members; annotate "some policy" with that type.

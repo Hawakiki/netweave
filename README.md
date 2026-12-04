@@ -214,7 +214,9 @@ each channel's id depends on all of them. `nw.types` is the schema library, wher
 bounded: `t.u8`, `t.u16(0, 1000)`, `t.string(0, 32)`, `t.array(t.u8, 0, 8)`, `t.struct`,
 `t.enum({ a = true, b = true })`, `t.optional`, `t.map`, `t.union`, `t.quantized`, `t.vector3`,
 `t.cframe`, `t.instance("BasePart")` and `t.player`; the payload type of any schema is
-`t.PayloadOf<typeof(schema)>`, so a helper never writes a type the schema already states. `nw.policy(factory)` builds a policy in two stages, the factory once and the check per
+`t.PayloadOf<typeof(schema)>`, so a helper never writes a type the schema already states — with `t`
+bound by `local t = require(ReplicatedStorage.netweave.types)` for that line, because `nw.types` is a
+value and a value carries no type names (`docs/tutorial/step9-naming-the-types.md`). `nw.policy(factory)` builds a policy in two stages, the factory once and the check per
 request, and a check returns `nw.allow(value)` or `nw.deny(reason)`; `nw.all(...)` composes policies
 and stops at the first denial. `nw.audience` offers `everyone`, `owner`, `nearby(studs)` and
 `select(fn)`. `nw.store.of(table)`, `nw.store.charm(getter)` and `nw.store.replica(replicas)` are

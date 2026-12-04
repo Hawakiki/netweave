@@ -100,6 +100,63 @@ do
 		(nw.state :: any)({ data = Shot })
 	end, "G3")
 
+	--[[
+		An audience is one `nw.audience` built, asked by identity (M6 audit, `M6-36`). The shape was
+		all that was asked — a table with a string `scope` — and the two fields are read by two
+		different parts: `scope` by the views, to decide whether `broadcast` exists, and `kind` by
+		the transport, to decide who is sent to. So the first table below built a channel with no
+		`broadcast` whose `publish(player, value)` went to every player, and the second one with a
+		`broadcast` that reached one. Through `any`, because the type layer refuses all four first.
+	]]
+	local forgeries: { [string]: any } = {
+		["a scope that is not one, with a kind that is everyone"] = { scope = "nobody", kind = "everyone" },
+		["scope everyone with kind owner"] = { scope = "everyone", kind = "owner" },
+		["a copy of nw.audience.everyone"] = table.clone(nw.audience.everyone),
+		["a table with a scope and nothing else"] = { scope = "subset" },
+	}
+
+	for name, forged in forgeries do
+		refuses(`a state given {name}`, function()
+			(nw.state :: any)({ data = Shot, audience = forged })
+		end, "that nw.audience did not build")
+
+		refuses(`an event given {name}`, function()
+			(nw.event :: any)({ data = Shot, audience = forged })
+		end, "that nw.audience did not build")
+
+		refuses(`a replicate given {name}`, function()
+			(nw.replicate :: any)({
+				subject = t.u16,
+				data = Shot,
+				audience = forged,
+				store = nw.store.of({}),
+			})
+		end, "that nw.audience did not build")
+	end
+
+	refuses("an audience that is a string", function()
+		(nw.state :: any)({ data = Shot, audience = "everyone" })
+	end, "that nw.audience did not build, a string")
+
+	--[[ And the four that are: each is taken, by each class that has an audience. ]]
+	local audiences: { [string]: any } = {
+		everyone = nw.audience.everyone,
+		owner = nw.audience.owner,
+		nearby = nw.audience.nearby(40),
+		select = nw.audience.select(function(): { Player }
+			return {}
+		end),
+	}
+
+	for name, built in audiences do
+		local ok, why = pcall(function()
+			(nw.state :: any)({ data = Shot, audience = built });
+			(nw.event :: any)({ data = Shot, audience = built })
+		end)
+
+		check(`nw.audience.{name} is an audience to a state and an event — {tostring(why)}`, ok)
+	end
+
 	refuses("a state that budgets", function()
 		(nw.state :: any)({ data = Shot, audience = nw.audience.owner, rate = 10 })
 	end, "forbids")
@@ -838,8 +895,10 @@ do
 		nw.namespace("a.b", { one = nw.signal({ data = t.u8, rate = 1 }) })
 	end, "dot")
 
+	--[[ Through `any` since the M6 audit's `M6-37`: `View.ServerView` refuses an empty literal at
+	     analysis now, and `tests/matrix_reject.luau` holds that half. ]]
 	refuses("a namespace with no channels", function()
-		nw.namespace("empty", {})
+		(nw.namespace :: any)("empty", {})
 	end, "no channels")
 
 	--[[ Through `any`, because the type functions refuse this at analysis time. What is under test

@@ -424,6 +424,275 @@ type function requireData(spec: type, class: type, field: type, purpose: type): 
 	return payloadOf(declared, field)
 end
 
+--[[
+	Does: checks a declaration's `authorize` against the payload its check will be handed.
+	      `payload` is what the class's schema field decodes to and `field` that field's name as
+	      a singleton, for the message. Two questions: is the value a policy at all, and can this
+	      payload be handed to the request parameter its check declares. Returns the singleton
+	      `true`. It runs inside the analyzer
+	Effects: none
+	On error: raises "nw.<class> needs `authorize` to be a policy" for a value whose type carries
+	          no `__nwCheck` function — `true`, a bare function, a policy that may be nil — and
+	          "nw.<class>'s `authorize` is a policy written for another payload", naming the field
+	          that differs, when the check's request type is one the payload does not fit. Each is
+	          a type error on the declaration
+	Requires: none. An `authorize` that is missing is the caller's to refuse, in its own words, and
+	          one typed `any` — or a table with a metatable, which may answer `__nwCheck` through
+	          `__index` — is passed over: `Channel`'s load-time check is the guard there
+
+	**A policy's request type was never held against the channel** (M6 audit, `M6-35`; M4 finding
+	43, which `PLAN-M5` phase 3 recorded closed). `authorize` was asked to be *present*, so a check
+	annotated `(ctx, request: { y: string })` attached to a channel of `{ screen: number }` with no
+	diagnostic, and ran per request reading fields the payload does not have — failing closed with
+	a VM error per packet. `nw.all` compared its members with each other and nothing with the
+	channel. `Channel<…>`'s own `authorize: Check<T>` could not catch it either: the spec is a free
+	generic, so nothing is ever assigned through that field's type.
+
+	The comparison is `issubtypeof`, loosened where Luau's answer would refuse a policy that is
+	right:
+
+	  * a request of `any`, `unknown` or a generic asks nothing, and so does a payload of `any` —
+	    a schema built at runtime, which has left the analyzer on purpose;
+	  * a table is compared field by field, by what the check may *read*: `{ screen: number? }`
+	    accepts a `{ screen: number }` payload, where the invariance of a writable field would not;
+	  * a field the request names and the payload lacks is fine when the request takes nil there;
+	  * the two brands are stepped over, so a check annotated `nw.Untrusted<Menu>` is one for
+	    `Menu`;
+	  * an intersection — what `nw.all` gives two members that each name a request — must be
+	    satisfied in every part.
+
+	What it does not see: a ninth member of a `nw.all` (`Policy.Composed`), and a request type
+	that is a struct where the payload is a map or the other way about, which Luau would refuse and
+	this lets through because a check reading `request[key]` works on both.
+]]
+-- selene: allow(undefined_variable)
+type function bindPolicy(spec: type, class: type, payload: type, field: type): type
+	local authorize = propertyOf(spec, types.singleton("authorize"))
+
+	if not authorize or authorize:is("any") then
+		return types.singleton(true)
+	end
+
+	local named = tostring(class:value())
+
+	--[[ The request type one policy's check declares, `types.unknown` when it declares none, or
+	     nil when the type is not a policy's. ]]
+	local function requestOf(policy: type): type?
+		local carrier = policy
+
+		if policy:is("intersection") then
+			for _, part in policy:components() do
+				if part:is("table") and part:readproperty(types.singleton("__nwCheck")) then
+					carrier = part
+				end
+			end
+		end
+
+		local check = if carrier:is("table") then carrier:readproperty(types.singleton("__nwCheck")) else nil
+
+		if not check or not check:is("function") then
+			--[[ A table with a metatable may answer `__nwCheck` through `__index`, which is all
+			     `Policy.isPolicy` asks at load and which `readproperty` does not follow. Nothing
+			     netweave builds is one; a game's own wrapper might be, and it is load's to judge. ]]
+			if carrier:is("table") and carrier:metatable() then
+				return types.unknown
+			end
+
+			return nil
+		end
+
+		local taken = ((check :: type):parameters().head or {}) :: { type }
+
+		return taken[2] or types.unknown
+	end
+
+	local function describe(ty: type): string
+		if ty:is("singleton") then
+			local value = ty:value()
+
+			return if type(value) == "string" then '"' .. value .. '"' else tostring(value)
+		end
+
+		if ty:is("table") then
+			return if ty:indexer() then "a list or a map" else "a table of fields"
+		end
+
+		if ty:is("extern") then
+			return "a Roblox " .. tostring(ty.tag) .. " type"
+		end
+
+		return "a " .. tostring(ty.tag)
+	end
+
+	local function branded(ty: type): boolean
+		if not ty:is("table") then
+			return false
+		end
+
+		local count = 0
+
+		for key in ty:properties() do
+			local name = key:value()
+
+			if name ~= "__nwTrusted" and name ~= "__nwUntrusted" then
+				return false
+			end
+
+			count += 1
+		end
+
+		return count > 0
+	end
+
+	--[[ `request` is the whole payload, and reads as a noun; a part of it reads as code. ]]
+	local function spelt(path: string): string
+		return if path == "request" then "the request" else "`" .. path .. "`"
+	end
+
+	--[[ Why `given`, a part of the payload, cannot be handed where the check asks for `wanted` —
+	     as the words the message needs — or nil when it can. `path` names the part. ]]
+	local function unfit(given: type, wanted: type, path: string): string?
+		if wanted:is("any") or wanted:is("unknown") or wanted:is("generic") then
+			return nil
+		end
+
+		if given:is("any") or given:is("unknown") or given:is("never") or given:is("generic") then
+			return nil
+		end
+
+		if given:issubtypeof(wanted) then
+			return nil
+		end
+
+		if wanted:is("intersection") then
+			for _, part in wanted:components() do
+				if not branded(part) then
+					local why = unfit(given, part, path)
+
+					if why then
+						return why
+					end
+				end
+			end
+
+			return nil
+		end
+
+		if given:is("union") then
+			for _, part in given:components() do
+				local why = unfit(part, wanted, path)
+
+				if why then
+					return why
+				end
+			end
+
+			return nil
+		end
+
+		if wanted:is("union") then
+			for _, part in wanted:components() do
+				if unfit(given, part, path) == nil then
+					return nil
+				end
+			end
+
+			return spelt(path) .. " is " .. describe(given) .. ", which is none of the shapes the check takes"
+		end
+
+		if given:is("table") and wanted:is("table") then
+			for key, property in wanted:properties() do
+				local need = property.read
+				local name = tostring(key:value())
+
+				if need and name ~= "__nwTrusted" and name ~= "__nwUntrusted" then
+					local have = given:readproperty(key)
+
+					if have then
+						local why = unfit(have, need, path .. "." .. name)
+
+						if why then
+							return why
+						end
+					elseif not types.singleton(nil):issubtypeof(need) then
+						return "the check reads `"
+							.. path
+							.. "."
+							.. name
+							.. "`, and this channel's `"
+							.. tostring(field:value())
+							.. "` has no field `"
+							.. name
+							.. "`"
+					end
+				end
+			end
+
+			local asked = wanted:indexer()
+			local held = given:indexer()
+
+			if asked and held then
+				return unfit(held.readresult, asked.readresult, path .. "[…]")
+			end
+
+			return nil
+		end
+
+		--[[ An optional field read by a check that takes the value alone: the commonest way to
+		     arrive here, and "is a nil" is not what to tell its author. ]]
+		if given:is("nil") then
+			return spelt(path)
+				.. " is optional on this channel and may be nil, and the check takes "
+				.. describe(wanted)
+				.. " without allowing for that"
+		end
+
+		return spelt(path)
+			.. " is "
+			.. describe(given)
+			.. " on this channel, and the check takes "
+			.. describe(wanted)
+	end
+
+	local members = if authorize:is("union") then authorize:components() else { authorize }
+
+	for _, member in members do
+		local request = if member:is("any") then types.unknown else requestOf(member)
+
+		if not request then
+			error(
+				"nw."
+					.. named
+					.. " needs `authorize` to be a policy, and this is "
+					.. (if member:is("nil") then "one that may be nil" else describe(member))
+					.. ". Build one with nw.policy(function() return function(ctx, request) return "
+					.. "nw.allow() end end), or compose several with nw.all. A bare function is not "
+					.. "a policy until nw.policy wraps it, and a policy that may be nil is a channel "
+					.. "that may have none: decide before the declaration, not inside it."
+			)
+		end
+
+		local why = unfit(payload, request :: type, "request")
+
+		if why then
+			error(
+				"nw."
+					.. named
+					.. "'s `authorize` is a policy written for another payload: "
+					.. why
+					.. ". The check would run on every request reading what this channel does not "
+					.. "carry. Type its second parameter as this channel's own payload — "
+					.. "function(ctx: nw.Ctx, request: Payload), with Payload the type the schema in `"
+					.. tostring(field:value())
+					.. "` decodes to — or leave it unannotated or `unknown` in a policy that reads "
+					.. "only ctx."
+			)
+		end
+	end
+
+	return types.singleton(true)
+end
+
 --[=[
 	@type CommandPayload<S> S
 	@within Channel
@@ -432,9 +701,10 @@ end
 
 	:::caution
 	A type function: it runs in the analyzer and has no runtime half. A declaration with no `rate`,
-	no `authorize`, no `data`, or a key the class does not take raises there, and the message is
-	printed as a type error on the `nw.command` line. `Channel.command` refuses most of the same
-	mistakes again at load.
+	no `authorize`, no `data`, or a key the class does not take raises there, and so does an
+	`authorize` that is not a policy or whose check is typed for another payload (`bindPolicy`).
+	The message is printed as a type error on the `nw.command` line. `Channel.command` refuses most
+	of the same mistakes again at load — not the last one, which only a type can see.
 	:::
 ]=]
 -- selene: allow(undefined_variable)
@@ -453,7 +723,12 @@ export type function CommandPayload(spec)
 
 	permit(spec, command, types.singleton("data,rate,burst,maxBytes,authorize"))
 
-	return requireData(spec, command, types.singleton("data"), types.singleton("what the client sends"))
+	local payload =
+		requireData(spec, command, types.singleton("data"), types.singleton("what the client sends"))
+
+	bindPolicy(spec, command, payload, types.singleton("data"))
+
+	return payload
 end
 
 --[=[
@@ -492,7 +767,8 @@ end
 
 	:::caution
 	A type function, run in the analyzer: a `nw.query` declaration with no `rate`, `authorize`,
-	`timeout` or `args`, or with a key the class does not take, is a type error on that line.
+	`timeout` or `args`, with a key the class does not take, or with an `authorize` that is not a
+	policy or whose check is typed for another payload than `args`, is a type error on that line.
 	:::
 ]=]
 -- selene: allow(undefined_variable)
@@ -514,21 +790,44 @@ export type function QueryArgs(spec)
 
 	permit(spec, query, types.singleton("args,returns,rate,burst,maxBytes,timeout,authorize"))
 
-	return requireData(spec, query, types.singleton("args"), types.singleton("the request"))
+	local payload = requireData(spec, query, types.singleton("args"), types.singleton("the request"))
+
+	bindPolicy(spec, query, payload, types.singleton("args"))
+
+	return payload
 end
 
 --[=[
 	@type QueryReturns<S> S
 	@within Channel
+
+	:::caution
+	A type function, run in the analyzer: a `returns` whose payload may be nil — a `t.optional`
+	with no default — is a type error on the `nw.query` line, as it is a raise at load. An optional
+	*with* a default decodes to the inner type alone, so only the load-time check sees that one.
+	:::
 ]=]
 -- selene: allow(undefined_variable)
 export type function QueryReturns(spec)
-	return requireData(
-		spec,
-		types.singleton("query"),
-		types.singleton("returns"),
-		types.singleton("the reply")
-	)
+	local payload =
+		requireData(spec, types.singleton("query"), types.singleton("returns"), types.singleton("the reply"))
+
+	--[[ The load-time refusal's own sentence (`Channel.query`), so a game reads the same advice
+	     from either layer. Only a union is asked: `nil` alone is not a payload any schema has. ]]
+	if payload:is("union") then
+		for _, part in payload:components() do
+			if part:is("nil") then
+				error(
+					"nw.query cannot return an optional at the top level. invoke() reports failure by "
+						.. "returning nil, so an answer that may itself be nil cannot be told apart from a "
+						.. "call that never came back. Wrap it, and the absence becomes a field that says "
+						.. "so: returns = t.struct({ found = t.boolean, value = t.optional(...) })."
+				)
+			end
+		end
+	end
+
+	return payload
 end
 
 --[=[
@@ -577,13 +876,46 @@ export type function ReplicatePayload(spec)
 		)
 	end
 
-	if not propertyOf(spec, types.singleton("store")) then
+	local store = propertyOf(spec, types.singleton("store"))
+
+	if not store then
 		error(
 			"nw.replicate needs `store`, from nw.store: nw.store.of(table), "
 				.. "nw.store.charm(atom) or nw.store.replica(replicas). netweave does "
 				.. "not own the state it replicates — the game already has somewhere to keep it, and a "
 				.. "library that demands that be torn out to get delta compression will not be used."
 		)
+	end
+
+	--[[ The shape `requireStore` asks for at load, asked of the type: `store = {}` and
+	     `store = { subjects = 1, read = 2 }` were both present, and present was all this checked
+	     (M6 audit, `M6-37`). `any` passes, as everywhere else.
+
+	     Only a plain table is asked. A store that is an object — `setmetatable({}, Class)` with
+	     `subjects` and `read` on the class — answers both at run time through `__index`, and
+	     `readproperty` does not follow one: measured, such a store was refused here on a
+	     declaration that loads. Rather than walk a metatable chain in a type function, anything
+	     with a metatable, and any intersection or union, is left to `requireStore`. ]]
+	local plain = store:is("table") and store:metatable() == nil
+	local shapeless = store:is("number")
+		or store:is("string")
+		or store:is("boolean")
+		or store:is("nil")
+		or store:is("function")
+		or store:is("singleton")
+
+	if plain or shapeless then
+		local subjects = if plain then store:readproperty(types.singleton("subjects")) else nil
+		local read = if plain then store:readproperty(types.singleton("read")) else nil
+
+		if not subjects or not subjects:is("function") or not read or not read:is("function") then
+			error(
+				"nw.replicate needs `store` to be a store, and this has no `subjects()` and "
+					.. "`read(subject)` functions. Build one with nw.store.of(table), "
+					.. "nw.store.charm(atom) or nw.store.replica(replicas) — or pass a table of your "
+					.. "own with those two functions, because a store is a shape and not a dependency."
+			)
+		end
 	end
 
 	return requireData(spec, class, types.singleton("data"), types.singleton("what is replicated"))
@@ -716,10 +1048,34 @@ end
 	server view. Guarantee G3 is this type function and the branch it feeds in `src/api/View.luau`.
 
 	:::caution
-	A type function, run in the analyzer: a declaration with no `audience`, or with one whose type
-	has no `scope`, is a type error on that line.
+	A type function, run in the analyzer: a declaration with no `audience`, or with one that did not
+	come from `nw.audience` — a table with no singleton `scope`, with no `kind`, or whose `scope`
+	and `kind` disagree — is a type error on that line. An audience that is one of several, or
+	whose scope the analyzer cannot see, is `"subset"`: the channel has no `broadcast`.
 	:::
 ]=]
+--[[
+	**What this answers when the scope is not one singleton** (M6 audit, `M6-36` and `M6-38`).
+
+	It used to return whatever `scope` was typed as, and `View`'s mapper then called `:value()` on
+	it. So `audience = if hard then nw.audience.everyone else nw.audience.owner` — two real
+	audiences, which the runtime takes — was `type.readproperty: expected self to be a table`
+	here; `nw.Audience<"everyone" | "subset">` was `type.value: expected self to be a singleton, but
+	got union instead` on the namespace and on every view of every channel in it; and a literal
+	`{ scope = "nobody", kind = "everyone" }` passed, because `"nobody"` is a `string` and a string
+	has a `scope`.
+
+	The question G3 asks is whether the audience is *provably* everyone. So anything short of that
+	is `"subset"`, the answer that leaves `broadcast` off the view: a union with one member that
+	is not everyone, a scope typed as a union, a scope typed `any`. That is the safe direction —
+	`publish(subject, value)` reaches whoever the audience really is at run time, and the type
+	only ever withholds the method that names nobody.
+
+	And a table whose scope is not a singleton at all, or which has no `kind`, or whose two fields
+	disagree, is not something `nw.audience` built: the four values there are the only ones whose
+	`scope` and `kind` are both singletons that agree. `Channel`'s load-time check asks the same by
+	identity, which is the half that sees a table annotated `nw.Audience<S>` by hand.
+]]
 -- selene: allow(undefined_variable)
 export type function OutboundScope(spec)
 	local audience = propertyOf(spec, types.singleton("audience"))
@@ -733,18 +1089,90 @@ export type function OutboundScope(spec)
 		)
 	end
 
-	local scope = types.copy(audience):readproperty(types.singleton("scope"))
+	local advice = "`audience` must come from nw.audience: use nw.audience.everyone, "
+		.. "nw.audience.owner, nw.audience.nearby(studs) or nw.audience.select(fn). A table written "
+		.. "by hand will not do, because the scope has to be a singleton in the type for `broadcast` "
+		.. "to exist only where it is safe (guarantee G3), and because who a channel reaches is "
+		.. "decided by a second field the scope has to agree with."
 
-	if not scope then
-		error(
-			"`audience` must come from nw.audience: use nw.audience.everyone, nw.audience.owner, "
-				.. "nw.audience.nearby(studs) or nw.audience.select(fn). A plain table will not do, "
-				.. "because the scope has to be a singleton in the type for `broadcast` to exist only "
-				.. "where it is safe (guarantee G3)."
-		)
+	--[[ Whether one audience type is provably everyone. Raises for a type no `nw.audience` value
+	     has. ]]
+	local function everyone(one: type): boolean
+		if one:is("any") then
+			return false
+		end
+
+		if not one:is("table") then
+			error(
+				if one:is("nil")
+					then "this channel's `audience` may be nil, and a channel that may have no "
+						.. "audience has no recipients it can name. Decide which nw.audience value "
+						.. "it is before the declaration (guarantee G3)."
+					else advice
+			)
+		end
+
+		local scope = one:readproperty(types.singleton("scope"))
+		local kind = one:readproperty(types.singleton("kind"))
+
+		if not scope or not kind then
+			error(advice)
+		end
+
+		--[[ `nw.Audience<any>`, and `nw.Audience<"everyone" | "subset">`: real audiences, typed
+		     more widely than the value. Not provably everyone. ]]
+		if scope:is("any") then
+			return false
+		end
+
+		if scope:is("union") then
+			for _, part in scope:components() do
+				if not part:is("singleton") or (part:value() ~= "everyone" and part:value() ~= "subset") then
+					error(advice)
+				end
+			end
+
+			return false
+		end
+
+		if not scope:is("singleton") or (scope:value() ~= "everyone" and scope:value() ~= "subset") then
+			error(advice)
+		end
+
+		local wide = scope:value() == "everyone"
+
+		--[[ `kind` is a singleton only on a table written out by hand with both fields cast; on
+		     a `nw.Audience<S>` it is the union of all four, and says nothing. ]]
+		if kind:is("singleton") and (kind:value() == "everyone") ~= wide then
+			error(
+				"this `audience` says scope "
+					.. tostring(scope:value())
+					.. " and kind "
+					.. tostring(kind:value())
+					.. ", and the two disagree: the scope decides whether `broadcast` exists and "
+					.. "the kind decides who is sent to. Use the value nw.audience builds — "
+					.. "nw.audience.everyone, nw.audience.owner, nw.audience.nearby(studs) or "
+					.. "nw.audience.select(fn) — which cannot disagree with itself."
+			)
+		end
+
+		return wide
 	end
 
-	return scope
+	local declared = types.copy(audience)
+	local wide = true
+
+	if declared:is("union") then
+		for _, part in declared:components() do
+			if not everyone(part) then
+				wide = false
+			end
+		end
+	else
+		wide = everyone(declared)
+	end
+
+	return types.singleton(if wide then "everyone" else "subset")
 end
 
 --[[ Asked of the type library rather than repeated here: a table with a string `kind` used to pass
@@ -1011,21 +1439,40 @@ local function checkedUnreliable(spec: any, class: string): boolean
 end
 
 --[[
-	Does: returns `spec.audience` after checking that it is a table with a string `scope`. That is
-	      the shape `nw.audience` builds; nothing here checks that it came from there.
+	Does: returns `spec.audience` after checking that `nw.audience` built it: one of the two
+	      constants, or what `nearby` or `select` returned.
 	Effects: none.
-	On error: raises "nw.<class> needs an audience", naming the game's line (`Blame.level`). Game
-	          source, never wire data.
+	On error: raises, naming the game's line (`Blame.level`): "nw.<class> needs an audience" when
+	          there is none, and "nw.<class> was given an audience that nw.audience did not build" for
+	          any other value, a table of the right shape included. Game source, never wire data.
 	Requires: `spec` is a table. Called directly from a constructor.
+
+	~~A table with a string `scope`~~ was all this asked, and the two fields of an audience are
+	read by two different parts: `scope` by the views, to decide whether `broadcast` exists, and
+	`kind` by `Recipients`, to decide who is sent to. A table written by hand could make them
+	disagree — `{ scope = "nobody", kind = "everyone" }` built a channel with no `broadcast` whose
+	`publish(player, value)` went to every player (M6 audit, `M6-36`). Asking by identity rather
+	than checking the pair, because `nw.audience` is four values that cannot disagree and a fifth
+	spelling is one more thing to keep right — and the type layer already said so in words.
 ]]
 local function requireAudience(spec: any, class: string): any
 	local audience = spec.audience
 
-	if type(audience) ~= "table" or type(audience.scope) ~= "string" then
+	if audience == nil then
 		error(
 			`nw.{class} needs an audience. Use nw.audience.everyone, nw.audience.owner, `
 				.. `nw.audience.nearby(studs) or nw.audience.select(fn). There is no default: `
 				.. `netweave guarantee G3.`,
+			Blame.level(3)
+		)
+	end
+
+	if not Audience.isAudience(audience) then
+		error(
+			`nw.{class} was given an audience that nw.audience did not build, a {typeof(audience)}. `
+				.. `Use nw.audience.everyone, nw.audience.owner, nw.audience.nearby(studs) or `
+				.. `nw.audience.select(fn): a table written by hand can name one set of players to `
+				.. `the type and another to the transport, and those four cannot (guarantee G3).`,
 			Blame.level(3)
 		)
 	end
@@ -1494,7 +1941,8 @@ end
 	@error "nw.state takes one table, its declaration ..." -- `spec` is not a table
 	@error "nw.state forbids ..." -- `rate`, `burst`, `maxBytes`, `authorize`, `args`, `returns` or `timeout` is present
 	@error "nw.state needs data to be a netweave type, got ..." -- `data` is not a netweave type
-	@error "nw.state needs an audience ..." -- `audience` is not a table with a string `scope`
+	@error "nw.state needs an audience ..." -- `audience` is missing
+	@error "nw.state was given an audience that nw.audience did not build ..." -- `audience` is anything but `nw.audience.everyone`, `nw.audience.owner`, or what `nw.audience.nearby` or `nw.audience.select` returned; a table with the same fields is not one
 	@error "nw.state takes unreliable as a boolean, got ..." -- `unreliable` is neither a boolean nor nil
 ]=]
 function Channel.state<S>(spec: S): Channel<"state", OutboundScope<S>, OutboundPayload<S, "state">, nil, nil>
@@ -1709,7 +2157,8 @@ end
 	@error "nw.replicate forbids ..." -- `rate`, `burst`, `maxBytes`, `authorize`, `args`, `returns`, `timeout` or `unreliable` is present
 	@error "nw.replicate needs data to be a netweave type, got ..." -- `data` is not a netweave type; the same for `subject`
 	@error "nw.replicate cannot key its values by a ... subject" -- `subject` is a struct, array, map, set, union, buffer, vector2, vector3, cframe, color3 or optional
-	@error "nw.replicate needs an audience ..." -- `audience` is not a table with a string `scope`
+	@error "nw.replicate needs an audience ..." -- `audience` is missing
+	@error "nw.replicate was given an audience that nw.audience did not build ..." -- `audience` is anything but `nw.audience.everyone`, `nw.audience.owner`, or what `nw.audience.nearby` or `nw.audience.select` returned; a table with the same fields is not one
 	@error "nw.replicate needs `store`, and got ..." -- `store` is not a table with `subjects` and `read` functions
 ]=]
 function Channel.replicate<S>(spec: S): Channel<
@@ -1801,7 +2250,8 @@ end
 	@error "nw.event takes one table, its declaration ..." -- `spec` is not a table
 	@error "nw.event forbids ..." -- `rate`, `burst`, `maxBytes`, `authorize`, `args`, `returns` or `timeout` is present
 	@error "nw.event needs data to be a netweave type, got ..." -- `data` is not a netweave type
-	@error "nw.event needs an audience ..." -- `audience` is not a table with a string `scope`
+	@error "nw.event needs an audience ..." -- `audience` is missing
+	@error "nw.event was given an audience that nw.audience did not build ..." -- `audience` is anything but `nw.audience.everyone`, `nw.audience.owner`, or what `nw.audience.nearby` or `nw.audience.select` returned; a table with the same fields is not one
 	@error "nw.event takes unreliable as a boolean, got ..." -- `unreliable` is neither a boolean nor nil
 ]=]
 function Channel.event<S>(spec: S): Channel<"event", OutboundScope<S>, OutboundPayload<S, "event">, nil, nil>

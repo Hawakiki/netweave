@@ -157,11 +157,14 @@ end)
 	and a function type is contravariant in its parameters, so a check taking `unknown` is usable
 	wherever one taking `Equip` is wanted and `nw.all(policy.alive, policy.ownsSlot)` composes.
 
-	`any` is the one spelling still to avoid **inside `nw.all`**, and that is Luau rather than
+	~~`any` is the one spelling still to avoid **inside `nw.all`**, and that is Luau rather than
 	netweave. Measured while closing item 43 and D-8: as a channel's only policy it is clean now,
 	and composed through `nw.all` it still reaches the class type function as `*error-type*` — with
 	two healthy siblings in the same namespace, thirteen diagnostics, three of them the siblings'
-	own views. `unknown` is clean in both positions.
+	own views. `unknown` is clean in both positions.~~ **`any` composes too, since the M6 audit**
+	(`M6-38`): `nw.all` takes each member as its own generic and `Policy.Composed` steps over the
+	ones that ask nothing, so a check written `function()` — a `Policy<any>` — sits beside a typed
+	one. `tests/api_ok.luau` holds both spellings; `unknown` stays the word this tutorial writes.
 ]]
 
 policy.ownsSlot = nw.policy(function(config)

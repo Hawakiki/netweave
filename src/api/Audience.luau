@@ -30,6 +30,28 @@
 
 local Audience = {}
 
+--[[
+	Every audience this module has built, and nothing else. Weak keys, so a `nearby` or a `select`
+	made for a channel that was never declared is collected with nothing holding it here.
+
+	`Channel` asks through `isAudience` rather than reading the shape, because the shape is two
+	fields read by two different parts — `scope` by the views, `kind` by the transport — and a
+	table written by hand can make them disagree (M6 audit, `M6-36`). A frozen table from one of
+	the four constructors cannot.
+]]
+local built: { [any]: true } = setmetatable({}, { __mode = "k" }) :: any
+
+--[[
+	Does: records `audience` as one this module built, and returns it
+	Effects: adds a weak entry to `built`
+	On error: none
+	Requires: called only by this module's own constructors, on the frozen table each returns
+]]
+local function made<S>(audience: S): S
+	built[audience] = true
+	return audience
+end
+
 --[=[
 	@type Scope "everyone" | "subset"
 	@within Audience
@@ -50,6 +72,13 @@ export type Scope = "everyone" | "subset"
 	`select` runs per publish, and on a replicated channel per subject per tick. An expensive
 	selector is charged to every one of those; nothing caches it yet (`PLAN-M5`).
 	:::
+
+	:::caution
+	**A type for a value this module built, not a shape to fill in.** A channel takes
+	[Audience.everyone], [Audience.owner], or what [Audience.nearby] or [Audience.select] returned,
+	and refuses any other table at load — one with these same fields included — because `scope`
+	and `kind` are read by different parts and a table written by hand can make them disagree.
+	:::
 ]=]
 export type Audience<S> = {
 	scope: S,
@@ -64,10 +93,10 @@ export type Audience<S> = {
 
 	Every connected player. The only audience that permits `broadcast`.
 ]=]
-Audience.everyone = table.freeze({
+Audience.everyone = made(table.freeze({
 	scope = "everyone" :: "everyone",
 	kind = "everyone" :: "everyone",
-}) :: Audience<"everyone">
+}) :: Audience<"everyone">)
 
 --[=[
 	@prop owner Audience<"subset">
@@ -76,10 +105,10 @@ Audience.everyone = table.freeze({
 	The player the published subject belongs to, and nobody else. The right default for anything
 	that is per-player state — inventory, cooldowns, currency.
 ]=]
-Audience.owner = table.freeze({
+Audience.owner = made(table.freeze({
 	scope = "subset" :: "subset",
 	kind = "owner" :: "owner",
-}) :: Audience<"subset">
+}) :: Audience<"subset">)
 
 --[=[
 	@within Audience
@@ -111,11 +140,11 @@ function Audience.nearby(studs: number): Audience<"subset">
 		)
 	end
 
-	return table.freeze({
+	return made(table.freeze({
 		scope = "subset" :: "subset",
 		kind = "nearby" :: "nearby",
 		radius = studs,
-	}) :: Audience<"subset">
+	}) :: Audience<"subset">)
 end
 
 --[=[
@@ -155,11 +184,26 @@ function Audience.select(chooser: (subject: any) -> { Player }): Audience<"subse
 		)
 	end
 
-	return table.freeze({
+	return made(table.freeze({
 		scope = "subset" :: "subset",
 		kind = "select" :: "select",
 		select = chooser,
-	}) :: Audience<"subset">
+	}) :: Audience<"subset">)
+end
+
+--[=[
+	@within Audience
+	@function isAudience
+	@param value any
+	@return boolean
+	@private
+
+	Whether this module built `value`: one of the two constants, or what [Audience.nearby] or
+	[Audience.select] returned. Not a shape test — a table with the same fields is not one.
+	`Channel` asks it of every `audience` a declaration names.
+]=]
+function Audience.isAudience(value: any): boolean
+	return built[value] == true
 end
 
 return table.freeze(Audience)

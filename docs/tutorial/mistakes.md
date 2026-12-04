@@ -83,7 +83,7 @@ refused, and the failure is reported once at `handler`. The seam still works for
 inside the check also works and is cached, but its first call runs the module body inside the
 receive loop, and a check must not yield.
 
-## 4. Reusing a payload-agnostic policy, then "fixing" it with `any`
+## 4. Reusing a payload-agnostic policy, then "fixing" it with `any` — ~~thirteen diagnostics~~ both spellings answered since M6
 
 ```lua
 policy.alive = nw.policy(function()
@@ -106,6 +106,16 @@ policy `any` is harmless since `PLAN-M5` phase 1, which is not a reason to write
 goes on every channel — `Policy<T>` is an intersection, so contravariance applies (Step 3).
 ~~The schema-witness helper, `alive(Offer)`, `alive(Decision)`, `alive(t.u16)`, so each channel gets
 its own `Policy<T>`.~~
+
+**What happens now, since the M6 audit.** Both halves of the snippet changed, and each was
+re-measured against the source for this correction. The first — a check annotated for `Offer`,
+attached to the `decide` command — is no longer "expected Policy, got Policy": the declaration is
+refused in netweave's own words, `nw.command's authorize is a policy written for another payload:
+the check reads request.to, and this channel's data has no field to`, on that channel's line. The
+second — the `any` — composes: `nw.all` takes each member as its own type and steps over one that
+asks nothing, so the namespace beside it keeps its views and a handler on a sibling channel keeps
+its payload type. `unknown` is still what to write, because it is the word that says the check does
+not look; `any` is merely no longer a trap.
 
 ## 5. Yielding inside a `command` handler — ~~quiet~~ reported at `handler` since M5
 

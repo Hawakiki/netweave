@@ -160,6 +160,88 @@ export type Configured<T> = {
 
 export type Policy<T> = Configured<T> & ((config: any) -> Configured<T>)
 
+--[=[
+	@type Composed<A, B, C, D, E, F, G, H> T
+	@within Policy
+
+	@error "nw.all takes policies, and argument N is not one ..." -- an argument's type has no `__nwCheck` function: a bare function, a number, a schema, a policy that may be nil
+
+	The request type a composition takes: what [Policy.all]'s first eight arguments each ask of the
+	request, intersected. Applied for you by `nw.all`; a position that was not passed is `unknown`.
+
+	```lua
+	nw.all(policy.alive, policy.ownsSlot)   -- Configured<Equip>: only ownsSlot names its request
+	nw.all(policy.alive, policy.alive)      -- Configured<any>: neither does
+	```
+
+	A member whose check takes no request, or takes it as `any` or `unknown`, asks nothing and adds
+	nothing. Two members written for different payloads give the intersection of both, which no
+	channel's `data` satisfies — so the mismatch is reported where the composition is attached, by
+	`nw.command` or `nw.query`, and names the field.
+
+	:::caution
+	A `type function`: the analyzer evaluates it at each `nw.all(...)` call and nothing runs in the
+	game. The error is a type error at that line, under Luau's new type solver only. A member typed
+	`any` is passed over without one, and [Policy.all]'s own runtime check is what refuses a value
+	that is not a policy there.
+	:::
+]=]
+--[[
+	Reads `__nwCheck` through the intersection a bare policy is, for the reason `carrierOf` gives in
+	`src/types/init.luau`: to a type function `Policy<T>` is not a table. Written out here rather
+	than shared because a type function body reaches nothing but the `types` library.
+
+	`any` when no member names a request, not `unknown`: `Configured<T>` is invariant in `T`, so a
+	`Configured<unknown>` could not be annotated `nw.Configured<Kit>`, which is what a composition
+	of payload-agnostic policies has always been allowed to be.
+]]
+-- selene: allow(undefined_variable)
+export type function Composed(a: type, b: type, c: type, d: type, e: type, f: type, g: type, h: type)
+	local request: type? = nil
+	local members: { type } = { a, b, c, d, e, f, g, h }
+
+	for index, member in members do
+		--[[ `unknown` is a position nothing was passed in; `any` is a policy built where the
+		     analyzer could not follow, which the runtime check answers for. ]]
+		if member:is("any") or member:is("unknown") then
+			continue
+		end
+
+		local carrier = member
+
+		if member:is("intersection") then
+			for _, part in member:components() do
+				if part:is("table") and part:readproperty(types.singleton("__nwCheck")) then
+					carrier = part
+				end
+			end
+		end
+
+		local check = if carrier:is("table") then carrier:readproperty(types.singleton("__nwCheck")) else nil
+
+		if not check or not check:is("function") then
+			error(
+				"nw.all takes policies, and argument "
+					.. tostring(index)
+					.. " is not one. Every argument has to come from nw.policy or from another nw.all "
+					.. "— nw.all(policy.alive, policy.ownsSlot({ slots = 3 })) — because a policy "
+					.. "carries the check netweave calls. A bare function is not one: wrap it as "
+					.. "nw.policy(function() return theFunction end). A policy that may be nil is "
+					.. "not one either: decide which it is before the declaration."
+			)
+		end
+
+		local taken = ((check :: type):parameters().head or {}) :: { type }
+		local each = taken[2]
+
+		if each and not each:is("any") and not each:is("unknown") and each ~= request then
+			request = if request then types.intersectionof(request, each) else each
+		end
+	end
+
+	return request or types.any
+end
+
 --[[
 	One record for every verdict in the process. A policy returns it, the caller reads `ok`,
 	`value` and `reason` into locals before doing anything else, and the next policy overwrites it.
@@ -187,13 +269,38 @@ local VERDICT: Verdict = {
 	```
 
 	Passing a value is how a policy becomes a *narrowing* step rather than only a gate: clamp a
-	number, resolve an id to the object it names, drop a field the caller must not set.
+	number, ~~resolve an id to the object it names,~~ drop a field the caller must not set.
+
+	:::caution
+	**The value has to be one the channel's own schema accepts**, and nothing checks that it is.
+	The handler's parameter is typed from the channel's `data` — `Trusted<T>` — whatever was passed
+	here, and what is passed here is what the handler is called with: `nw.allow("x")` on a channel
+	of structs hands the handler a string typed as the struct, and `nw.allow({ slot = 99 })` on a
+	`t.u8(0, 8)` field hands it a 99. So a policy narrows *within* the payload: the same fields,
+	each still inside what its type declares. "Resolve an id to the object it names" used to be
+	suggested here and is the one thing this cannot do — the object is not the payload's type —
+	so do it in the handler. The brand says a value was decoded against the schema and passed the
+	policy; what the policy then hands on is the policy's own word (M6 audit, `M6-33`).
+	:::
 
 	:::caution
 	It returns the one shared [Policy.Verdict] record after overwriting it, so an earlier verdict
 	still held is now this one.
 	:::
 ]=]
+--[[
+	**Why the value is not checked against the schema again.** Measured for `M6-33`: a policy on
+	`t.struct({ slot = t.u8(0, 8) })` returned `nw.allow({ slot = 1003, admin = true })` and the
+	handler, typed `Trusted<{ slot: number }>`, was called with it. A second `check` before the
+	handler would refuse that spelling and close nothing: the same policy can write
+	`request.slot = 1003` and return `nw.allow()`, with no value to check and the same result. The
+	policy is the game's own code holding the payload by reference, so the only honest statement is
+	about what the brand means, and that is the caution above.
+
+	The type cannot carry it either. `Verdict` is one shared record for every channel in the
+	process, so it has no payload parameter to bind `value` to, and giving it one means a verdict
+	type per channel through `Check<T>`, `Policy<T>` and every policy a game has written.
+]]
 function Policy.allow(value: any?): Verdict
 	VERDICT.ok = true
 	VERDICT.value = value
@@ -399,7 +506,7 @@ local NOT_A_VERDICT = "a policy in nw.all returned something other than a verdic
 	@within Policy
 	@function all
 	@param ... Configured<T> -- a policy, bare or reconfigured; evaluated left to right
-	@return Configured<T> -- attachable as `authorize` or to another `nw.all`; it cannot be called
+	@return Configured<Composed<...>> -- attachable as `authorize` or to another `nw.all`; it cannot be called
 
 	Every policy must allow. The first denial wins and the rest do not run.
 
@@ -426,11 +533,31 @@ local NOT_A_VERDICT = "a policy in nw.all returned something other than a verdic
 	cost of the channel.
 	:::
 
+	:::caution
+	**Eight members are typed; any number run.** The request type of the composition — what
+	`nw.command` holds against its `data` — is worked out from the first eight arguments
+	([Policy.Composed]). A ninth and later member is composed and runs like the rest, and its
+	request type is not asked: a policy written for another payload is not noticed there. Nest
+	the compositions — `nw.all(nw.all(a, b), c)` — to keep every member in view.
+	:::
+
 	@error "nw.all composes policies and was given none ..." -- called with no arguments
 	@error "nw.all takes policies; argument ... is a ..." -- an argument that did not come from `nw.policy` or `nw.all`
 	@error "this policy takes no configuration ..." -- the result was called; raised by that call, not by `nw.all`
 ]=]
-function Policy.all<T>(...: Configured<T>): Configured<T>
+--[[
+	Does: the runtime half of `nw.all`. Reads every argument, flattens the members' checks into one
+	      array and their server stages into one list, and returns a policy whose check runs the
+	      members in order. Its type is given to it below, as `Policy.all`
+	Effects: none at build beyond the tables it returns; the composition keeps each member's check
+	         by reference and copies each member's stages
+	On error: raises at level 2, which is the game's `nw.all(...)` line: for no arguments, and for
+	          an argument that is not a policy — a nil among them, which is why this takes `...`
+	          and counts with `select("#")` rather than naming eight parameters. Game source, never
+	          wire data
+	Requires: none
+]]
+local function all(...: any): any
 	local count = select("#", ...)
 
 	if count == 0 then
@@ -446,7 +573,7 @@ function Policy.all<T>(...: Configured<T>): Configured<T>
 	     pack and never a nested composition. ]]
 	--[[ `table.create` yields `{unknown}` and Luau arrays are invariant, so the cast is the only
 	     way to pre-size this rather than growing it element by element. ]]
-	local checks: { Check<T> } = (table.create(count) :: any) :: { Check<T> }
+	local checks: { Check<any> } = (table.create(count) :: any) :: { Check<any> }
 
 	--[[ Every member's stages, in member order, so a composed policy's stages are the members'
 	     and `Namespace.runStages` sees the same function for a member attached elsewhere too. ]]
@@ -490,7 +617,7 @@ function Policy.all<T>(...: Configured<T>): Configured<T>
 		rewritten into `nw.allow` and admitted once wrapped, and a member returning nothing raised
 		in the VM's words (M6 audit API-2, M6-30).
 	]]
-	local function composed(ctx: Context.Ctx, payload: T): Verdict
+	local function composed(ctx: Context.Ctx, payload: any): Verdict
 		local current: any = payload
 
 		for index = 1, count do
@@ -515,6 +642,51 @@ function Policy.all<T>(...: Configured<T>): Configured<T>
 
 	return callable(composed, nil, stages)
 end
+
+--[[
+	**Eight generics and a type function, rather than `<T>(...: Configured<T>) -> Configured<T>`.**
+
+	The one-parameter spelling asks the solver to find a single `T` for every member, and it has no
+	answer for the shape the documents themselves teach. A check written `function()` or
+	`function(ctx)` has no request parameter, so `nw.policy` infers `Policy<any>` for it; unified
+	with a policy that names its request, `T` came out as `*error-type* | Menu`, and a spec holding
+	an error type cannot be handed to a type function at all — `nw.command({ authorize =
+	nw.all(alive, ownsSlot) })` was `Type functions do not currently support types of the form
+	'*error-type*'`, on a declaration the runtime accepts and serves (M6 audit, `M6-38`; the same
+	limit `tests/tutorial_ok.luau` used to record as "avoid `any` inside `nw.all`").
+
+	So nothing is unified. Each argument is its own generic, and [Composed] reads the request type
+	out of each and intersects them. Measured before this was chosen, on luau-lsp 1.70.1:
+
+	  * a generic pack handed to the type function as `(A...) -> ()` works until the last argument
+	    is itself a call — `nw.all(alive, ownsSlot({ slots = 3 }))` — and then fails as `unsupported
+	    type pack type`, which is the commonest way a composition is written;
+	  * mapping an inferred `any` to `unknown` in `nw.policy`'s return turns the error type into `No
+	    valid instantiation could be inferred for generic type parameter T`, because `Configured<T>`
+	    is invariant in `T`; making its fields `read` clears that and then infers
+	    `Configured<unknown>` for a composition that names its request, and stops refusing
+	    `local p: nw.Configured<{ y: string }> = nw.all(onlyX)`;
+	  * overloads on `nw.policy` are `ambiguous` for the bare shapes.
+
+	Eight, because a type function takes types and not a pack. The ninth argument onward is typed
+	`Configured<any>` — still required to be a policy, not folded into the request. The optional
+	marks are what let a call pass fewer than eight; an argument left out arrives at [Composed] as
+	`unknown`.
+
+	The cast is the price of the body above taking `...`: a nil among the arguments has to be
+	counted and refused, and eight named parameters cannot tell a nil from an argument left out.
+]]
+Policy.all = all :: <A, B, C, D, E, F, G, H>(
+	a: A,
+	b: B?,
+	c: C?,
+	d: D?,
+	e: E?,
+	f: F?,
+	g: G?,
+	h: H?,
+	...Configured<any>
+) -> Configured<Composed<A, B, C, D, E, F, G, H>>
 
 --[=[
 	@within Policy

@@ -149,8 +149,16 @@ type function channelView(channel: type, side: type, ctx: type): type
 		return value
 	end
 
-	local class = field("__class"):value()
-	local audience = field("__audience"):value()
+	--[[ Read as singletons only when they are. `:value()` on anything else raises the analyzer's
+	     own words — `type.value: expected self to be a singleton, but got union instead` — on the
+	     namespace and on every view call of every channel in it, the honest ones included (M6
+	     audit, `M6-38`). `Channel.OutboundScope` always answers a singleton now, so this is for a
+	     channel type written by hand: a class that is not one of the seven builds no methods, and
+	     an audience that is not provably everyone gets no `broadcast`. ]]
+	local classType = field("__class")
+	local audienceType = field("__audience")
+	local class = if classType:is("singleton") then classType:value() else nil
+	local audience = if audienceType:is("singleton") then audienceType:value() else nil
 	local payload = field("__payload")
 	local response = field("__response")
 	local subject = field("__subject")
@@ -294,7 +302,7 @@ type function channelView(channel: type, side: type, ctx: type): type
 				})
 			)
 		end
-	else
+	elseif class == "state" or class == "event" then
 		if server then
 			view:setproperty(types.singleton("publish"), returns({ types.unknown, types.unknown, payload }))
 
@@ -319,15 +327,18 @@ end
 
 	:::caution
 	A type function: it runs in the analyzer and has no runtime half. A field that is not a channel,
-	or one with no readable type, raises there, and the message is printed as a type error where the
-	namespace is written.
+	one with no readable type, or a table literal with no channels in it raises there, and the
+	message is printed as a type error where the namespace is written.
 	:::
 ]=]
 -- selene: allow(undefined_variable)
 export type function ServerView(declaration, ctx)
 	local result = types.newtable()
+	local count = 0
 
 	for key, property in declaration:properties() do
+		count += 1
+
 		local channel = property.read
 
 		if not channel then
@@ -340,6 +351,17 @@ export type function ServerView(declaration, ctx)
 		end
 
 		result:setproperty(key, channelView(channel, types.singleton("server"), ctx))
+	end
+
+	--[[ `Namespace.declare`'s refusal, where the type can see it (M6 audit, `M6-37`): a table
+	     literal with nothing in it. Asked here and not in `ClientView`, so the line gets one
+	     diagnostic rather than two. A table typed with an indexer is channels the analyzer cannot
+	     name, and is load's to count. ]]
+	if count == 0 and declaration:is("table") and not declaration:indexer() then
+		error(
+			"this namespace declares no channels, so nothing about it can reach the wire. Add at "
+				.. "least one: nw.namespace(name, { fireWeapon = nw.command({ ... }) })."
+		)
 	end
 
 	return result

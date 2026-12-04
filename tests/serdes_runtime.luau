@@ -2880,8 +2880,10 @@ do
 		)
 	end
 
+	--[[ Through `any` since the M6 audit's `M6-37`: `MapPayload` refuses this key at analysis now,
+	     in the same words, and `tests/matrix_reject.luau` holds that half. ]]
 	refusedBy("an optional map key", function()
-		t.map(t.optional(t.u8), t.u8)
+		(t.map :: any)(t.optional(t.u8), t.u8)
 	end, "look it up by")
 
 	--[[ Through `any`, because a struct key does not type-check either — `{ [K]: V }` with a table

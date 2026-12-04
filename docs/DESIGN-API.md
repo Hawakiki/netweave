@@ -21,7 +21,7 @@ That choice narrows the audience, and pretending otherwise would set the wrong e
 | | Fit |
 |---|---|
 | Writes `--!strict`, has used ByteNet/Blink/Zap | **the target.** The declaration is no longer than ByteNet's, and the rate limits and authorization checks they already scatter by hand move into one reviewable place. |
-| Does not use `--!strict`, does not know the solver setting | **not the target.** Half the guarantees are type errors; without the new solver they are nothing, and the user sees analysis errors inside code they did not write (§7) — measured 2026-09-11 with luau-lsp 1.69.0 and `--flag:LuauSolverV2=false`: **390 errors inside `src/`**, `This syntax is not supported` on every `type function` and `read keyword is illegal here` on every read-only field, while `tests/api_reject.luau` yields 76 errors and none of its 24 declared ones. |
+| Does not use `--!strict`, does not know the solver setting | **not the target.** Half the guarantees are type errors; without the new solver they are nothing, and the user sees analysis errors inside code they did not write (§7) — ~~measured 2026-09-11 with luau-lsp 1.69.0 and `--flag:LuauSolverV2=false`: **390 errors inside `src/`**, `This syntax is not supported` on every `type function` and `read keyword is illegal here` on every read-only field, while `tests/api_reject.luau` yields 76 errors and none of its 24 declared ones.~~ **Those numbers were stale, and one was never right** (M6 audit, `M6-49`): the source had grown, and the version was not the cause — 1.69.0 and 1.70.1 count alike. Re-measured 2026-12-04 with luau-lsp 1.70.1 and `--flag:LuauSolverV2=false`, on the tree that closed that audit's type findings: **604 errors over `src/`** — 161 `This syntax is not supported`, 153 `read keyword is illegal here`, the rest what follows from a type that did not reduce — and analysing `tests/api_reject.luau` alone gives 132, **120 of them inside `src/` and 12 in the file**, against the 71 the file declares; none of the twelve is one of its refusals of G1, G2, G3 or G6. A consumer file that breaks all four (`audit-types/probes/old_consumer.luau` in the audit archive) gets 7 diagnostics under the new solver and **none in its own file** under the old one, beside 120 in `src/`. The counts move with every type function added; what does not move is that the old solver reports nothing where the mistake is. |
 
 Blink and Zap serve anyone who can run a CLI. netweave asks for a typed codebase first. That is
 a smaller slice of the ecosystem, chosen on purpose.
@@ -100,6 +100,56 @@ G3 and G6 are what the declaration syntax has to carry.
 Both codegen libraries fail G4 and G5 today: a failed `assert` inside their receive loop aborts
 the whole batch, and neither has a length field to resynchronise on (`RESEARCH §3.8-R`).
 
+### "Type error" means two layers, and load checks what types cannot
+
+Every declaration is checked twice: by the type functions when the file is analysed, and by the
+constructors when it loads. The table above says "type error" because that is the layer that
+reports first and on the line that is wrong — but the two layers do not refuse the same set, and
+until the M6 audit nobody had counted how far apart they were. Its matrix of 130 declarations, one
+mistake each, found them disagreeing on **78**: 74 that analysis accepted and load refused, and 4
+the other way about (`M6-37`).
+
+That matrix is a test now — `tests/matrix_runtime.luau` and `tests/matrix_reject.luau` — with each
+row written once and the four counts asserted, so the number cannot move without a diff saying so:
+
+| | rows | |
+|---|---|---|
+| both accept, or both refuse | 69 | |
+| **analysis accepts, load refuses** | 59 | the documented class, below |
+| analysis refuses, load accepts | 2 | a policy typed for another payload, alone and through `nw.all`: nothing at run time knows what a check's parameter was annotated as, so only analysis can refuse it |
+
+**The 59 are what a type cannot see, not a backlog.** To a type function a number is `number`
+whatever its value, a string is `string` whatever it holds, and a schema's `kind` is the whole
+union of kinds. So everything that depends on a *value* is load's to refuse: a range that is
+backwards or outside its encoding (`t.u8(0, 300)`), a length that is fractional or past the
+ceiling, a string option that is misspelt, a pattern that carries its own anchors or could
+backtrack across a long field, a `t.optional` default the field itself refuses, a `rate` of zero
+or `math.huge`, a `burst` under the rate, a `timeout` that is negative, a namespace name with a
+dot in it, a `nearby` radius that is negative or not a number, a setting out of its range. Each
+raises at the declaration, with the fix in the message, before a packet moves — which is the same
+line, one step later. A few rows are in the class for a neighbouring reason: a `t.literal` map key
+and a default on a `t.literal` (a literal's payload is an enum's, so the kind is what cannot be
+seen), an optional array element without an exact length (the length is a value), and a query
+returning an optional *with* a default (its payload is never nil).
+
+What a type function *can* see cheaply was closed in the same pass, which took the class from 74
+to 59: a nested optional, an empty struct or namespace, numbered entries where names belong, an
+enum variant that is not `true`, a map or set keyed by something that decodes fresh, a query
+returning an optional, a store with no `subjects` and `read`, an `authorize` that is not a policy,
+and an audience that `nw.audience` did not build. And the four where analysis was the stricter
+one are gone or meant: a struct field written `= nil` or built at runtime, and an audience chosen
+between two real ones, are declarations to both layers now; the policy pair above is the two that
+remain.
+
+**An audience is one of four values, to both layers** (`M6-36`). A table with a string `scope` used
+to be enough for the constructor, and the two fields of an audience are read by two different
+parts: `scope` by the views, to decide whether `broadcast` exists, and `kind` by the transport, to
+decide who is sent to. `{ scope = "nobody", kind = "everyone" }` therefore built a channel with no
+`broadcast` whose `publish(player, value)` reached every player. Load asks by identity now —
+`nw.audience.everyone`, `nw.audience.owner`, or what `nearby` and `select` returned — and analysis
+refuses a table whose scope is not a singleton or whose two fields disagree. An audience chosen
+between two of the four at run time is taken by both, and is typed as a subset: no `broadcast`.
+
 ## 2.1 The whole surface, on one page
 
 Six classes, and the class name is the security documentation. What each one requires is what it
@@ -121,8 +171,8 @@ Everything else on the surface:
 | `nw.namespace(name, channels)` | a group of channels, declared once and required by both sides | declare every one at startup; ids depend on all of them (`WIRE-FORMAT.md` §3) |
 | `nw.types` | the schema library: `t.u8`, `t.string(0, 32)`, `t.array`, `t.struct`, `t.enum`, `t.optional`, `t.union`, `t.quantized` | every type is bounded, which is where each channel's byte ceiling comes from |
 | `nw.policy(factory)` | two stages: the factory runs once, the check runs per request | a verdict is `nw.allow(value)` or `nw.deny(reason)`, and `ok == true` or it is a refusal |
-| `nw.all(...)` | composes policies, threading the allowed value onward | it stops at the first denial; the result is an `nw.Configured<T>`, which attaches and cannot be called with a configuration |
-| `nw.audience` | `everyone`, `owner`, `nearby(studs)`, `select(fn)` | only `everyone` gives a channel `broadcast` |
+| `nw.all(...)` | composes policies, threading the allowed value onward | it stops at the first denial; the result is an `nw.Configured<T>`, which attaches and cannot be called with a configuration. Any number of members run; the first eight are typed, so nest compositions past that (§5) |
+| `nw.audience` | `everyone`, `owner`, `nearby(studs)`, `select(fn)` | only `everyone` gives a channel `broadcast`; these four are the only audiences, and a table written by hand is refused by both layers (§2, "what load checks") |
 | `nw.observe(fn)` | every rejection, with its stage | ~~attaching one replaces the default console output~~ attaching one adds to the console output and does not replace it (§9.1); it does not make refusals stop. The callback must not yield: one that does is detached and reported (§9.2) |
 | `nw.configure(settings)` | severities per rule, and numeric limits | a severity governs output and never enforcement |
 | `nw.protocol()` / `nw.signature()` | what both peers must agree on, and the text it is hashed from | a mismatched peer is refused at stage `protocol` |
@@ -728,6 +778,30 @@ return policy
 
 Named values, so they are reusable and unit-testable without a network. `nw.all` composes.
 
+**A policy is held against the channel it is attached to** (M6 audit, `M6-35`; M4 finding 43, which
+`PLAN-M5` recorded closed and was half closed). `authorize` was only asked to be present, so a check
+annotated for `{ y: string }` attached to a channel carrying `{ screen: number }` with no
+diagnostic, and then ran on every request reading a field the payload does not have. The class's
+type function compares the check's request parameter with the payload of `data` — `args`, on a
+query — and refuses a field the channel does not carry, a field of another type, or a payload of
+another shape, naming which. The comparison is by what the check may *read*, so a request that
+names fewer fields than the channel has, or reads one as optional, attaches; one typed `unknown`,
+or not annotated at all, asks nothing and goes on any channel. And `authorize` has to be a policy
+to the analyzer as it does at load: `true`, a bare function and a policy that may be nil were each
+a load error with no type error before it.
+
+**`nw.all` takes each member as its own type** (`M6-38`). It was `<T>(...Configured<T>) ->
+Configured<T>`, and a check written `function()` or `function(ctx)` — the natural spelling of a
+rule that reads only the context — is a `Policy<any>` to Luau. Beside a member that names its
+request, `T` was solved as `*error-type* | Request` and the declaration failed with "Type functions
+do not currently support types of the form '*error-type*'": a correct composition, a message that
+names nothing the author wrote, and the namespace's other channels losing their methods with it.
+The signature is `<A, B, C, D, E, F, G, H>(A, B?, …, H?, ...Configured<any>) ->
+Configured<Composed<A, …, H>>` now, and `Composed` folds the requests of the members that name one
+and steps over the ones that do not. Eight is how many are typed, not how many run: a ninth
+member is composed and executed like the rest and is not folded into the request type, so the
+check against the channel above does not see it. Nest compositions to keep every member in view.
+
 **The factory runs on both sides, and since `PLAN-M5` phase 7 there is a third piece for what may
 run on one.** A declaration file is required by the client too, so a factory that reaches for
 `ServerStorage` crashes the client at load; a first reader ranked that third among the mistakes
@@ -801,6 +875,18 @@ worked, for the reason just given. A channel whose payload you intend to brand c
 Not "this data is well-formed" — the codec already guaranteed that. By the time a handler runs, a
 `t.u8(0, 100)` field **is** in 0..100; anything else was refused at the `parse` stage and the
 handler was never called. `Untrusted<T>` does not mean unvalidated.
+
+**That holds for what came off the wire, and a policy can replace it** (M6 audit, `M6-33`).
+`nw.allow(value)` hands `value` to the next policy and to the handler in place of the decoded
+payload, and nothing checks it against the schema again: the handler's parameter is typed
+`Trusted<T>` whatever the policy passed. So the sentence above is exact for a channel whose
+policies return `nw.allow()` or `nw.allow(request)`, and for one that rewrites, the field is in
+range if the game's own policy kept it there. This is the game's code vouching for the game's own
+value — no peer can reach it — which is why it is a documented edge and not a check: a second
+validation per request would cost every channel for a mistake only a policy author can make, and
+would still not see a policy that mutates the request in place and returns `nw.allow()`. Type the
+value a policy passes on as the channel's payload and the analyzer holds the shape; the ranges are
+the policy's to keep.
 
 It means: **the server has not taken responsibility for this value.** The hazard is authorization
 confusion, not malformed data. Both producers confer trust on that reading — a `command` handler
@@ -1027,9 +1113,16 @@ which would mean the payload type functions returning `unknown` instead of error
 away the analysis-time half of G2 and G3 for a tidier console.
 
 So the guidance is how to read it: **the channel named inside the `ServerView<…>` type is the one to
-fix.** Its own diagnostic is above, at its own line, and it says what to write. The `any`-in-`nw.all`
+fix.** Its own diagnostic is above, at its own line, and it says what to write. ~~The `any`-in-`nw.all`
 case was the one a game hit by accident, and it is gone — `PLAN-M5` phase 3 item 43 made an agnostic
-policy compose without `any`.
+policy compose without `any`.~~ **It was not gone** (M6 audit, `M6-38`): phase 3 made a check written
+`(ctx, request: unknown)` compose, and a check written `function()` or `function(ctx)` is still
+`Policy<any>` to Luau, which is the spelling a game reaches for. It is gone as of that audit's fix,
+by the other route — `nw.all` no longer unifies its members into one `T` (§5) — and `tests/api_ok.luau`
+composes both spellings onto a command and a query. The same audit closed the second way a correct
+declaration reached this section: an audience chosen between two real ones (`if hard then
+nw.audience.everyone else nw.audience.owner`) raised `type.readproperty: expected self to be a table`
+inside the type function, and is a declaration now, typed as a subset.
 
 ### The condition attached
 
@@ -1044,6 +1137,7 @@ checked:
 | Loads and runs | yes | yes |
 | Payload types inferred | yes | no |
 | Direction violations caught | at analysis | not at all |
+| A broken declaration is reported in the game's own file | yes, on the line | **no** — measured, §0: none of a consumer's four broken guarantees, and 120 errors in `src/` |
 | Editor errors inside netweave source | no | yes |
 
 **Decision: netweave requires `LuauSolverV2`.** Half of the guarantees in §2 are type errors or

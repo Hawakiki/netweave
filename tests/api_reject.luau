@@ -1,5 +1,5 @@
 --!strict
--- netweave:expect 55
+-- netweave:expect 73
 
 --[[
 	The negative controls for the declaration surface. Every statement below **must** fail
@@ -529,5 +529,124 @@ end)
 forwarded.server.tail:listen(function(_ctx, ...)
 	giveItem(...)
 end)
+
+-- ---------------------------------------------------------------------------------------------
+-- M6 audit, phase 2
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	**A policy written for another payload does not attach** (`M6-35`; M4 finding 43's other half).
+
+	`authorize` was asked to be present and nothing else, so each declaration below type-checked,
+	and the check then ran on every request reading fields the channel does not carry — failing
+	closed with a VM error per packet, on a channel whose author had been told it was fine. Six
+	spellings, because the comparison has six ways to be wrong: a field that is not there, a field
+	of another type, a payload of another shape altogether, the same through `nw.all`, the same on a
+	query's `args`, and a policy with its factory already applied.
+]]
+local MenuSchema = t.struct({ screen = t.u8 })
+
+local forOther = nw.policy(function()
+	return function(_ctx: nw.Ctx, _request: { y: string })
+		return nw.allow()
+	end
+end)
+
+local screenAsText = nw.policy(function()
+	return function(_ctx: nw.Ctx, _request: { screen: string })
+		return nw.allow()
+	end
+end)
+
+local forText = nw.policy(function()
+	return function(_ctx: nw.Ctx, _request: string)
+		return nw.allow()
+	end
+end)
+
+local _missingField = nw.command({ data = MenuSchema, rate = 5, authorize = forOther }) -- netweave:reject the check reads `request.y`, and this channel's `data` has no field `y`
+local _otherFieldType = nw.command({ data = MenuSchema, rate = 5, authorize = screenAsText }) -- netweave:reject `request.screen` is a number on this channel, and the check takes a string
+local _otherShape = nw.command({ data = MenuSchema, rate = 5, authorize = forText }) -- netweave:reject the request is a table of fields on this channel, and the check takes a string
+local _throughAll = nw.command({ data = MenuSchema, rate = 5, authorize = nw.all(allow, forOther) }) -- netweave:reject nw.command's `authorize` is a policy written for another payload
+local _onAQuery =
+	nw.query({ -- netweave:reject nw.query's `authorize` is a policy written for another payload: the check reads `request.y`, and this channel's `args`
+		args = MenuSchema,
+		returns = MenuSchema,
+		rate = 2,
+		timeout = 5,
+		authorize = forOther,
+	})
+local _configuredFirst = nw.command({ data = MenuSchema, rate = 5, authorize = forOther({}) }) -- netweave:reject is a policy written for another payload
+
+--[[ An optional field read as though it were always there: the check would compare nil. ]]
+local forMenu = nw.policy(function()
+	return function(_ctx: nw.Ctx, request: { screen: number })
+		return request.screen < 9 and nw.allow() or nw.deny("no such screen")
+	end
+end)
+
+local _optionalReadPlain =
+	nw.command({ -- netweave:reject `request.screen` is optional on this channel and may be nil, and the check takes a number
+		data = t.struct({ screen = t.optional(t.u8) }),
+		rate = 5,
+		authorize = forMenu,
+	})
+
+--[[ And `authorize` has to be a policy at all. All three loaded-and-raised; none was a type error,
+     because the field was only asked to exist. ]]
+local sometimes: nw.Policy<any>? = nil
+
+local _notAPolicy = nw.command({ data = MenuSchema, rate = 5, authorize = true }) -- netweave:reject needs `authorize` to be a policy, and this is a boolean
+local _bareFunction = nw.command({ -- netweave:reject needs `authorize` to be a policy, and this is a function
+	data = MenuSchema,
+	rate = 5,
+	authorize = function()
+		return nw.allow()
+	end,
+})
+local _maybePolicy = nw.command({ data = MenuSchema, rate = 5, authorize = sometimes }) -- netweave:reject needs `authorize` to be a policy, and this is one that may be nil
+
+--[[
+	**`nw.all` takes policies** (`M6-38`). Its members are free generics now, which is what lets a
+	payload-agnostic one sit beside a typed one, so the refusal is `Policy.Composed`'s and says
+	which argument. Before, a number was "Expected this to be Configured<T>" and a bare function was
+	the same, and neither said what to write.
+]]
+local _numberMember = nw.all(allow, 5) -- netweave:reject nw.all takes policies, and argument 2 is not one
+local _functionMember = nw.all(function() -- netweave:reject nw.all takes policies, and argument 1 is not one
+	return nw.allow()
+end, allow)
+local _noMembers = nw.all() -- netweave:reject Function expects at least 1 argument
+
+--[[
+	**An audience is one `nw.audience` built** (`M6-36`). A table written by hand was accepted by
+	both layers as long as it had a string `scope`, and delivery follows the *other* field: the
+	first below had no `broadcast` and published to every player. A literal's fields are `string`
+	to the analyzer, so it is refused for not having a singleton scope; with both fields cast the
+	disagreement itself is what is reported.
+]]
+local _forgedScope = nw.state({ data = MenuSchema, audience = { scope = "nobody", kind = "everyone" } }) -- netweave:reject `audience` must come from nw.audience
+local _scopeAlone = nw.state({ data = MenuSchema, audience = { scope = "everyone" :: "everyone" } }) -- netweave:reject `audience` must come from nw.audience
+local _disagrees =
+	nw.event({ -- netweave:reject this `audience` says scope everyone and kind owner, and the two disagree
+		data = MenuSchema,
+		audience = { scope = "everyone" :: "everyone", kind = "owner" :: "owner" },
+	})
+local _notAScope = nw.state({ -- netweave:reject `audience` must come from nw.audience
+	data = MenuSchema,
+	audience = { scope = "nobody" :: "nobody", kind = "everyone" :: "everyone" },
+})
+
+--[[ And G3 for an audience that is one of two: not provably everyone, so there is no `broadcast`.
+     This declaration was a type-function crash before (`M6-38`), which took every other channel's
+     methods with it; `tests/api_ok.luau` holds that it is a declaration now. ]]
+local eitherWay = nw.namespace("eitherWay", {
+	scores = nw.state({
+		data = MenuSchema,
+		audience = if math.random() > 0.5 then nw.audience.everyone else nw.audience.owner,
+	}),
+})
+
+eitherWay.server.scores:broadcast({ screen = 1 }) -- netweave:reject Key 'broadcast' not found
 
 return nil
