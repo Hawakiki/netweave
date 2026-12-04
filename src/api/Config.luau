@@ -140,7 +140,7 @@ export type Rules = {
 	@within Config
 	.queueCapacity number? -- packets held for a channel whose listener has not attached yet
 	.pendingPerBatch number? -- decoded packets held live while a batch is read, before any is dispatched. **Server only**
-	.unreliableBytes number? -- the largest unreliable payload that will be sent
+	.unreliableBytes number? -- the largest unreliable packet that will be sent, measured as the whole buffer on the wire: the payload plus 2 to 7 bytes of envelope
 	.repeatsPerDiagnostic number? -- how many times one channel and stage prints before it goes quiet
 	.callsInFlight number? -- unanswered `nw.query` calls one player may hold at once
 	.baselinesPerClient number? -- `(channel, subject)` pairs one client's replication may hold
@@ -163,6 +163,16 @@ export type Rules = {
 
 	Configuring before the first channel is declared makes all of them behave the same way, which is
 	why that is the advice rather than the rule.
+
+	:::caution
+	`unreliableBytes` is compared with the **packet**, not with the payload the schema wrote. An
+	unreliable send is one buffer — a version byte, the channel id, the frame, then the payload — and
+	the whole buffer is what Roblox measures, so it is what is measured here. That is 2 bytes more
+	than the payload at the least (version, a one-byte id, a fixed-size schema) and 7 at the most;
+	the common variable-length case is 3 up to a 127-byte payload and 4 past it. So at the default,
+	on a channel id under 128, a variable-length payload of 904 bytes is the largest that goes, and
+	905 is refused at stage `send` with the packet's size, 909, in the reason. `docs/WIRE-FORMAT.md` §2 has the table.
+	:::
 ]=]
 export type Limits = {
 	queueCapacity: number?,

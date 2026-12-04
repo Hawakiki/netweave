@@ -99,6 +99,41 @@ It is not free, and the cost is not hidden:
 byte, which on a 6-byte payload is 14%. That is the price of G5, stated plainly rather than
 buried; §7 describes how to get it back for the common case.
 
+### What a packet adds to its payload
+
+Three numbers a game reads are sizes of the **packet**, not of the payload the schema wrote:
+`limits.unreliableBytes`, `Rejection.bytes` and `Tally.bytes`. All three were documented as payload
+sizes until issues #2 and #7 measured them. This is the difference, term by term, read off
+`Batch.writePacket`, `writeFramed` and `patchVarint` and pinned by `tests/transport_runtime.luau`.
+
+| Term | Bytes | When |
+|---|---|---|
+| `version` | 1 | once per batch, so on every unreliable send, which is a batch of one (§1) |
+| `id` | 1 | the channel's id is 1-127 (§3) |
+| | 2 | it is 128-16,383 |
+| `length` | 0 | `static` framing: the payload's size is known from the schema |
+| | 1 | `counted`, and the payload is 0-127 bytes |
+| | 2 | `counted`, and the payload is 128-16,383 bytes |
+| `instances` | 0 | the schema carries a fixed number of Instances, none included |
+| | 1 | the number varies — an optional Instance, an array of them — and this packet carries 0-127 |
+| | 2 | it varies, and this packet carries 128 or more |
+| `call` | 1-2 | a query only: one byte for call ids 1-127 and two for 128-16,383. Ids count up and wrap at 16,383, so in a long session most calls are two |
+| `status` | 1 | a query's reply only |
+
+**`limits.unreliableBytes` is compared with the whole buffer of an unreliable send**: version, id,
+frame and payload, because the buffer is what Roblox measures. Queries cannot be unreliable, so that
+is the payload plus **2 to 7 bytes**: 2 for a fixed-size schema on a one-byte id, 3 for a
+variable-length payload up to 127 bytes, 4 past that, and one or two more for each of a two-byte id
+and a variable instance count. A 196-byte `t.array(t.u8)` payload is a 200-byte buffer, and 200 is
+the number compared with the limit.
+
+**`Rejection.bytes`, and `Tally.bytes` which sums it, start at the channel id**: the version byte
+belongs to the batch and is not attributed to any one packet. That is the payload plus **1 to 6
+bytes**, and on a query 2 to 8 for a request and 3 to 9 for a reply. Three refused `t.u8` packets,
+one payload byte each, are 6 bytes in the tally. Where a refusal ends the batch (§6) the figure is
+everything from that packet to the end of the batch; a `send` refusal reports the whole buffer,
+version included, since nothing of it went out.
+
 ### Request and response
 
 A `query` is `C→S→C` on **one** wire id. The request and the reply travel in opposite directions
@@ -469,7 +504,8 @@ like any other field that does not match its schema.
 When a packet fails to decode — an out-of-range number, an unknown enum tag, a truncated string,
 an unknown id — the reader:
 
-1. Emits a rejection value (`channel`, `stage`, `reason`, `bytes`) to the observer.
+1. Emits a rejection value (`channel`, `stage`, `reason`, `bytes`) to the observer. `bytes` is the
+   packet from its id onward, not its payload (§2, "What a packet adds to its payload").
 2. Advances the cursor past this packet using its frame, and skips its instances.
 3. Continues with the next packet.
 

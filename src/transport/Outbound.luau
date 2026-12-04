@@ -61,6 +61,10 @@ local Outbound = {}
 	overhead this number does not model, so the check is a floor rather than an exact boundary; a
 	packet that passes it can still be dropped if it carries many instances, and that is stated
 	rather than papered over.
+
+	"Payload" in this comment is Roblox's word for the buffer the remote is fired with. In netweave's
+	own vocabulary that buffer is a batch of one packet — version byte, id, frame, then the schema's
+	payload — and it is the whole buffer that is compared with the ceiling (issue #2).
 ]]
 --[[ Roblox refuses an unreliable payload over 908 bytes, so this is a ceiling rather than a
      preference: `nw.configure` can only lower it. `RESEARCH §3.7-F` records that none of the four
@@ -247,14 +251,19 @@ function Outbound.new(link: Link.Link, roster: Recipients.Roster): Outbound
 		local ceiling = math.min(Config.limitOf("unreliableBytes") or UNRELIABLE_CEILING, UNRELIABLE_CEILING)
 
 		if size > ceiling then
-			--[[ Refused here rather than dropped by Roblox there. A payload over the limit
+			--[[ Refused here rather than dropped by Roblox there. A buffer over the limit
 			     disappears silently on the wire, and none of the three surveyed libraries checks
-			     for it (`RESEARCH §3.7-F`). ]]
+			     for it (`RESEARCH §3.7-F`).
+
+			     `size` is the whole buffer handed to the remote — the version byte, the id and the
+			     frame as well as the payload — because that is what Roblox measures. The message
+			     said "payload" until issue #2, over a number 2 to 7 bytes larger than the payload
+			     the game wrote (`WIRE-FORMAT.md` §2, "What a packet adds to its payload"). ]]
 			Observer.emit(
 				channel.qualified,
 				if all or destination == SERVER then nil else destination,
 				"send",
-				`unreliable payload is {size} bytes, over the {ceiling} byte limit`,
+				`unreliable packet is {size} bytes on the wire, envelope included, over the {ceiling} byte limit`,
 				size
 			)
 			return

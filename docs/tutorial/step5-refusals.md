@@ -46,8 +46,8 @@ stopped, and most of them can only be reached by a peer that is broken or hostil
 - `authorize` — a policy said `nw.deny`.
 - `handler` — the game's own handler raised. The packet cost nothing else.
 - `queue` — nothing is listening on that channel yet and the backlog is full.
-- `send` — this side could not send: an unreliable payload over 908 bytes, an audience that returned
-  something that is not a player.
+- `send` — this side could not send: an unreliable packet over 908 bytes (the payload plus a few
+  bytes of envelope, Step 7), an audience that returned something that is not a player.
 - `query` — the caller's side of a request that produced no answer.
 - `replicate` — a resync asked for inside the window, or on an id that is not replicated.
 
@@ -68,6 +68,10 @@ console output**: the observer is called and then the console line is written as
 the console is the rule's severity, in the last section of this page. An observer does not make the
 refusals stop, and nothing is suppressed for it — it receives every report, including the ones the
 console has gone quiet on and the ones at a stage set to `"off"`. `nw.observe` returns a function that detaches it.
+
+`rejection.bytes` is the size of the refused packet as it crossed the wire, which is its payload plus
+the channel id and frame in front of it: a refused one-byte payload reports 2. The same goes for the
+`bytes` beside each `count` in `nw.diagnostics()` below, which adds them up.
 
 ## Count them
 

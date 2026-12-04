@@ -82,7 +82,15 @@ export type Stage = Config.Stage
 	.player Player? -- nil for a rejection on the client, or before the sender is known
 	.stage Stage
 	.reason string
-	.bytes number -- payload size, for attributing bandwidth to traffic that was thrown away
+	.bytes number -- the refused packet's size on the wire, id and frame included — not its payload alone — for attributing bandwidth to traffic that was thrown away
+
+	`bytes` counts the **packet**: from its channel id to the end of its payload, which is 1 to 6
+	bytes more than the payload the schema wrote, and up to 9 on a query (`docs/WIRE-FORMAT.md` §2,
+	"What a packet adds to its payload"). All of it crossed the wire, so all of it is counted. Three
+	cases are not one packet: a refusal that ends the batch reports everything from that packet to
+	the batch's end, because that is what was discarded; a `send` refusal of an oversized unreliable
+	packet or a failed batch reports the whole buffer, version byte included; and a refusal that is
+	not about bytes — a query's timeout, an audience that returned a non-player — reports 0.
 
 	:::caution
 	The record is **reused**. Read what you need inside the observer; do not retain it. Under a
@@ -370,7 +378,7 @@ end
 	@interface Tally
 	@within Observer
 	.count number -- refusals at this channel and stage
-	.bytes number -- their payloads, added up
+	.bytes number -- their [Rejection] `bytes`, added up: whole packets, id and frame included, not payloads. Three refused one-byte payloads on a one-byte id are 6
 
 	Bytes are counted whether or not the packet was ever decoded, because a refused packet still
 	crossed the wire and a figure that only counted what was accepted would understate exactly the

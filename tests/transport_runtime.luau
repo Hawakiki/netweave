@@ -897,7 +897,7 @@ do
 	local out = Outbound.new(link, roster)
 
 	--[[
-		Roblox drops an unreliable payload past 908 bytes silently — no error, no warning, and
+		Roblox drops an unreliable buffer past 908 bytes silently — no error, no warning, and
 		nothing on either side. None of the three surveyed libraries checks for it
 		(`RESEARCH §3.7-F`), so a game using them loses packets it cannot see losing.
 	]]
@@ -919,6 +919,167 @@ do
 
 	Observer.reset()
 	byId[27] = nil
+end
+
+--[[
+	What a packet adds to its payload, pinned to the table in `docs/WIRE-FORMAT.md` §2 ("What a
+	packet adds to its payload"). `limits.unreliableBytes`, `Rejection.bytes` and `Tally.bytes` are
+	all documented in terms of that table, and were documented as payload sizes while measuring the
+	packet (issues #2 and #7) — so the arithmetic is asserted here, where a writer that changes it
+	fails a test that names the document to change with it.
+]]
+local function payloadOf(channel: any, value: any): number
+	Buffer.take()
+	channel.codec.write(value)
+
+	return buffer.len((Buffer.take()))
+end
+
+--[[ The smallest `t.array(t.u8)` whose payload is exactly `bytes`, found by measuring rather than
+     by knowing what the count in front of the elements costs. ]]
+local function arrayOfPayload(channel: any, bytes: number): { number }
+	for count = 0, bytes do
+		local value = table.create(count, 1)
+
+		if payloadOf(channel, value) == bytes then
+			return value
+		end
+	end
+
+	error(`no t.array(t.u8) has a payload of exactly {bytes} bytes`)
+end
+
+do
+	reset()
+
+	local link, log = linkOf()
+	local out = Outbound.new(link, roster)
+
+	--[[ One unreliable send, and what it cost beyond its payload: as a datagram, which is what
+	     `unreliableBytes` is compared with, and as the packet inside it, which is what a refusal
+	     of it would have reported. They differ by the version byte. ]]
+	local function overheadOf(channel: any, value: any): (number, number)
+		local payload = payloadOf(channel, value)
+
+		byId[channel.id] = channel
+		table.clear(log)
+		table.clear(seen)
+
+		out.push(channel, alice, value)
+
+		local sent = log[1]
+		Batch.read(sent.packed, sent.instances :: any, sink)
+		byId[channel.id] = nil
+
+		return buffer.len(sent.packed) - payload, seen[1].bytes - payload
+	end
+
+	local static = t.struct({ a = t.u8 })
+	local counted = t.array(t.u8)
+	local unreliable = { unreliable = true }
+
+	local datagram, packet = overheadOf(outboundChannel(127, static, unreliable), { a = 1 })
+	equals("a static payload on a one-byte id: the version and the id", datagram, 2)
+	equals("and the packet alone is the id", packet, 1)
+
+	datagram, packet = overheadOf(outboundChannel(128, static, unreliable), { a = 1 })
+	equals("an id past 127 is a second byte", datagram, 3)
+	equals("in the packet too", packet, 2)
+
+	local small = outboundChannel(90, counted, unreliable)
+
+	datagram, packet = overheadOf(small, arrayOfPayload(small, 127))
+	equals("a counted payload of 127 bytes has a one-byte length", datagram, 3)
+	equals("which the packet counts", packet, 2)
+
+	datagram, packet = overheadOf(small, arrayOfPayload(small, 128))
+	equals("and at 128 the length is two bytes", datagram, 4)
+	equals("which the packet counts as well", packet, 3)
+
+	--[[ An optional Instance: the count is not known from the schema, so the frame carries it. The
+	     payload is still a fixed two bytes — an Instance writes nothing into the buffer — so this
+	     frame has an instance count and no length, which is the two terms being independent. ]]
+	local maybe = outboundChannel(91, t.struct({ who = t.optional(t.instance), n = t.u8 }), unreliable)
+
+	equals("a schema that may or may not carry an Instance is variable", maybe.codec.instances, nil)
+	equals("while its bytes are fixed", maybe.codec.framing, "static")
+
+	datagram, packet = overheadOf(maybe, { who = harness.instance("one") :: any, n = 1 })
+	equals("a variable instance count is a byte of its own", datagram, 3)
+	equals("in the packet as well", packet, 2)
+
+	--[[ Every term at its widest: a two-byte id, a two-byte length, a two-byte instance count. ]]
+	local widest =
+		outboundChannel(300, t.struct({ bytes = t.array(t.u8), those = t.array(t.instance) }), unreliable)
+
+	local those = table.create(128)
+
+	for index = 1, 128 do
+		those[index] = harness.instance(`i{index}`)
+	end
+
+	datagram, packet = overheadOf(widest, { bytes = table.create(200, 1), those = those :: any })
+	equals("the most a datagram adds is seven bytes", datagram, 7)
+	equals("and the most a packet that is not a query adds is six", packet, 6)
+end
+
+do
+	reset()
+	Observer.reset()
+	Config.configure({ limits = { unreliableBytes = 200 } })
+
+	local reasons: { string } = {}
+	local sizes: { number } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(reasons, rejection.reason)
+		table.insert(sizes, rejection.bytes)
+	end)
+
+	local link, log = linkOf()
+	local out = Outbound.new(link, roster)
+	local channel = outboundChannel(92, t.array(t.u8), { unreliable = true })
+
+	--[[ The limit is on the datagram, not on the payload inside it. A 196-byte payload is a 200-byte
+	     datagram — version, id, a two-byte length — and that is the last one that goes; a 197-byte
+	     payload is under the limit and its datagram is not. The case issue #2 measured. ]]
+	out.push(channel, alice, arrayOfPayload(channel, 196))
+	equals("a payload whose datagram is exactly at the limit is sent", #log, 1)
+	equals("and the datagram is the limit", buffer.len(log[1].packed), 200)
+
+	suite.failing()
+
+	out.push(channel, alice, arrayOfPayload(channel, 197))
+	equals("a payload under the limit whose datagram is over it is refused", #log, 1)
+	equals("and reported", #reasons, 1)
+	check(
+		`naming the size as the packet's: {reasons[1]}`,
+		reasons[1] ~= nil and string.find(reasons[1], "unreliable packet is 201 bytes", 1, true) ~= nil
+	)
+	check(
+		"and never as the payload's",
+		reasons[1] ~= nil and string.find(reasons[1], "payload is", 1, true) == nil
+	)
+	check("with the limit", reasons[1] ~= nil and string.find(reasons[1], "200 byte limit", 1, true) ~= nil)
+	equals("and the report's bytes are the same number", sizes[1], 201)
+
+	--[[ And at the default, the figures the docs give: 904 is the largest variable-length payload
+	     that goes on a one-byte id, and the next one is refused as a 909-byte packet. ]]
+	Config.reset()
+
+	out.push(channel, alice, arrayOfPayload(channel, 904))
+	equals("at the default a 904-byte payload is a 908-byte packet and goes", #log, 2)
+
+	out.push(channel, alice, arrayOfPayload(channel, 905))
+	equals("and a 905-byte payload does not", #log, 2)
+	check(
+		`as a 909-byte packet: {reasons[2]}`,
+		reasons[2] ~= nil and string.find(reasons[2], "unreliable packet is 909 bytes", 1, true) ~= nil
+	)
+
+	suite.passing()
+
+	Observer.reset()
 end
 
 do

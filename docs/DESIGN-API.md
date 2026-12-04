@@ -1047,6 +1047,24 @@ production network that this repository can only cite. What the suite does asser
 908 is deliverable, and 1,206 is refused at the send with a report rather than dropped on the wire
 (PLAN-M4-BUG phase 6).
 
+**`unreliableBytes` limits the packet, not the payload.** ~~The largest unreliable payload that will
+be sent~~ is what `Config` said until issue #2; what `Outbound` compares with the limit is the whole
+buffer an unreliable send hands to the remote — a version byte, the channel id, the frame and then
+the payload — and that is the right thing to compare, because the buffer is what the network
+measures. So a payload is refused when it is still under the limit by less than its envelope: **2 to
+7 bytes**. Two for a fixed-size schema on a channel id under 128; 3 for a variable-length payload up
+to 127 bytes and 4 past that; one more for an id of 128 or over; one or two more when the schema
+carries a varying number of Instances. At the default that makes 904 bytes the largest
+variable-length payload that goes on a one-byte id, and the refusal for the next one says
+`unreliable packet is 909 bytes on the wire, envelope included, over the 908 byte limit`.
+
+`Rejection.bytes` and `Tally.bytes` — what `nw.observe` and `nw.diagnostics` report — are packet sizes for the same
+reason and were called payload sizes for as long (issue #7). They start at the channel id, so they
+leave out the version byte the batch shares: the payload plus 1 to 6 bytes, more on a query. Three
+refused one-byte payloads tally 6 bytes, not 3. `WIRE-FORMAT.md` §2, "What a packet adds to its
+payload", is the table both paragraphs are read from, and `tests/transport_runtime.luau` asserts it
+against the writer.
+
 **Two layers check a settings table, and they catch different things.** `Settings` catches the
 values — a severity that is not one of the three, a limit that is not a number, a `contextGuard`
 that is not a boolean. It cannot catch a *name*, because width subtyping accepts extra properties

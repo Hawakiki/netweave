@@ -684,6 +684,14 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 				return
 			end
 
+			--[[ What a refusal of this packet reports: id, kind, length and body, the same span every
+			     other refusal counts. The four refusals below reported `length`, the body alone, so a
+			     flood of unknown kinds with empty bodies tallied zero bytes for three a packet; the
+			     three sink calls were handed `size - packetStart`, the rest of the batch, so a
+			     mismatched hello was reported with every packet behind it — each of which is then
+			     reported again on its own (issue #7). ]]
+			local controlBytes = bodyEnd - packetStart
+
 			--[[
 				Only the kinds this build knows are read. Anything else is stepped over — that is what
 				the length is for — and **said out loud**, which is a separate decision.
@@ -702,9 +710,9 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 				local hash = Buffer.readU32()
 
 				if not Buffer.rejected() then
-					sink.hello(hash, size - packetStart)
+					sink.hello(hash, controlBytes)
 				else
-					sink.refuse(nil, "parse", TRUNCATED_CONTROL_BODY, length)
+					sink.refuse(nil, "parse", TRUNCATED_CONTROL_BODY, controlBytes)
 				end
 			elseif kind == RESYNC and length >= 1 then
 				Buffer.setLimit(bodyEnd)
@@ -716,9 +724,9 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 				     word. Found by the fuzzer the round its corpus learned to write a resync
 				     (PLAN-M4-BUG phase 6): `01 00 02 01 89`, one flipped bit. ]]
 				if not Buffer.rejected() then
-					sink.resync(wanted, size - packetStart)
+					sink.resync(wanted, controlBytes)
 				else
-					sink.refuse(nil, "parse", TRUNCATED_CONTROL_BODY, length)
+					sink.refuse(nil, "parse", TRUNCATED_CONTROL_BODY, controlBytes)
 				end
 			elseif kind == DIGEST and sink.digest then
 				--[[ Positioned and limited, and handed over undecoded: whether the body is worth a
@@ -726,16 +734,16 @@ function Batch.read(packed: buffer, instances: { unknown }?, sink: Sink)
 				     named a peer's mismatch the answer is no. The tail below seeks past it either
 				     way. ]]
 				Buffer.setLimit(bodyEnd)
-				sink.digest(size - packetStart)
+				sink.digest(controlBytes)
 			else
 				--[[ Named once per batch, counted every time. Every unknown kind is still reported —
 				     `tests/fuzz_runtime.luau`'s invariant is that nothing vanishes — but a batch
 				     packed with them builds one string rather than one per packet (M3 phase 9). ]]
 				if unknownKind then
-					sink.refuse(nil, "parse", ANOTHER_CONTROL_KIND, length)
+					sink.refuse(nil, "parse", ANOTHER_CONTROL_KIND, controlBytes)
 				else
 					unknownKind = true
-					sink.refuse(nil, "parse", `control kind {kind} is not one this build reads`, length)
+					sink.refuse(nil, "parse", `control kind {kind} is not one this build reads`, controlBytes)
 				end
 			end
 

@@ -1141,6 +1141,36 @@ do
 	equals("it is stepped over", delivered, 1)
 	equals("and said out loud rather than skipped in silence", #reports, 1)
 	check("naming the kind", string.find(first().reason, "control kind 200", 1, true) ~= nil)
+
+	--[[ Id, kind, length and the two body bytes. It reported 2, the body alone, while every other
+	     refusal counted from the packet's first byte (issue #7). ]]
+	equals("measuring the whole control packet, not its body", first().bytes, 5)
+end
+
+do
+	reset()
+	at += 1000
+	budget.forget(mallory)
+	agreement.forget(mallory)
+
+	--[[ Two of them in one batch. The second takes the constant reason, which is a different line
+	     of the reader and has to count the same way: three bytes of header and an empty body. ]]
+	Buffer.writeU8(Batch.VERSION)
+	Buffer.writeVarint(0)
+	Buffer.writeU8(200)
+	Buffer.writeVarint(2)
+	Buffer.writeU8(1)
+	Buffer.writeU8(2)
+	Buffer.writeVarint(0)
+	Buffer.writeU8(201)
+	Buffer.writeVarint(0)
+
+	local survived = feed()
+
+	check("two unknown control kinds do not raise", survived)
+	equals("both are reported", #reports, 2)
+	equals("the first as its five bytes", reports[1].bytes, 5)
+	equals("and the second as its three, though its body is empty", reports[2].bytes, 3)
 end
 
 do
@@ -1169,6 +1199,7 @@ do
 	equals("it is reported rather than stepped over in silence", #reports, 1)
 	equals("at parse", first().stage, "parse")
 	check("naming the body", string.find(first().reason, "body ends before", 1, true) ~= nil)
+	equals("measuring the control packet from its id, not its one-byte body", first().bytes, 4)
 	equals("and the packet behind it arrives", delivered, 1)
 end
 
@@ -1196,6 +1227,12 @@ do
 	equals("the hello and all three behind it were refused", #reports, 4)
 	equals("at protocol", reportedAt("protocol"), 4)
 	check("with both hashes named", string.find(first().reason, Protocol.hex(protocol.hash), 1, true) ~= nil)
+
+	--[[ Id, kind, length and the four-byte hash. It reported 19: the hello and the three packets
+	     behind it, because the sink was handed the rest of the batch rather than the control packet
+	     — and those three are each reported again on their own, so they were counted twice (issue
+	     #7). ]]
+	equals("the hello measured as itself, not with the packets behind it", first().bytes, 7)
 
 	agreement.forget(mallory)
 end
@@ -1362,6 +1399,11 @@ do
 
 	check("a resync for a channel that is not replicated does not raise", stood)
 	equals("both are refused", reportedAt("replicate"), 2)
+
+	--[[ Each as its own packet: id, kind, length, then a one-byte id in the first and a three-byte
+	     one in the second. The first reported 10, itself and the one behind it. ]]
+	equals("the first resync measured as itself, not with the one behind it", reports[1].bytes, 4)
+	equals("and the second as itself", reports[2].bytes, 6)
 
 	--[[ And an endpoint holding no baselines at all, which returned without a word — the one silent
 	     exit on the path, found by the fuzzer the round its corpus learned to write a resync. ]]
@@ -1567,6 +1609,14 @@ do
 	check("the mismatched hello does not raise", greeted)
 	local before = reportedAt("protocol")
 
+	--[[ What one digest is on the wire, measured as the difference between a batch of two and a
+	     batch of one, so the version byte is not in it. ]]
+	Batch.writeDigest(theirs)
+	local single = buffer.len((Buffer.take()))
+	Batch.writeDigest(theirs)
+	Batch.writeDigest(theirs)
+	local digestBytes = buffer.len((Buffer.take())) - single
+
 	for _ = 1, 300 do
 		Batch.writeDigest(theirs)
 	end
@@ -1575,6 +1625,8 @@ do
 	check("three hundred digests do not raise", flooded)
 	equals("the first names the namespace and is reported once", reportedAt("protocol") - before, 1)
 	equals("and none of them is malformed", reportedAt("parse"), 0)
+	--[[ The first of three hundred: it reported all three hundred. ]]
+	equals("measured as one digest, not as the batch behind it", reports[#reports].bytes, digestBytes)
 	check(
 		"the verdict names the namespace",
 		string.find(refused.verdict(mallory) or "", `"{protocol.namespaces[1].name}"`, 1, true) ~= nil

@@ -182,6 +182,11 @@ range: `queueCapacity` (packets held for a channel nobody is listening on yet), 
 (Step 6), and `repeatsPerDiagnostic` (how many times the console prints one channel and stage). A
 name that is not one of those is refused at the call site.
 
+`unreliableBytes` is the size of the packet, not of your payload. An unreliable send is your payload
+with 2 to 7 bytes in front of it, usually 3 or 4: a version byte, the channel id, and for a
+variable-length payload its length. So at the default the largest array or string payload that goes
+out is 904 bytes, and a refusal reports the packet's size. `docs/WIRE-FORMAT.md` §2 lists each byte.
+
 ## Two peers, one declaration
 
 Both sides compute a hash over every channel's name, class and schema, and a client whose hash
