@@ -79,6 +79,7 @@ bench/                        the benchmark harness, with its own project file
   report.luau                 a run document to the tables in RESULTS.md
   residue.luau                one rung per M4 optimisation finding; refuses to pass while one still shows
   crossover.luau              where a diff loses to a resend, in bytes, on the real writer
+  resync.luau                 what D-18's reader rule costs in asks, resends and bytes, on the real tick
   pace.luau                   the client pacer against the server's bucket
   vendor/                     the three competitors, pinned and committed — README.md says which are
                               generated output and which is a source copy, and each carries its

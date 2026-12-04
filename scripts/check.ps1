@@ -49,6 +49,7 @@ try {
 	Add-Step "bench/pace" @("lune", "run", "bench/pace")
 	Add-Step "bench/residue" @("lune", "run", "bench/residue")
 	Add-Step "bench/crossover" @("lune", "run", "bench/crossover")
+	Add-Step "bench/resync" @("lune", "run", "bench/resync")
 	Add-Step "bench/fused" @("lune", "run", "bench/fused")
 	Add-Step "stylua" @("stylua", "--check", "src", "tests", "analyze.luau", "bench", "spike")
 	Add-Step "selene" @("selene", "src", "tests")

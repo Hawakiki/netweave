@@ -1040,7 +1040,7 @@ the numeric-bound ones cannot be closed at analysis), 51, 52, 53, 56, 58, 60, 61
 | 중대 | `t.map(t.u16, Entity)` does not compile | closed, phase 3 (757e7a5), with `t.optional`/`t.array` on the same seam |
 | 중대 | the `select` hole test passes with the walk reverted | closed, phase 1 (da91798) |
 | 중대 ×3 | `RESULTS.md` against `bench/runs/` | phase 1 put the 1.15x on record (f46b086); phase 7 regenerates the tables and archives two attributed runs |
-| 위험 | `t.string` pattern cost | closed, phase 2 (6465deb): `max^k ≤ 2^16` |
+| 위험 | `t.string` pattern cost | ~~closed, phase 2 (6465deb): `max^k ≤ 2^16`~~ reopened by the M6 audit (M6-9, `CODEC-3`): the rule counted `*`, `+` and `-` and not `?`, called a `%b` behind an unbounded item linear, and let a maximum of 1 admit any number of items — 24 optional items cost 0.39 s per 24-byte value. Closed again in `PLAN-M6` (`7c981e5`): `max(max,2)^k · 2^q ≤ 2^16`, `%b` a further factor |
 | 위험 ×4 | the checkers (`--!strict`, exit code, `expect N`, string coverage) | closed, phase 1 (ca067e4, e2ccd42) |
 | 위험 | the Studio numbers have no committed script | closed, phase 7 (fbcc766): the probes run in Studio, the run carries its tree |
 | 경고, 15 in `src/` | malformed pattern, resync report and limit, `owner`/`nearby`, `ctx` write, `whole`, arrays of optionals, the cycle, over-limit resend (declined), `t.union` keys, `t.unitVector3`, anchor check, schema-unaware gate, `select`-all pass, decode span (unchanged), `__call` arity (M5), unnameable types (M5), `TextOptions` keys (M5) | closed in phases 2, 4, 5 except the three marked M5 and the decode span, which stays as measured |

@@ -258,6 +258,13 @@ allocated while nothing yields. Weighed and lost: holding reports until the read
 per refusal, at a rate a peer chooses) and a `task.spawn` per report (the same cost, and the order of
 reports becomes the scheduler's). What games see: an observer may not yield, and is told so once.
 
+Landed in `04c52da`. Not literally one thread: one runner per `emit` nesting depth, each made once,
+because a report an observer itself provokes cannot run on the runner that observer is busy on. The yield
+is reported at stage `handler`, channel `"?"`, with the parked thread's traceback; 10,000 reports to
+three observers leave the heap where it was. The nested-emit record overwrite (M6-20, M4 finding 13) is
+fixed with it, because nesting became a path of its own. For the Studio half: an observer calling
+`task.wait()`, the traceback's format, and the `gcinfo()` assertion in Roblox's VM.
+
 ### D-17 — a subject must decode to the key it was stored under (owner's choice; TYPES-1, REPL-6)
 
 The client keys a replicated channel's baselines by the decoded subject. A subject kind that decodes to
@@ -266,6 +273,12 @@ the baseline the snapshot stored, and the channel loops on resync with nothing i
 chose refusal at declaration — in the type and at load, naming the fix — over keying subjects by
 something the wire carries (a wire change). Which kinds are refused is measured, not listed from
 memory: a kind is kept if decoding the same bytes twice gives two values that index the same entry.
+
+Landed in `d2fd91c`. Kept: number, string, boolean, enum, literal, instance. Refused: struct, array,
+map, set, union, buffer, optional (an absent subject is nil, which cannot be a key), vector2, vector3,
+cframe, color3. Measured under lune; instance and the four datatypes rest on stand-ins there. A native
+`vector` indexes by value under lune, so a `Vector3` subject may well work in Roblox; it is refused
+anyway, and `api_runtime` prints the Roblox measurement in Studio for the owner to relax it on.
 
 ### D-18 — against nothing, a change is whole only with every bit set (REPL-7, REPL-3, REPL-2)
 
@@ -282,7 +295,28 @@ subject's baseline, so the next patch for it is refused rather than applied to a
 longer believes it holds, keeps every other subject, and asks at D-12's doubling gap. Of the two
 options §6 gave for REPL-3, this is the first — a whole bit — with W's bits as the bit, so no byte and
 no hash moves; the second, a subject in `RESYNC`'s body, moves the hash and adds per-peer pacing state
-to the server.
+to the server. The owner confirmed the first.
+
+Landed in `f985638`; the condition held, measured by `bench/resync` on the real tick. The rule alone is
+one more ask (5 bytes up) per refused patch and no extra resend; with the subject-level handling a give-up
+with patches in flight costs one ask where it cost two or three, the subject-frames holding a value the
+server never held go from 25 to 0 with one subject and 250 to 0 with ten, and a channel nobody gives up
+costs exactly what it did. Three things beyond the entry above, each tested:
+
+- **The sweep.** "Holds no baseline for that subject" is true only of an Instance the client never had.
+  One it held and that streamed out keeps a baseline the client cannot tie to the unreadable change, and
+  the first patch after it returns would fold into it with nothing said — the loop traded for a silent
+  wrong value. So a batch carrying an unread change drops every baseline on that channel whose subject
+  has left the DataModel (`Config.departed`, by default `not s:IsDescendantOf(game)`), once per batch.
+- **The first ask waits a window** after a refusal pinned on a subject, then doubles to 64, on D-12's one
+  schedule; an immediate ask overtook the answer under latency and bought a second resend.
+- **A nil or NaN subject still costs the channel**: it cannot be marked, and marking it would raise over
+  wire data.
+
+For the Studio half: that a streamed-out Instance answers `false` to `IsDescendantOf(game)` and returns
+as the same object; whether deferred signals can deliver a nil argument after the Instance has streamed
+back; and the suites that build a client with an unparented `harness.instance`, which the default
+predicate calls departed.
 
 ### D-19 — a second copy on one side refuses to load (API-5)
 
@@ -294,6 +328,13 @@ nothing reported on the server. The guard moves to state both copies can see, an
 require, naming the fix. Chosen over leaving the second copy without a transport, which is quiet: its
 channels would do nothing and say nothing. API-5's Roblox half is inferred, so the fix is checked in
 Studio with the rest.
+
+Landed in `d2fd91c`. The claim is a `Folder`, `Archivable = false`, under the reliable remote, one
+name per side (the server's replicates to clients), taken before anything connects. An uninstall does not
+free it: `Link`'s receive stays connected, so a freed claim would let a second copy listen beside
+handlers still listening. A copy's own guard answers first, so installing twice from one copy says that
+and not "another copy". For the Studio half: a second package and a script under an `Actor` each see
+the marker and raise; a client's marker survives the server's replicating under the same remote.
 
 ### D-20 — the first release is `1.0.0-beta.1`, not `0.x` (owner's choice)
 
@@ -339,14 +380,35 @@ Started 2026-12-04, all twelve at once. Merge order is the order they settle.
       twelve claims the contract-header workers noticed (`DOC-1`…`DOC-12`). Report: `830e1a2`,
       54 findings (심각 1, 중대 6, 위험 4, 경고 30, 미미 13); its outputs are kept outside the tree, at
       `../netweave-audit-m6/`
-- [ ] Audit fixes, phase 1 — the findings rated 심각, 중대 or 위험 after verification, four workers:
-  - [ ] the read path: an observer that yields (D-16); a nil intent; an agreeing hello re-arming the
-        hello and digest bound
-  - [ ] the API: a second copy (D-19); subject kinds (D-17); a variadic handler into `Trusted<T>`
-  - [ ] replication: an exact array of optionals with a hole; D-18 and the two refusals it scopes
-  - [ ] the codec: a map or set under its minimum; the `?` pattern cost; the bare vector writers
-- [ ] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands
-- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
+- [x] Audit fixes, phase 1 — the findings rated 심각, 중대 or 위험 after verification, four workers:
+  - [x] the read path: an observer that yields (D-16); a nil intent; an agreeing hello re-arming the
+        hello and digest bound — `04c52da` (M6-1, M6-2, M6-10; M6-20 with M6-1)
+  - [x] the API: a second copy (D-19); subject kinds (D-17); a variadic handler into `Trusted<T>` —
+        `d2fd91c` (M6-7, M6-6, M6-11 — the last written down as the trust brand's fifth limit, with a
+        canary in `api_reject`, because Luau checks no unannotated pack under either solver)
+  - [x] replication: an exact array of optionals with a hole; D-18 and the two refusals it scopes —
+        `f985638` (M6-3, M6-27, M6-4, M6-5)
+  - [x] the codec: a map or set under its minimum; the `?` pattern cost; the bare vector writers —
+        `7c981e5` (M6-8, M6-9, M6-4's writer half). A `color3` channel outside 0..1 is still clamped,
+        because a Roblox colour above 1 is legal; only NaN is refused- [ ] Audit fixes, phase 2 — 경고 and 미미, after phase 1 lands. Found by the phase-1 workers, to triage
+      with them, first one first:
+  - `scripts/check.ps1` judges a runtime file by its exit code alone, and under lune a main thread that
+    parks ends the run with exit 0 and no summary: twelve FAIL lines, then a green step (measured)
+  - a removal whose subject Instance arrives as nil never reaches the listener — every removal behind a
+    `Destroy`, inferred; the same before phase 1
+  - a batch abandoned part-way loses the changes for other replicated channels behind the stop, and does
+    not give those channels up (read, not measured)
+  - a subject that decodes to NaN raises in `Baseline.keep` on the client's success path
+  - a pattern with more than 32 captures is accepted at declaration and raises at match time, on wire data
+  - `Tick.moved` walks the declared count, so an element past an exact array's length goes unnoticed
+    until another field moves
+  - tests that keep the shared `Rejection` record compare the last refusal with itself
+    (`replication_runtime`, `roblox_runtime`)
+  - `Batch.writePacket` called directly leaves partial bytes after a writer raise
+  - `Delta` passes no path to `Serdes.nodeCodec`, and the number writers name none, so those refusals
+    say "this value"; `Inbound` matches `Serdes`' missing-instance reason by its opening words
+  - `Config`'s `handler` rule, `Batch.read`'s caution and several `Inbound` headers still describe the
+    read phase before D-16- [ ] `1.0.0-beta.1` (D-20) — after phase 2; the tag and the release are the owner's call
 - [ ] Found while fixing, not fixed — each a decision for this milestone's close or the next:
   - ~~a replicated value naming an Instance part of its audience cannot see is a **standing resync
     loop**: the change is refused, the client asks again, the server resends every subject, once per
