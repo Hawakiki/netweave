@@ -280,7 +280,11 @@ check the manifest before assuming it is not installed.
 
 `pwsh scripts/check.ps1` runs everything below and exits with the number of failed steps; `-Only fuzz`
 filters by name, `-Show` prints every step's output. The runtime list is read from `tests/`, not kept
-in the script. Written for PowerShell because `bash` from pwsh on this machine is WSL's and cannot see
+in the script. **A green step means the file ran to its end, not only that it exited 0**: a runtime,
+`tools/` or `bench/` step also has to print its `OK      <name>` line last, because lune ends a process
+whose main thread yielded and was never resumed with exit 0 and no word (measured in `PLAN-M6` phase 1:
+twelve FAIL lines under a green step). The `check/parked` step runs `scripts/parked.luau`, which does
+exactly that, and is green only while the script calls it red. Written for PowerShell because `bash` from pwsh on this machine is WSL's and cannot see
 the rokit shims. The one thing it cannot run is the Studio half, and it says so on its last line.
 
 The same script is the pre-commit hook. Hooks are not tracked, so enable it once per clone:

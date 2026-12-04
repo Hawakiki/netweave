@@ -648,11 +648,18 @@ local function all()
 		--[[ Relative to the repository root, where every check in `scripts/check.ps1` runs from. ]]
 		local result = process.exec("lune", { "run", "tests/editmode_runtime", name })
 
-		if result.ok then
+		--[[ Exit 0 is not "ran to its end": lune ends a process whose main thread yielded and was
+		     never resumed with 0 and no word (measured, 0.10.5). A scenario's last act is `finish`,
+		     so the line `finish` prints is the evidence, as it is for a step in `scripts/check.ps1`. ]]
+		local ended = string.find(result.stdout, `OK      editmode_runtime {name} `, 1, true) ~= nil
+
+		if result.ok and ended then
 			print((string.gsub(result.stdout, "%s+$", "")))
 		else
 			table.insert(failed, name)
-			print(`FAIL  scenario {name}`)
+			print(
+				`FAIL  scenario {name}{if result.ok then " (exit 0, without reaching its OK line)" else ""}`
+			)
 			print(result.stdout)
 			print(result.stderr)
 		end

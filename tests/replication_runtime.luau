@@ -1709,7 +1709,7 @@ do
 
 	local refusals: { Observer.Rejection } = {}
 	local stop = Observer.observe(function(rejection)
-		table.insert(refusals, rejection)
+		table.insert(refusals, table.clone(rejection))
 	end)
 
 	local got: { [number]: any } = {}
@@ -1793,9 +1793,14 @@ do
 	equals("and the change behind it is never read", got[12], nil)
 	check("nor that one", peer.baselines.of(nil, held, 12) == nil)
 	equals("the change is refused, and then everything behind it", #refusals, 2)
+	--[[ The second reason opens with the first one's words, so "more instances" alone is true of
+	     both — and while this list kept the observer's one shared record instead of a copy, both
+	     entries were the second refusal and this pair passed on it (measured). ]]
 	check(
-		"the first for reading past its count",
-		refusals[1] ~= nil and string.find(refusals[1].reason, "more instances", 1, true) ~= nil
+		"the first for reading past its count, and no more than that",
+		refusals[1] ~= nil
+			and string.find(refusals[1].reason, "more instances", 1, true) ~= nil
+			and string.find(refusals[1].reason, "sidecar", 1, true) == nil
 	)
 	check(
 		"the second naming the sidecar",
@@ -1831,7 +1836,7 @@ do
 
 	local refusals: { Observer.Rejection } = {}
 	local stop = Observer.observe(function(rejection)
-		table.insert(refusals, rejection)
+		table.insert(refusals, table.clone(rejection))
 	end)
 
 	--[[ Shorter than the shipped thirty, so that forty windows is three hundred frames and not twelve
@@ -2275,7 +2280,7 @@ do
 
 	local refusals: { Observer.Rejection } = {}
 	local stop = Observer.observe(function(rejection)
-		table.insert(refusals, rejection)
+		table.insert(refusals, table.clone(rejection))
 	end)
 
 	local window = 8

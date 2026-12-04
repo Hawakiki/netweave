@@ -1021,7 +1021,7 @@ do
 
 			local refusals: { Observer.Rejection } = {}
 			local stop = Observer.observe(function(rejection)
-				table.insert(refusals, rejection)
+				table.insert(refusals, table.clone(rejection))
 			end)
 
 			puppet:FireClient(client, "junk")
@@ -1260,7 +1260,7 @@ end
 if ready then
 	local refusals: { Observer.Rejection } = {}
 	local stop = Observer.observe(function(rejection)
-		table.insert(refusals, rejection)
+		table.insert(refusals, table.clone(rejection))
 	end)
 
 	Namespace.reset()
