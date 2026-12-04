@@ -431,6 +431,19 @@ a declared ceiling that `state` has no use for.
 |---|---|---|---|---|
 | `replicate` | S→C | `data`, `subject`, `audience`, `store` | `rate`, `burst`, `maxBytes`, `authorize`, `unreliable` | `(subject, T?)` — the client listener takes the subject first, and `nil` is the subject going away |
 
+**`subject` is a key, and only a kind that can be one is accepted** (`PLAN-M6` D-17). The client
+keeps a baseline per subject under the value its subject codec decoded, so a kind is kept if decoding
+the same bytes twice gives two values that index the same entry: a number, a string, a boolean, an
+enum, a literal, an Instance. A struct, an array, a map, a set, a union and a buffer decode to a
+fresh table or buffer, `t.vector2`, `t.vector3`, `t.cframe` and `t.color3` to a fresh datatype, and a
+`t.optional` to nil — each is refused by the analyzer (on the subject's payload type) and at load
+(on its kind), naming what to write instead. Until M6 both layers accepted them, and such a channel
+never converged: 11 listener calls in 300 frames, 289 resyncs (M6 audit TYPES-1, REPL-6). The
+measurement, and which rows of it rest on a lune stand-in, is beside `SUBJECT_KINDS` in
+`src/api/Channel.luau`. `t.vector3` is refused although Roblox's `Vector3` is expected to index by
+value, for the reason `t.map` refuses it as a key: a schema must not depend on whether the runtime
+interns a datatype.
+
 The one thing they do share is the receiving end: `:listen(function(value) end)` hands the client
 the whole value, because a client that has to know whether it was sent a snapshot or a patch is a
 client the library has failed.
@@ -647,7 +660,9 @@ export type function Trusted(payload)     -- T otherwise
 Only three things produce `Trusted<T>`: a `command` handler, a `query` handler, and
 `nw.validate(schema, value)` — plus an explicit cast for server-authored data. **There is no
 `nw.untrust`.** An unwrap function would be used reflexively and the brand would become
-decoration; a cast has to be written out, which is why it is the escape hatch.
+decoration; a cast has to be written out, which is why it is the escape hatch. (One spelling gets
+past all of it without producing anything: a handler whose parameters are an unannotated `...`. It
+is the fifth limit below.)
 
 ```lua
 local function giveItem(player: Player, request: nw.Trusted<{ id: number, count: number }>) end
@@ -742,6 +757,20 @@ satisfies an un-annotated `f(x: T)`. Functions that carry authority have to decl
 netweave cannot make that automatic, and claiming otherwise would be false. Deciding which of your
 functions are authoritative is the discipline this library is selling, so requiring it to be
 written down is acceptable.
+
+**A handler written with an unannotated `...` is not checked at all.** A forwarding wrapper on a
+`signal` — `menu:listen(function(...) onMenu(...) end)`, or `function(ctx, ...)` — hands client data
+to an `onMenu(ctx, request: nw.Trusted<Menu>)` with no diagnostic, no cast and no `__nwTrusted` to
+grep for (M6 audit TYPES-2). Under the solver netweave requires, an unannotated pack is `any`
+whatever the function is being checked against, so inside such a handler the payload is not merely
+unbranded, it is untyped: `local _, request = ...; request.nope` compiles too. netweave's types
+cannot refuse it, because `(...any) -> ()` is a subtype of every handler type. Measured on luau-lsp
+1.70.1 against five ways of writing the expected function — plain, variadic, a head with a typed
+tail, a generic pack, an overload: nothing at `LuauSolverV2=true`, a diagnostic in four of the five at
+`=false`, where the views that would supply the expectation do not exist. **Name the parameters**, or annotate
+the pack — `function(ctx: nw.Ctx, ...: nw.Untrusted<Menu>)` is checked like a named parameter. The
+two unchecked spellings are pinned at the end of `tests/api_reject.luau`, beside the two controls
+that are refused, so a Luau that starts typing the pack is noticed and this paragraph can come out.
 
 **A brand that its own module never mentions silently disappears.** An `export type function` that
 the module defining it does not reference anywhere reduces to `any` for a module that requires it,

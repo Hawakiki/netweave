@@ -235,6 +235,9 @@ both sides, `local nw = require(ReplicatedStorage.netweave.netweave)` and `local
 there is. Requiring it in a running game installs the transport, and there is nothing to configure and
 no step to remember, because a game that declared its channels has already said everything the transport
 needs. In Studio's Edit mode it installs nothing, so a unit test there can require it and declare.
+A side takes **one copy** of the package: a second one — a dependency that carries its own, or a
+require from a `Script` under an `Actor` — raises when it is required, because it would be a second
+endpoint on the same remotes, answering every peer with a protocol of its own.
 [Step 1 of the tutorial](docs/tutorial/step1-install.md) walks through it in an empty place.
 
 ## What it costs

@@ -1102,6 +1102,217 @@ do
 	     `tests/api_reject.luau` where a file is allowed to fail analysis. ]]
 end
 
+-- ---------------------------------------------------------------------------------------------
+-- A replicated subject is a key (PLAN-M6 D-17)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	**A subject kind is kept only if decoding the same bytes twice gives two values that index one
+	entry** (M6 audit TYPES-1 and REPL-6).
+
+	The client stores a baseline under the subject it decoded and looks the next change up by the
+	subject *that* packet decoded. A struct, an array or a buffer is a new table or buffer each time,
+	so the lookup never finds what was stored: `nw.replicate` took all three, at analysis and at load,
+	and a channel with one unmoved field handed its listener 11 values in 300 frames while asking for
+	a resync in 289 of them.
+
+	Two things are asserted, and the second is what keeps the first honest. Each refused kind is
+	refused, naming the kind. And **the list is tested against what it lists** (`CLAUDE.md` §9): every
+	kind is run through its own codec twice here, a kept kind has to index the same entry, and a
+	refused one that this runtime can decode has to be seen not to — so a kind added to the list on
+	someone's recollection fails, and so does a refusal the VM no longer justifies.
+
+	The four datatypes cannot be decoded under lune, where `Vector3` and the rest do not exist; there
+	only their refusal is asserted. In Studio they are decoded and the result is **printed, not
+	asserted**, because `t.vector3` is expected to answer differently there — Roblox's `Vector3` is the
+	VM's native vector, which does index by value — and is refused all the same (`SUBJECT_KINDS` in
+	`src/api/Channel.luau` says why). That line of the console is the Studio half of this
+	measurement.
+]]
+do
+	local Buffer = require("../src/codec/Buffer")
+	local Serdes = require("../src/codec/Serdes")
+	local harness = require("./harness")
+
+	local ROBLOX = typeof(game) == "Instance"
+
+	--[[ As `serdes_runtime` does: this section reads `Buffer.take()` after a write, and in Studio an
+	     earlier suite can leave bytes parked in the shared buffer. ]]
+	Buffer.take()
+	Buffer.load(nil)
+
+	local function declare(subject: any): any
+		return (nw.replicate :: any)({
+			subject = subject,
+			data = t.struct({ hp = t.u8, mp = t.u8 }),
+			audience = nw.audience.everyone,
+			store = nw.store.of({}),
+		})
+	end
+
+	--[[ Writes `value` once and reads those bytes twice. Returns whether the first value could be
+	     a key at all, and whether the second finds what was stored under the first. ]]
+	local function decodedTwice(schema: any, value: any): (boolean, boolean)
+		local codec = Serdes.fromSchema(schema)
+
+		codec.write(value)
+		local bytes, written = Buffer.take()
+
+		--[[ Invariant in its element, so a `{ Instance }` is not a `{ unknown }` to the solver. ]]
+		local instances = written :: { unknown }
+
+		Buffer.beginRead(bytes, instances)
+		local first = codec.read()
+
+		Buffer.beginRead(bytes, instances)
+		local second = codec.read()
+
+		local held: { [any]: string } = {}
+		local storable = pcall(function()
+			held[first] = "stored"
+		end)
+
+		return storable, storable and held[second] == "stored"
+	end
+
+	type Case = {
+		kind: string,
+		schema: any,
+		value: any,
+		kept: boolean,
+		--[[ Whether this runtime can build the value and run the codec: the datatypes exist in
+		     Roblox alone. ]]
+		decodable: boolean,
+	}
+
+	local cases: { Case } = {
+		{ kind = "number", schema = t.u16, value = 7, kept = true, decodable = true },
+		{ kind = "number", schema = t.f32, value = 0.5, kept = true, decodable = true },
+		{ kind = "string", schema = t.string(0, 8), value = "abc", kept = true, decodable = true },
+		{ kind = "boolean", schema = t.boolean, value = true, kept = true, decodable = true },
+		{
+			kind = "enum",
+			schema = t.enum({ red = true, blue = true }),
+			value = "blue",
+			kept = true,
+			decodable = true,
+		},
+		{ kind = "literal", schema = t.literal("world"), value = "world", kept = true, decodable = true },
+		{
+			kind = "instance",
+			schema = t.instance,
+			value = harness.instance("subject"),
+			kept = true,
+			decodable = true,
+		},
+
+		{
+			kind = "struct",
+			schema = t.struct({ zone = t.u8, id = t.u8 }),
+			value = { zone = 1, id = 2 },
+			kept = false,
+			decodable = true,
+		},
+		{ kind = "array", schema = t.array(t.u8, 1, 4), value = { 1, 2 }, kept = false, decodable = true },
+		{
+			kind = "map",
+			schema = t.map(t.u8, t.u8, 0, 4),
+			value = { [1] = 2 },
+			kept = false,
+			decodable = true,
+		},
+		{ kind = "map", schema = t.set(t.u8, 0, 4), value = { [1] = true }, kept = false, decodable = true },
+		{
+			kind = "union",
+			schema = t.union({ npc = t.u16, prop = t.u8 }),
+			value = { tag = "npc", value = 1 },
+			kept = false,
+			decodable = true,
+		},
+		{
+			kind = "buffer",
+			schema = t.buffer(1, 4),
+			value = buffer.fromstring("ab"),
+			kept = false,
+			decodable = true,
+		},
+		{ kind = "optional", schema = t.optional(t.u16), value = nil, kept = false, decodable = true },
+
+		{
+			kind = "vector3",
+			schema = t.vector3,
+			value = if ROBLOX then Vector3.new(1, 2, 3) else nil,
+			kept = false,
+			decodable = ROBLOX,
+		},
+		{
+			kind = "vector2",
+			schema = t.vector2,
+			value = if ROBLOX then Vector2.new(1, 2) else nil,
+			kept = false,
+			decodable = ROBLOX,
+		},
+		{
+			kind = "cframe",
+			schema = t.cframe,
+			value = if ROBLOX then CFrame.new(1, 2, 3) else nil,
+			kept = false,
+			decodable = ROBLOX,
+		},
+		{
+			kind = "color3",
+			schema = t.color3,
+			value = if ROBLOX then Color3.new(1, 0, 0) else nil,
+			kept = false,
+			decodable = ROBLOX,
+		},
+	}
+
+	for _, case in cases do
+		local kind = case.kind
+
+		if case.kept then
+			local ok, channel = pcall(declare, case.schema)
+
+			check(`a {kind} subject declares ({tostring(channel)})`, ok)
+			check(`and gets a subject codec`, ok and channel.subjectCodec ~= nil)
+		else
+			refuses(`a {kind} subject`, function()
+				declare(case.schema)
+			end, `cannot key its values by a {kind} subject`)
+
+			refuses(`and the refusal of a {kind} subject names what to write`, function()
+				declare(case.schema)
+			end, "Use t.u16 for ids")
+		end
+
+		if not case.decodable then
+			continue
+		end
+
+		local storable, found = decodedTwice(case.schema, case.value)
+
+		if case.kept then
+			check(`a {kind} subject decoded twice indexes the same entry`, storable and found)
+		elseif
+			ROBLOX and (kind == "vector3" or kind == "vector2" or kind == "cframe" or kind == "color3")
+		then
+			--[[ The Studio half of the measurement. Refused whatever this prints; see the header. ]]
+			print(
+				`        measured in Roblox: a {kind} subject decoded twice indexes the same entry: {found}`
+			)
+		else
+			check(`a {kind} subject decoded twice does not index the same entry`, not found)
+		end
+	end
+
+	--[[ The declaration the analyzer cannot see still names the field when it is not a type at all:
+	     the kind check sits behind the same sentence every other field gets. ]]
+	refuses("a subject that is not a netweave type", function()
+		declare({ kind = "number" })
+	end, "needs subject to be a netweave type")
+end
+
 if failures > 0 then
 	error(`{failures} api assertions failed`)
 end

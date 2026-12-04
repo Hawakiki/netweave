@@ -1,5 +1,5 @@
 --!strict
--- netweave:expect 40
+-- netweave:expect 53
 
 --[[
 	The negative controls for the declaration surface. Every statement below **must** fail
@@ -239,6 +239,102 @@ menus.server.open:listen(function(_ctx, request)
 	authoritativeOptional(request) -- netweave:reject '({ __nwTrusted: true } & { screen: number })?'
 end)
 
+--[[
+	25-35. **A subject that is a new key on every packet** (`PLAN-M6` D-17; M6 audit TYPES-1, REPL-6).
+
+	The client keeps a replicated value under the subject it decoded. A struct, an array, a map, a
+	set, a union and a buffer decode to a fresh table or buffer each time, the four datatypes to a
+	fresh userdata, and an optional to nil, which is no key at all — so a channel keyed by any of them
+	never finds the baseline its last packet stored. Both layers accepted all of it: analysis was
+	clean, the declaration loaded, and a channel with one unmoved field delivered 11 values in 300
+	frames while asking for a resync in 289 of them.
+
+	One case per kind rather than per family, because the type function reads the *payload* and each
+	of these reaches it by a different road: a struct is a table, a union a union of tables, an
+	optional a union with nil, a datatype an extern type that is not an `Instance`. The kinds that
+	stay legal are in `tests/api_ok.luau`, each with its listener annotated — two of them, `t.instance`
+	and `t.player`, are extern types as well, so those lines are what notices this refusing too much.
+
+	Declared bare and not inside a namespace: a namespace maps the channel through both views, and
+	one mistake would be several diagnostics on several lines.
+]]
+local _structSubject = nw.replicate({ -- netweave:reject a fresh table on every read
+	subject = t.struct({ zone = t.u8, id = t.u8 }),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _arraySubject = nw.replicate({ -- netweave:reject a fresh table on every read
+	subject = t.array(t.u8, 1, 4),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _mapSubject = nw.replicate({ -- netweave:reject a fresh table on every read
+	subject = t.map(t.u8, t.u8, 0, 4),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _setSubject = nw.replicate({ -- netweave:reject a fresh table on every read
+	subject = t.set(t.u8, 0, 4),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _unionSubject = nw.replicate({ -- netweave:reject a fresh table on every read
+	subject = t.union({ npc = t.u16, prop = t.u8 }),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _bufferSubject = nw.replicate({ -- netweave:reject a fresh buffer on every read
+	subject = t.buffer(1, 4),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _vector3Subject = nw.replicate({ -- netweave:reject a Roblox datatype
+	subject = t.vector3,
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _vector2Subject = nw.replicate({ -- netweave:reject a Roblox datatype
+	subject = t.vector2,
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _cframeSubject = nw.replicate({ -- netweave:reject a Roblox datatype
+	subject = t.cframe,
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _color3Subject = nw.replicate({ -- netweave:reject a Roblox datatype
+	subject = t.color3,
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
+local _optionalSubject = nw.replicate({ -- netweave:reject nil cannot be a key at all
+	subject = t.optional(t.u16),
+	data = t.struct({ hp = t.u8 }),
+	audience = nw.audience.everyone,
+	store = nw.store.of({}),
+})
+
 -- ---------------------------------------------------------------------------------------------
 -- The canary: two diagnostics this file expects and does not get
 -- ---------------------------------------------------------------------------------------------
@@ -370,5 +466,60 @@ end)
 	two diagnostics on one line.
 ]]
 type _SchemaAsChannel = View.ServerView<{ hp: typeof(StateSchema) }, nw.Ctx> -- netweave:reject a namespace holds channels
+
+-- ---------------------------------------------------------------------------------------------
+-- The second canary: a handler whose parameters are an unannotated pack (M6 audit TYPES-2)
+-- ---------------------------------------------------------------------------------------------
+
+--[[
+	**The two `:listen` calls marked "should error" below do not, and the header count says so by not
+	counting them.**
+
+	A `signal` hands its handler `Untrusted<T>`, and case 13 is that payload refused by a function
+	asking for `Trusted<T>`. Written as a forwarding wrapper — `function(...) onMenu(...) end` — the
+	same client data reaches the same function with no diagnostic, no cast and no `__nwTrusted` to
+	grep for. Nothing in netweave's types can refuse it: under the solver netweave requires, an
+	unannotated `...` is `any` whatever the function is being checked against, `any` is assignable
+	to everything, and `(...any) -> ()` is a subtype of every handler type there is. Measured on
+	luau-lsp 1.70.1 with a plain expected type, a variadic one, a head with a typed tail, a generic
+	pack and an overload: no diagnostic in any of the five at `--flag:LuauSolverV2=true`, and one in
+	four of them at `=false` — the old solver does type the pack from what is expected, and cannot
+	evaluate the views that would give it something to expect.
+
+	So the limit is written down (`DESIGN-API.md` §6, "The limits, stated plainly") and pinned here.
+	The first two statements are controls and are counted: the same function attached with no lambda
+	between, and the pack *annotated* with what the wrapper passes on, are both refused, so what goes
+	unchecked is exactly an unannotated pack. **If either of the last two starts erroring, a later
+	Luau types `...` from the expected function**: mark them, raise the header by two, and take the
+	limit out of `DESIGN-API.md` §6, `Trust.Untrusted` and `nw.Untrusted`.
+]]
+local forwarded = nw.namespace("forwarded", {
+	direct = nw.signal({ data = t.struct({ screen = t.u8 }), rate = 2 }),
+	annotated = nw.signal({ data = t.struct({ screen = t.u8 }), rate = 2 }),
+	whole = nw.signal({ data = t.struct({ screen = t.u8 }), rate = 2 }),
+	tail = nw.signal({ data = t.struct({ screen = t.u8 }), rate = 2 }),
+})
+
+local function onMenu(_ctx: nw.Ctx, _request: nw.Trusted<{ screen: number }>) end
+
+--[[ Control. No lambda: the function's own parameter meets the channel's payload. ]]
+forwarded.server.direct:listen(onMenu) -- netweave:reject Expected the 2nd parameter to be a supertype of `{ __nwUntrusted: true }`
+
+--[[ Control. A pack that says what it carries is checked like a named parameter. ]]
+forwarded.server.annotated:listen(
+	function(...: nw.Trusted<{ screen: number }>) -- netweave:reject { __nwUntrusted: true } & { screen: number }
+		giveItem(...)
+	end
+)
+
+--[[ Should error, and does not: the whole parameter list as a pack. ]]
+forwarded.server.whole:listen(function(...)
+	onMenu(...)
+end)
+
+--[[ Should error, and does not: the context named and the payload left in the pack. ]]
+forwarded.server.tail:listen(function(_ctx, ...)
+	giveItem(...)
+end)
 
 return nil

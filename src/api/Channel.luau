@@ -596,11 +596,38 @@ end
 
 	It reaches the client's listener as the first argument, so a handler that keeps a value per
 	subject is typed on both — `function(id: number, value)` rather than `function(id, value)` with
-	the id an `any` nobody can check. That is the only reason the type exists: without it the
+	the id an `any` nobody can check. ~~That is the only reason the type exists~~: without it the
 	listener would take one argument at analysis and two at runtime, which is worse than either.
+
+	Since `PLAN-M6` D-17 it is also where a subject that cannot be a key is refused. `instance` is
+	the `Instance` type, handed in by `Channel.replicate`'s signature.
+
+	:::caution
+	A type function, run in the analyzer: a `subject` whose payload is a table, a buffer, a Roblox
+	datatype that is not an Instance, or an optional is a type error on the `nw.replicate` line. A
+	payload of `any` or `unknown` is let through; `Channel.replicate` asks the same question of the
+	schema itself at load.
+	:::
 ]=]
+--[[
+	**The payload is asked, because the kind cannot be.** A schema's `kind` is typed as the whole
+	`Kind` union, so a type function reading it learns nothing; what a schema decodes to is in
+	`__payload`, and that is the thing the rule is about (`SUBJECT_KINDS` below has the rule and the
+	measurement). A list of what may pass rather than of what may not, so a payload this function
+	has never seen is refused and not waved through:
+
+	  * `number`, `string`, `boolean` and singletons — the number, string, boolean, enum and literal
+	    kinds — are kept, and so is a union of them, which is what an enum is.
+	  * An extern type is kept when walking `readparent()` reaches `Instance`. A type function has
+	    only the `types` library and cannot name `Instance`, so the type is handed in, the way
+	    `View`'s mappers are handed `Ctx`. Measured on luau-lsp 1.70.1: `Instance` and `Player` reach
+	    it; `Vector3`, `Vector2`, `CFrame`, `Color3` and `vector` are extern too, and do not.
+	  * `nil` in a union is `t.optional`, and nil is no key at all.
+	  * `any` and `unknown` pass: a schema built at runtime has bypassed the analyzer on purpose,
+	    and the load-time check is the one that reads the kind.
+]]
 -- selene: allow(undefined_variable)
-export type function ReplicateSubject(spec)
+export type function ReplicateSubject(spec, instance)
 	local declared = propertyOf(spec, types.singleton("subject"))
 
 	--[[ Silent when it is missing, because [ReplicatePayload] refuses that with the message worth
@@ -610,7 +637,74 @@ export type function ReplicateSubject(spec)
 		return types.unknown
 	end
 
-	return payloadOf(declared, types.singleton("subject"))
+	local payload = payloadOf(declared, types.singleton("subject"))
+
+	--[[ What stops this payload being a key, as the words the message needs, or nil when nothing
+	     does. ]]
+	local function fresh(ty: type): string?
+		if ty:is("any") or ty:is("unknown") then
+			return nil
+		end
+
+		if ty:is("number") or ty:is("string") or ty:is("boolean") or ty:is("singleton") then
+			return nil
+		end
+
+		if ty:is("nil") then
+			return "nil when it is absent, as a t.optional does, and nil cannot be a key at all"
+		end
+
+		if ty:is("union") then
+			for _, component in ty:components() do
+				local why = fresh(component)
+
+				if why then
+					return why
+				end
+			end
+
+			return nil
+		end
+
+		if ty:is("extern") then
+			local ancestor: type? = ty
+
+			while ancestor do
+				if ancestor == instance then
+					return nil
+				end
+
+				ancestor = ancestor:readparent()
+			end
+
+			return "a Roblox datatype (a Vector3, Vector2, CFrame or Color3), built again on every read"
+		end
+
+		if ty:is("table") then
+			return "a fresh table on every read, as a struct, an array, a map, a set and a union do"
+		end
+
+		if ty:is("buffer") then
+			return "a fresh buffer on every read"
+		end
+
+		return "a value netweave cannot tell is the same one twice"
+	end
+
+	local why = fresh(payload)
+
+	if why then
+		error(
+			"nw.replicate cannot key its values by this `subject`: it decodes to "
+				.. why
+				.. ". The client keeps one value per subject, under the subject it decoded, so a "
+				.. "subject that is a new key on every packet never finds the value the last packet "
+				.. "stored. Use t.u16 for ids, t.string(0, 32) for names, an enum, t.boolean or "
+				.. "t.instance, and put the rest in `data`."
+		)
+	end
+
+	return payload
 end
 
 --[=[
@@ -1395,6 +1489,99 @@ local function requireStore(spec: any): any
 	return store
 end
 
+--[[
+	**What can name a replicated subject, and the measurement that decided it** (`PLAN-M6` D-17).
+
+	The client keeps a baseline per subject under the value its subject codec decoded
+	(`Baseline.of`, reached from `Inbound`), and every later change looks that value up as a table
+	key. So the rule is not about how a kind serialises: a kind is kept if decoding the same bytes
+	twice gives two values that index the same entry. One that does not is a new key on every
+	packet — no change ever finds the baseline the last one stored, the client asks for the channel
+	again every window, and with any required field that did not move it is handed a value only on
+	the whole resends (M6 audit TYPES-1 and REPL-6: 11 listener calls in 300 frames against 300, 289
+	resyncs against 0). The declaration was accepted by the analyzer and at load.
+
+	Measured under lune 0.10.5, through `Serdes.fromSchema` — write once, read the bytes twice,
+	store under the first value and look up by the second:
+
+	  | kind | decodes to | the same entry |
+	  |---|---|---|
+	  | number (`t.u16`, `t.f32`, `t.f64`) | number | yes |
+	  | string | string | yes |
+	  | boolean | boolean | yes |
+	  | enum | string | yes |
+	  | literal (a string, a number) | the literal | yes |
+	  | instance | the reference the sidecar carried | yes |
+	  | optional, absent | nil | cannot be a key at all |
+	  | struct, array, map, set, union | a new table | no |
+	  | buffer | a new buffer | no |
+	  | vector2, vector3, color3, cframe | a new userdata, `==` to the last and still another key | no |
+
+	**Two rows rest on a stand-in, and the Studio half has to confirm them.** Under lune an Instance
+	is a table the sidecar hands back by reference, and the four datatypes are `@lune/roblox`'s
+	userdata. In Roblox an Instance is likewise the reference the remote delivered, which is the
+	identity a map keyed by Instance already relies on (`MAP_KEYS` in `src/types/init.luau`).
+	`Vector3` is the one place the two runtimes are expected to differ: in Roblox it is the VM's
+	native `vector`, and two equal native vectors do index one entry (measured here with
+	`vector.create`, not through a codec). It is refused all the same, for the reason `t.map` gives
+	for refusing it as a key — a schema is not allowed to depend on whether the runtime interns a
+	datatype — and because a declaration that loads in Studio and is refused under lune would take
+	every lune test of that game with it.
+
+	An optional is refused even though a present one decodes to its inner value: absent it is nil,
+	which no table takes as a key, so the reader would raise on a subject the wire is free to carry.
+
+	Not asked here: whether two subjects the server tells apart stay apart on the wire. `t.f32`
+	rounds, so two store keys that are one `f32` are one subject on the client (M6 audit REPL-9).
+]]
+local SUBJECT_KINDS: { [string]: boolean } = {
+	number = true,
+	string = true,
+	boolean = true,
+	enum = true,
+	literal = true,
+	instance = true,
+}
+
+--[[
+	Does: returns the schema written in `spec.subject`, after checking that it is a netweave type
+	      and that its kind is one of `SUBJECT_KINDS` — a kind whose decoded value finds the entry
+	      an earlier decode of the same bytes stored. It is the load-time half of the type function
+	      `ReplicateSubject`, for a declaration the analyzer did not see.
+	Effects: none.
+	On error: raises "nw.replicate needs subject to be a netweave type" (`requireType`) or
+	          "nw.replicate cannot key its values by a <kind> subject", both at level 3. Game source,
+	          never wire data.
+	Requires: `spec` is a table. Called directly from `Channel.replicate`, which is what level 3 is
+	          counted from.
+]]
+local function requireSubject(spec: any): Types.Descriptor
+	local subject = spec.subject
+
+	if not isType(subject) then
+		error(`nw.replicate needs subject to be a netweave type, got {typeof(subject)}`, 3)
+	end
+
+	local kind = subject.kind
+
+	if not SUBJECT_KINDS[kind] then
+		local why = if kind == "optional"
+			then "an optional is nil when it is absent, and nil is no key at all"
+			else `a {kind} decodes to a fresh value on every packet, so no change would ever find `
+				.. `the value the last one stored and the channel would ask for a resync every window`
+
+		error(
+			`nw.replicate cannot key its values by a {kind} subject. The client keeps one value per `
+				.. `subject, under the subject it decoded, and {why}. Use t.u16 for ids, `
+				.. `t.string(0, 32) for names, an enum, t.boolean or t.instance, and put the rest in `
+				.. `\`data\`.`,
+			3
+		)
+	end
+
+	return subject
+end
+
 --[=[
 	@within Channel
 	@function replicate
@@ -1442,6 +1629,16 @@ end
 	its values name.
 	:::
 
+	:::caution
+	**`subject` is a key, so it has to be a kind that can be one.** The client keeps one value per
+	subject under the subject it decoded: a number, a string, a boolean, an enum, a literal or an
+	Instance finds that value again on the next packet. A struct, an array, a map, a set, a union or
+	a buffer decodes to a new table or buffer every time, a `t.vector3`, `t.vector2`, `t.cframe` or
+	`t.color3` to a new datatype, and a `t.optional` to nil — each is refused here and by the
+	analyzer, because a channel keyed by one would never deliver a change. Name the subject with an
+	id or a name and put the rest in `data`.
+	:::
+
 	:::note
 	There is only one packet shape. A client with no baseline is sent a change against **nothing**,
 	which writes every field — the same bytes a snapshot would have cost, because the flags fit in
@@ -1458,6 +1655,7 @@ end
 
 	@error "nw.replicate forbids ..." -- `rate`, `burst`, `maxBytes`, `authorize`, `args`, `returns`, `timeout` or `unreliable` is present
 	@error "nw.replicate needs data to be a netweave type, got ..." -- `data` is not a netweave type; the same for `subject`
+	@error "nw.replicate cannot key its values by a ... subject" -- `subject` is a struct, array, map, set, union, buffer, vector2, vector3, cframe, color3 or optional
 	@error "nw.replicate needs an audience ..." -- `audience` is not a table with a string `scope`
 	@error "nw.replicate needs `store`, and got ..." -- `store` is not a table with `subjects` and `read` functions
 ]=]
@@ -1466,7 +1664,7 @@ function Channel.replicate<S>(spec: S): Channel<
 	OutboundScope<S>,
 	ReplicatePayload<S>,
 	nil,
-	ReplicateSubject<S>
+	ReplicateSubject<S, Instance>
 >
 	local raw: any = spec
 	rejectForbidden(
@@ -1478,7 +1676,7 @@ function Channel.replicate<S>(spec: S): Channel<
 	local data = requireType(raw, "data", "replicate")
 	local channel = make("replicate", "Outbound", data, {
 		audience = requireAudience(raw, "replicate"),
-		subject = requireType(raw, "subject", "replicate"),
+		subject = requireSubject(raw),
 		store = requireStore(raw),
 
 		--[[ Not `checkedUnreliable`, because the field is forbidden above and this is the answer

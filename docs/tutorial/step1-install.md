@@ -84,6 +84,14 @@ creates a folder named `NETWEAVE` under `ReplicatedStorage` with one `RemoteEven
 configure: a game that declares its channels has already said everything the transport needs, and the
 rate, the audience and the batching are not decisions to be made per game (`docs/DESIGN-API.md` §1).
 
+**One copy per side.** Every script on the server requires the same `ModuleScript`, and every script
+on a client does. A second copy of the package on one side — a dependency that carries its own
+netweave, or a require from a `Script` under an `Actor`, which gets a copy of every module it
+requires — raises when it is required, with `netweave is already running on this server` (or
+`client`). It would otherwise be a second endpoint on the same two remotes: it would answer each
+client's first packet with a protocol that has none of your channels in it, and that client would
+then refuse everything the real one sends (`PLAN-M6` D-19).
+
 In Studio's Edit mode the same require installs nothing: it creates no folder, connects nothing and
 returns at once, because there is no server there to have made the remotes. That is what lets a unit
 test runner working in Edit mode require a module that imports netweave. Declaring a namespace,

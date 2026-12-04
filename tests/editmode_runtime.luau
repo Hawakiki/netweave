@@ -66,7 +66,9 @@ local SCENARIOS: { [string]: Scenario } = {
 	client = { running = true, server = false, localPlayer = true, replicated = true, installs = true },
 }
 
-local ORDER = { "edit", "pluginRun", "teamEdit", "server", "client" }
+--[[ `secondCopy` is not a row of the guard's truth table and has no `Scenario`: it is what a second
+     copy of the package does to a DataModel the first has already installed in (`twoCopies`). ]]
+local ORDER = { "edit", "pluginRun", "teamEdit", "server", "client", "secondCopy" }
 
 local function scenario(name: string, shape: Scenario)
 	local roblox: any = require("@lune/roblox")
@@ -254,6 +256,389 @@ local function scenario(name: string, shape: Scenario)
 	suite.finish()
 end
 
+--[[ Where `twoCopies` puts its copies of `src`, relative to the repository root this runs from. Not
+     under `tests/` or `src/`, which the analyzer, stylua and selene walk; a require has to be
+     relative under lune (measured: an absolute path is refused, "require path must start with a
+     valid prefix"), so the system's temporary directory is not an option. Ignored by git, and
+     removed at both ends of the scenario. ]]
+local COPIES = ".editmode-copies"
+
+--[[
+	**A second copy of the package on one side is refused when it is required** (`PLAN-M6` D-19; M6
+	audit API-5).
+
+	The auditor's three-tree shape, on this file's stand-in remotes rather than on a hand-built
+	link: `src` is the server's copy, and byte copies of it are a second server copy, the client's
+	copy and a second client copy — separate module instances under lune, each with its own
+	`Transport`, `Namespace` and `Buffer`, as a second `ModuleScript`, a `Script` under an `Actor` or
+	a plugin is in Roblox. Every one is loaded by requiring its `netweave`, so what runs is
+	`Driver.install` itself and not a rig assembled like it.
+
+	Before the fix the guard was `Transport`'s module-local, so the second server copy installed:
+	it connected to the same `OnServerEvent`, sealed a protocol of its own with nothing declared,
+	and answered the client's hello as a mismatch. Measured on this scenario with the fix taken out:
+	the client's listener received 0 of 10 events and the client refused 12 packets at `protocol`.
+
+	So unlike the five scenarios above, the remotes here **work**: `FireServer` reaches every
+	`OnServerEvent` connection with the player first, as one remote with two connections does, and
+	`FireClient` and `FireAllClients` reach every `OnClientEvent` connection. One DataModel plays
+	both ends, which Roblox never does — there the client is another DataModel and sees the
+	server's marker only because it replicates. That is the reason the claim has a name per side,
+	and this stand-in is the case that would refuse the client if it did not.
+
+	**What a stand-in cannot say**: that Roblox hands a second copy the same remotes and shows it
+	the first copy's marker, across a second `ModuleScript` and across an `Actor`'s VM. That is the
+	Studio half (`src/transport/Link.luau`).
+]]
+local function twoCopies()
+	local roblox: any = require("@lune/roblox")
+	local luneTask: any = require("@lune/task")
+	local fs: any = require("@lune/fs")
+
+	local suite = require("./harness").suite("editmode_runtime secondCopy")
+	local check, equals = suite.check, suite.equals
+
+	if fs.isDir(COPIES) then
+		fs.removeDir(COPIES)
+	end
+
+	fs.writeDir(COPIES)
+
+	for _, copy in { "second", "client", "clientSecond", "afterUninstall" } do
+		fs.writeDir(`{COPIES}/{copy}`)
+		fs.copy("src", `{COPIES}/{copy}/src`)
+	end
+
+	local dataModel = roblox.Instance.new("DataModel")
+	local ReplicatedStorage = dataModel:GetService("ReplicatedStorage")
+	local Players = dataModel:GetService("Players")
+
+	local player = roblox.Instance.new("Player")
+	player.Name = "alice"
+	player.Parent = Players
+
+	--[[ Which end the DataModel answers as. It is asked only while a copy installs: the driver and
+	     the link keep the answer they got, so turning it over afterwards moves nobody. ]]
+	local asServer = true
+
+	local handlers: { [string]: { (...any) -> () } } = {}
+
+	local function signal(key: string): any
+		return {
+			Connect = function(_self: any, handler: (...any) -> ()): any
+				local list = handlers[key] or {}
+				handlers[key] = list
+				table.insert(list, handler)
+
+				return { Disconnect = function() end }
+			end,
+		}
+	end
+
+	local function connections(key: string): number
+		return #(handlers[key] or {})
+	end
+
+	local function fire(key: string, ...: any)
+		for _, handler in handlers[key] or {} do
+			handler(...)
+		end
+	end
+
+	roblox.implementMethod("RunService", "IsRunning", function(): boolean
+		return true
+	end)
+	roblox.implementMethod("RunService", "IsServer", function(): boolean
+		return asServer
+	end)
+	roblox.implementMethod("RunService", "IsClient", function(): boolean
+		return not asServer
+	end)
+	roblox.implementMethod("RunService", "IsStudio", function(): boolean
+		return true
+	end)
+	roblox.implementMethod("Instance", "WaitForChild", function(self: any, child: string): any
+		return self:FindFirstChild(child)
+	end)
+	roblox.implementMethod("Players", "GetPlayers", function(): { any }
+		return { player }
+	end)
+
+	roblox.implementProperty("RunService", "PostSimulation", function(): any
+		return signal("PostSimulation")
+	end)
+	roblox.implementProperty("Players", "PlayerRemoving", function(): any
+		return signal("PlayerRemoving")
+	end)
+
+	for _, class in { "RemoteEvent", "UnreliableRemoteEvent" } do
+		roblox.implementProperty(class, "OnServerEvent", function(self: any): any
+			return signal(`{self.Name}.OnServerEvent`)
+		end)
+		roblox.implementProperty(class, "OnClientEvent", function(self: any): any
+			return signal(`{self.Name}.OnClientEvent`)
+		end)
+
+		--[[ One call, every connection: this is what makes a second endpoint a second answer. ]]
+		roblox.implementMethod(class, "FireServer", function(self: any, ...: any)
+			fire(`{self.Name}.OnServerEvent`, player, ...)
+		end)
+		roblox.implementMethod(class, "FireClient", function(self: any, _to: any, ...: any)
+			fire(`{self.Name}.OnClientEvent`, ...)
+		end)
+		roblox.implementMethod(class, "FireAllClients", function(self: any, ...: any)
+			fire(`{self.Name}.OnClientEvent`, ...)
+		end)
+	end
+
+	local environment = (getfenv :: any)(0)
+	environment.game = dataModel
+	environment.Instance = roblox.Instance
+	environment.task = { spawn = luneTask.spawn }
+
+	local need: any = require
+
+	--[[ A copy's `netweave`, or the reason its require raised. ]]
+	local function load(root: string): (any, string?)
+		local loaded: any = nil
+		local ok, problem = pcall(function()
+			loaded = need(`{root}/netweave`)
+		end)
+
+		return if ok then loaded else nil, if ok then nil else tostring(problem)
+	end
+
+	local function copyOf(name: string): string
+		return `../{COPIES}/{name}/src`
+	end
+
+	-- The server's own copy -----------------------------------------------------------------------
+
+	local main, mainProblem = load("../src")
+	check(`the first copy on the server loads ({tostring(mainProblem)})`, main ~= nil)
+
+	local folder = ReplicatedStorage:FindFirstChild("NETWEAVE")
+	local reliable = if folder then folder:FindFirstChild("NETWEAVE_RELIABLE") else nil
+
+	if main == nil or reliable == nil then
+		suite.finish()
+
+		return
+	end
+
+	check("and installs its transport", main.internal.transport.installed())
+	equals("with one listener on the reliable remote", connections("NETWEAVE_RELIABLE.OnServerEvent"), 1)
+	equals("and one flush", connections("PostSimulation"), 1)
+
+	local marker = reliable:FindFirstChild("NETWEAVE_SERVER_ENDPOINT")
+	check("it leaves the server's claim under the reliable remote", marker ~= nil)
+	check("which a saved place would not carry", marker ~= nil and marker.Archivable == false)
+	equals("and the folder still holds the two remotes and nothing else", #folder:GetChildren(), 2)
+
+	-- The same copy, installed twice -----------------------------------------------------------------
+
+	suite.failing()
+
+	--[[ One copy and two installs is not two copies, and must not be told it is: the message names
+	     the fix, and "remove the duplicate package" sends this reader looking for a package that
+	     does not exist. The copy's own guard answers first, with the message it always had. ]]
+	local Driver = need("../src/transport/Driver")
+	local twice, twiceProblem = pcall(Driver.install)
+	local again = tostring(twiceProblem)
+
+	check("the same copy installing a second time is refused", not twice)
+	check(
+		`and is told a transport is already installed ({again})`,
+		string.find(again, "a transport is already installed", 1, true) ~= nil
+	)
+	check("and is not told about another copy", string.find(again, "another copy", 1, true) == nil)
+	equals("and connected nothing more", connections("NETWEAVE_RELIABLE.OnServerEvent"), 1)
+	equals("nor to the frame", connections("PostSimulation"), 1)
+
+	-- A second copy on the same side ----------------------------------------------------------------
+
+	local second, secondProblem = load(copyOf("second"))
+	local refusal = tostring(secondProblem)
+
+	check("a second copy on the server raises when it is required", second == nil)
+	check(
+		`and says a copy is already running there ({refusal})`,
+		string.find(refusal, "netweave is already running on this server", 1, true) ~= nil
+	)
+	check("and names the fix", string.find(refusal, "through the same ModuleScript", 1, true) ~= nil)
+	--[[ Slashes either way: the source name is a path under lune, and Windows writes it its own. ]]
+	local slashed = string.gsub(refusal, "\\", "/")
+	check(
+		"and names the copy that was refused",
+		string.find(slashed, `{COPIES}/second/src/api/Transport`, 1, true) ~= nil
+	)
+
+	--[[ The point of raising first: a copy whose require failed must not be left listening. ]]
+	equals("the refused copy connected to no remote", connections("NETWEAVE_RELIABLE.OnServerEvent"), 1)
+	equals("nor to the unreliable one", connections("NETWEAVE_UNRELIABLE.OnServerEvent"), 1)
+	equals("nor to the frame", connections("PostSimulation"), 1)
+	equals("nor to players leaving", connections("PlayerRemoving"), 1)
+	check("and installed no transport of its own", not need(`{copyOf("second")}/api/Transport`).installed())
+	equals("and left no second marker", #reliable:GetChildren(), 1)
+
+	-- The client -------------------------------------------------------------------------------------
+
+	suite.passing()
+
+	asServer = false
+	Players.LocalPlayer = player
+
+	local client, clientProblem = load(copyOf("client"))
+	check(`the client's copy is not refused by the server's claim ({tostring(clientProblem)})`, client ~= nil)
+
+	if client == nil then
+		suite.finish()
+
+		return
+	end
+
+	check("and installs its transport", client.internal.transport.installed())
+	equals("with one listener on the reliable remote", connections("NETWEAVE_RELIABLE.OnClientEvent"), 1)
+	check("under a claim of its own", reliable:FindFirstChild("NETWEAVE_CLIENT_ENDPOINT") ~= nil)
+
+	-- The first copy keeps answering, and the client stays agreed ---------------------------------------
+
+	suite.passing()
+
+	for _, copy: any in { main, client } do
+		copy.internal.observer.setSink(function() end)
+	end
+
+	--[[ The game's shared declaration module, as each side's own copy evaluates it. ]]
+	local function declare(nw: any): any
+		local t = nw.types
+
+		return nw.namespace("game", {
+			ping = nw.signal({ data = t.struct({ n = t.u8 }), rate = 1000 }),
+			tick = nw.event({ data = t.struct({ n = t.u8 }), audience = nw.audience.everyone }),
+		})
+	end
+
+	local onServer = declare(main)
+	local onClient = declare(client)
+
+	local pings, ticks = 0, 0
+
+	onServer.server.ping:listen(function()
+		pings += 1
+	end)
+	onClient.client.tick:listen(function()
+		ticks += 1
+	end)
+
+	local refusedAtProtocol = 0
+	local firstReason: string? = nil
+
+	client.observe(function(rejection: any)
+		if rejection.stage == "protocol" then
+			refusedAtProtocol += 1
+			firstReason = firstReason or rejection.reason
+		end
+	end)
+
+	local function frame()
+		fire("PostSimulation")
+	end
+
+	--[[ The client's first send: its hello, its digest and one packet. ]]
+	onClient.client.ping:send({ n = 1 })
+	frame()
+	frame()
+	frame()
+
+	equals("the two ends agree on the protocol", client.protocol().hash, main.protocol().hash)
+	equals("the first copy's handler received the client's packet", pings, 1)
+
+	for index = 1, 10 do
+		onServer.server.tick:broadcast({ n = index })
+		frame()
+	end
+
+	frame()
+
+	equals("ten events from the first copy reached the client's listener", ticks, 10)
+	equals(`the client refused nothing at protocol ({tostring(firstReason)})`, refusedAtProtocol, 0)
+
+	-- A second copy on the client ----------------------------------------------------------------------
+
+	suite.failing()
+
+	local clientSecond, clientSecondProblem = load(copyOf("clientSecond"))
+	check("a second copy on the client raises too", clientSecond == nil)
+	check(
+		`and names the client ({tostring(clientSecondProblem)})`,
+		string.find(tostring(clientSecondProblem), "netweave is already running on this client", 1, true)
+			~= nil
+	)
+	equals("and connected to no remote", connections("NETWEAVE_RELIABLE.OnClientEvent"), 1)
+	equals("nor to the frame", connections("PostSimulation"), 2)
+
+	suite.passing()
+
+	-- An uninstall gives nothing back that a second copy could take -------------------------------------
+
+	local Transport = main.internal.transport
+	local previous = Transport.peek()
+
+	Transport.uninstall()
+
+	suite.failing()
+
+	--[[ A server copy again: the uninstall was the server's. ]]
+	asServer = true
+
+	local late, lateProblem = load(copyOf("afterUninstall"))
+	check("a second copy is still refused after the first uninstalls its transport", late == nil)
+	check(
+		`because the first is still listening ({tostring(lateProblem)})`,
+		string.find(tostring(lateProblem), "netweave is already running on this server", 1, true) ~= nil
+	)
+	equals("and it connected to no remote either", connections("NETWEAVE_RELIABLE.OnServerEvent"), 1)
+
+	--[[ And the first copy building a second transport while its own is detached: still one copy,
+	     so still not "another copy" — and not "call Transport.uninstall() first" either, which it
+	     has just done. The fix for this reader is to put back the driver it took out. ]]
+	local rebuilt, rebuiltProblem = pcall(Driver.install)
+	local detached = tostring(rebuiltProblem)
+
+	check("the first copy building a second transport after its uninstall is refused", not rebuilt)
+	check(
+		`and is told to put back the one it took out ({detached})`,
+		string.find(detached, "Transport.install(previous)", 1, true) ~= nil
+	)
+	check("and is not told about another copy", string.find(detached, "another copy", 1, true) == nil)
+	equals("and connected nothing more", connections("NETWEAVE_RELIABLE.OnServerEvent"), 1)
+
+	suite.passing()
+
+	local reinstalled, reinstallProblem = pcall(Transport.install, previous)
+	check(
+		`and the first copy installs again without being refused ({tostring(reinstallProblem)})`,
+		reinstalled
+	)
+
+	onServer.server.tick:broadcast({ n = 11 })
+	frame()
+	frame()
+	equals("and goes on reaching the client", ticks, 11)
+
+	fs.removeDir(COPIES)
+
+	suite.finish()
+
+	--[[ lune writes a raise that left a required module to stderr and ends the process with 1,
+	     whether or not the caller caught it (measured: a `pcall` around a require of a module that
+	     raises, and nothing else, exits 1). Three of those are what this scenario is for, so having
+	     passed `finish`, which raises on any failed assertion, it says how it ended itself. ]]
+	local process: any = require("@lune/process")
+	process.exit(0)
+end
+
 local function all()
 	local process: any = require("@lune/process")
 
@@ -286,6 +671,12 @@ local function main()
 
 	if name == nil then
 		all()
+
+		return
+	end
+
+	if name == "secondCopy" then
+		twoCopies()
 
 		return
 	end

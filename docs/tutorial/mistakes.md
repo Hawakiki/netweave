@@ -146,7 +146,9 @@ end)
 It is caught only where `Inventory.remove` takes `nw.Trusted<T>`.
 
 **The fix.** The discipline of writing `nw.Trusted<T>` on every function that changes authoritative
-state. Then `Untrusted<T>` stops at that line, with a diagnostic.
+state. Then `Untrusted<T>` stops at that line, with a diagnostic — as long as the handler names its
+parameters. `sell:listen(function(...) Inventory.remove(...) end)` is not checked even then: an
+unannotated `...` is `any` to the analyzer (`docs/DESIGN-API.md` §6).
 
 ## 7. Writing into a replicated value
 

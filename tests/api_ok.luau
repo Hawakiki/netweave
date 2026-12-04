@@ -303,6 +303,93 @@ mirror.client.inventory:listen(function(subject: number, value: { hp: number, go
 end)
 
 --[[
+	**Every kind a subject may be, declared and listened to** (`PLAN-M6` D-17).
+
+	`nw.replicate` refuses a `subject` whose decoded value is a new key on every packet — a struct, a
+	buffer, a `t.vector3` — and `tests/api_reject.luau` holds one case per refused family. This is
+	the half that has to stay legal, and it is here for the reason every `_ok` half is: the refusal
+	is a list of what may pass, so a list that lost an entry would refuse a declaration that works,
+	and a rejection file cannot see that. Each listener annotates its subject, so a kind that was
+	let through as `any` would still fail here.
+]]
+local Zone = t.enum({ lobby = true, arena = true })
+local stock: { [any]: { hp: number } } = {}
+
+local keyed = nw.namespace("keyed", {
+	byName = nw.replicate({
+		subject = t.string(1, 32),
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+	byFlag = nw.replicate({
+		subject = t.boolean,
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+	byZone = nw.replicate({
+		subject = Zone,
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+	--[[ One subject, and no bytes to name it. ]]
+	theWorld = nw.replicate({
+		subject = t.literal("world"),
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+	byInstance = nw.replicate({
+		subject = t.instance,
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+	byPlayer = nw.replicate({
+		subject = t.player,
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.owner,
+		store = nw.store.of(stock),
+	}),
+	byFloat = nw.replicate({
+		subject = t.f32,
+		data = t.struct({ hp = t.u8 }),
+		audience = nw.audience.everyone,
+		store = nw.store.of(stock),
+	}),
+})
+
+keyed.client.byName:listen(function(subject: string, _value: { hp: number }?)
+	local _length: number = #subject
+end)
+
+keyed.client.byFlag:listen(function(subject: boolean, _value: { hp: number }?)
+	local _negated: boolean = not subject
+end)
+
+keyed.client.byZone:listen(function(subject: "lobby" | "arena", _value: { hp: number }?)
+	local _zone: string = subject
+end)
+
+keyed.client.theWorld:listen(function(subject: string, _value: { hp: number }?)
+	local _only: string = subject
+end)
+
+keyed.client.byInstance:listen(function(subject: Instance, _value: { hp: number }?)
+	local _name: string = subject.Name
+end)
+
+keyed.client.byPlayer:listen(function(subject: Player, _value: { hp: number }?)
+	local _id: number = subject.UserId
+end)
+
+keyed.client.byFloat:listen(function(subject: number, _value: { hp: number }?)
+	local _next: number = subject + 1
+end)
+
+--[[
 	The exported types a game writes down, written down.
 
 	`tools/exports.luau` requires every `export type` on the public surface to appear in a file that

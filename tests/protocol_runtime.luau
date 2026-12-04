@@ -1761,9 +1761,13 @@ do
 	differs("narrowing the subject moves the hash", narrowed, base)
 	differs("and the signature says so", narrowedText, baseText)
 
+	--[[ ~~`t.struct({ a = t.u8, b = t.u8 })`.~~ A struct cannot be a subject since `PLAN-M6` D-17: it
+	     decodes to a new table on every packet, so the client never finds the value it stored. A
+	     string is as far from `t.u16` as a kind that can be a key gets — another storage, a length
+	     prefix — and what this line asks is only that the subject's schema is in the hash. ]]
 	local restructured = shapeOf({
 		mirrored = nw.replicate({
-			subject = t.struct({ a = t.u8, b = t.u8 }),
+			subject = t.string(0, 8),
 			data = t.struct({ n = t.u8 }),
 			audience = nw.audience.everyone,
 			store = nw.store.of({}),

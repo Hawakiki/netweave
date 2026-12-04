@@ -28,3 +28,7 @@ sourcemap.json
 # Written by bench/build.luau: which tree the benchmark place was built from
 bench/src/shared/Tree.luau
 netweave-live.rbxl
+
+# Written and removed by tests/editmode_runtime.luau: byte copies of src, which is what a second
+# copy of the package is under lune. Left behind only by a run that was killed half-way.
+.editmode-copies/

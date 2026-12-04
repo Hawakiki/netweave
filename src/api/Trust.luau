@@ -177,6 +177,17 @@ end
 	:::caution
 	Table payloads only, for the reason given on [Trust.Trusted].
 	:::
+
+	:::caution
+	**A handler written with an unannotated `...` never sees this type.** In
+	`menu:listen(function(...) onMenu(...) end)` — or `function(ctx, ...)` — the pack is `any` under
+	the solver netweave requires, so the payload reaches `onMenu(ctx, request: nw.Trusted<Menu>)`
+	with no diagnostic and no cast (M6 audit TYPES-2). netweave's types cannot refuse it, because a
+	function taking `...any` is a subtype of every handler type; `tests/api_reject.luau` pins the two
+	spellings so a Luau that starts checking them is noticed. Name the handler's parameters, or
+	annotate the pack: `function(ctx: nw.Ctx, ...: nw.Untrusted<Menu>)` is checked like a named
+	parameter.
+	:::
 ]=]
 -- selene: allow(undefined_variable)
 export type function Untrusted(payload)

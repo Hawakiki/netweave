@@ -227,6 +227,9 @@ require는 Studio에서든 lune에서든 같은 식으로 풀리는 상대 경�
 실행 중인 게임에서 require하면 transport가 설치되고, 설정할 것도 기억할 단계도 없습니다. 채널을
 선언한 게임은 transport가 필요한 모든 것을 이미 말한 셈이기 때문입니다. Studio의 Edit 모드에서는
 아무것도 설치하지 않으므로, 그곳의 유닛 테스트도 require하고 선언할 수 있습니다.
+한쪽에는 패키지 **사본 하나**만 둡니다. 두 번째 사본 — 자기 사본을 따로 들고 오는 의존성이나
+`Actor` 아래 `Script`에서의 require — 은 require하는 순간 오류를 냅니다. 같은 remote에 붙는 두 번째
+endpoint가 되어, 모든 상대에게 자기만의 protocol로 답하게 되기 때문입니다.
 [튜토리얼 1단계](docs/tutorial/step1-install.md)가 빈 place에서 이 과정을 따라갑니다.
 
 ## 비용

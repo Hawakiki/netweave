@@ -106,6 +106,12 @@ local View = require("./api/View")
 
 	Declaring, validating and attaching handlers all work with no transport, which is what a unit
 	test wants from Edit mode and what lune already gets (`tests/editmode_runtime.luau`).
+
+	**A second copy of this module on one side does not get past the install** (`PLAN-M6` D-19): it
+	raises, and since the install is this module's own top level, the raise is the `require`'s. The
+	copy is told by a marker under the reliable remote, not by anything in this file — a second copy
+	has its own locals (`src/transport/Link.luau` says what the marker is and what was weighed
+	against it). Edit mode and lune never reach it, because `live` answers false first.
 ]]
 local function live(): boolean
 	if typeof(game) ~= "Instance" then
@@ -434,6 +440,13 @@ export type Trusted<T> = Trust.Trusted<T>
 	@within netweave
 
 	A value that arrived from a client and conforms to its schema, and nothing more.
+
+	:::caution
+	A `signal` handler gets this type through its **named** parameters. One written with an
+	unannotated `...` — `function(...) onMenu(...) end` — is handed an untyped pack, and client data
+	then reaches a function asking for [netweave.Trusted] with no diagnostic. The analyzer does not
+	type the pack and netweave cannot make it; see [Trust.Untrusted] and `docs/DESIGN-API.md` §6.
+	:::
 ]=]
 export type Untrusted<T> = Trust.Untrusted<T>
 

@@ -28,7 +28,13 @@ return { vault = vault, world = world }
 ```
 
 Four fields, all required. `subject` is the type of the key, because a replicated channel keeps one
-value per subject on the client and the subject goes on the wire. `data` is the value's schema.
+value per subject on the client and the subject goes on the wire. It has to be a kind that *can* be a
+key on the client: a number, a string, a boolean, an enum, a literal or an Instance. A struct, an
+array, a map, a set, a union or a buffer decodes to a new table or buffer on every packet, a
+`t.vector3`, `t.cframe` or `t.color3` to a new datatype, and a `t.optional` to nil, so the client
+would never find the value it stored the packet before — `nw.replicate` refuses each of them, in
+the analyzer and when the declaration loads. Name the subject with an id or a name and put the rest
+in `data`. `data` is the value's schema.
 `audience` says who should see each subject. `store` is where the truth lives, and it is the only way
 in: the server view of a `replicate` channel has no `publish`, and the absence is the guarantee that
 nothing can skip the baseline and leave a client wrong in a way nothing could detect.

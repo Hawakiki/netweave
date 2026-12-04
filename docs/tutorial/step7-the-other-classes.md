@@ -59,6 +59,11 @@ declare a state-changing channel a `signal` to avoid writing a policy, and the h
 not fit any function annotated `Trusted<T>`. That protection is exactly as wide as the annotations
 you write, which `docs/DESIGN-API.md` §0 states as a limit rather than hiding.
 
+One spelling gets past it, so do not write it: a handler whose parameters are an unannotated `...`.
+`openedMenu:listen(function(...) onMenu(...) end)` hands the payload to `onMenu` unchecked, because
+the analyzer types such a pack as `any` whatever it is being attached to. Name the parameters —
+`function(ctx, opened)` — and the brand is there (`docs/DESIGN-API.md` §6, the limits).
+
 ## `query` — a command that answers
 
 ```lua

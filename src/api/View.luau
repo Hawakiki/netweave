@@ -198,6 +198,23 @@ type function channelView(channel: type, side: type, ctx: type): type
 		Effects: sets the `listen` property on the `view` type being built.
 		On error: none.
 		Requires: inside this type function, after `view` exists.
+
+		**What this type cannot do: reach a handler whose parameters are an unannotated `...`.**
+		`menu:listen(function(...) onMenu(...) end)` is accepted on a `signal` with `onMenu` asking
+		for `Trusted<T>` (M6 audit TYPES-2). The handler type built here is not the gap — the same
+		function attached directly is refused, and so is `function(...: Trusted<T>)`. The solver
+		gives an unannotated pack `any` whatever the lambda is checked against, and `(...any) -> ()`
+		is a subtype of every function type this could build. Tried and measured on luau-lsp 1.70.1,
+		each as the expected type of the handler: `(Ctx, U) -> ()`, `(...U) -> ()`,
+		`(Ctx, ...U) -> ()`, a generic pack `<A...>(A...) -> ()`, and the overload
+		`((Ctx, U) -> ()) & ((...(Ctx | U)) -> ())` — no diagnostic for a misused pack in any of
+		them at `LuauSolverV2=true`, and one in each of the first four at `=false`, where this type
+		function is a syntax error. A type function in `listen`'s own return, which could read the handler's
+		type and refuse a pack, is not available either: what this returns is a finished type, and
+		`types.newfunction` has no way to leave a type function unevaluated inside it.
+
+		So it is a stated limit (`DESIGN-API.md` §6) with a canary at the end of
+		`tests/api_reject.luau`, not a guarantee.
 	]]
 	local function listener(seen, withContext)
 		local handler = if withContext

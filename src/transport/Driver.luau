@@ -36,6 +36,11 @@ local Transport = require("../api/Transport")
 
 local Driver = {}
 
+--[[ Whether this copy's `Driver.install` has taken its side's endpoint on the remotes. Never reset,
+     as the claim is not (`src/transport/Link.luau`): it is what tells a second install by this copy
+     from an install by a second copy, which the claim itself cannot — both find the marker there. ]]
+local endpointHeld = false
+
 --[=[
 	@within Driver
 	@function opening
@@ -135,10 +140,13 @@ end
 	them. Studio's Edit mode has neither, which is why the caller asks before calling (issue #15).
 
 	@error "netweave remotes never replicated to the client" -- on a client, from [Link.roblox], when the remotes do not arrive within its timeout
-	@error "a transport is already installed" -- on a second call, from `Transport.install` — raised last, after this call has already connected its own handlers
+	@error "a transport is already installed" -- ~~on a second call, from `Transport.install` — raised last, after this call has already connected its own handlers~~ since `PLAN-M6` D-19 raised **first**, from [Transport.repeated], before this call has found the remotes: this copy has a transport installed — a second call, or a test that installed its own before this ran. The `Transport.install` on the last line can still raise it, with this call's handlers connected, only if something installs a transport while a client's call is waiting for the remotes
+	@error "this copy of netweave already built its transport ..." -- a second call after [Transport.uninstall] detached the first transport. From [Transport.repeated], raised first
+	@error "netweave is already running on this ..." -- this side of the remotes already has an endpoint and it is not this copy's: a second copy of netweave. From [Transport.duplicate], raised before this call has built or connected anything
 
 	:::caution
-	On a client it **yields** until the remotes replicate. It connects to both remotes, to
+	On a client it **yields** until the remotes replicate. It takes this side's endpoint on the
+	remotes (the claim [Link.roblox] returns) and never gives it back; it connects to both remotes, to
 	`RunService.PostSimulation` and, on the server, to `Players.PlayerRemoving`, and none of those
 	is ever disconnected. The frame step is one function with no guard of its own, in the order
 	`inbound.tick`, `query.tick`, the replication tick, `pacer.tick`, `outbound.flush`: a raise that
@@ -151,7 +159,33 @@ function Driver.install()
 
 	local isServer = RunService:IsServer()
 
-	local link = Link.roblox()
+	--[[
+		The copy's own guard, before the shared one. A second install by this copy and an install by
+		a second copy both find the marker under the remote, and they are different mistakes with
+		different fixes; only this copy knows which it is, so it says so before the claim is asked.
+	]]
+	if endpointHeld or Transport.installed() then
+		Transport.repeated()
+	end
+
+	--[[
+		Then, before anything is connected: one endpoint per side of the remotes (`PLAN-M6` D-19).
+		Building the link finds the remotes, or on a server makes them, and connects nothing.
+
+		The order is the fix. `Transport.install` is the last line of this function, so a guard
+		there — module-local or shared — raises after `link.receive` and `PostSimulation` are
+		connected, and a copy whose `require` failed would still be listening on the remotes and
+		answering hellos. Asked here, the second copy leaves with nothing built: no `Outbound`, no
+		`Protocol`, no connection.
+	]]
+	local link, claim = Link.roblox()
+
+	if not claim() then
+		Transport.duplicate(if isServer then "server" else "client")
+	end
+
+	endpointHeld = true
+
 	local roster = Recipients.roblox()
 	local outbound = Outbound.new(link, roster)
 	local budget = Budget.new()
