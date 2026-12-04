@@ -355,6 +355,16 @@ end)
 
 stop()
 
+--[[ An observer must not yield (`DESIGN-API.md` §9.2): the slow work waits on a thread of its own,
+     with copies of the fields, because the record is refilled by the next report. ]]
+local function saveRefusal(_channel: string, _stage: string, _reason: string) end
+
+local stopSaving = nw.observe(function(rejection)
+	task.spawn(saveRefusal, rejection.channel, rejection.stage, rejection.reason)
+end)
+
+stopSaving()
+
 local seen = nw.diagnostics()
 local _total: number = seen.total
 local _count: number = seen.channels["combat.equip"].authorize.count

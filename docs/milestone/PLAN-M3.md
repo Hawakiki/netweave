@@ -1057,7 +1057,7 @@ Everything a peer can spend on the way in is bounded, and each bound is refused 
 | packets held for a channel nobody listens to | `queueCapacity`, dropping the oldest |
 | calls in flight | `callsInFlight`, and every call has a declared `timeout` |
 | packets on a channel it does not send on | the `direction` stage — G6, on the wire and not only in the views |
-| control packets on id 0 | one verdict per peer; a peer already known to be wrong is not re-judged |
+| control packets on id 0 | ~~one verdict per peer; a peer already known to be wrong is not re-judged~~ one judgment per peer for as long as it is connected. **Corrected in M6:** the struck bound lived in the refusal, and a hello that agrees clears a refusal — so a peer alternating right and wrong hellos was re-judged and answered every time, 150 answers for one 2,101-byte batch (M6 audit TRACK-1, API-1, TRANSPORT-2). The judgment is kept apart from the refusal now and outlives an agreeing hello |
 
 And nothing on that path is silent. Every refusal reports whether or not the game attached an
 observer, the console is capped at `repeatsPerDiagnostic` per channel and stage at every severity,

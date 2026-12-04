@@ -545,8 +545,23 @@ export type Agreement = {
 	     for every one after the first (`PLAN-M5` D-7). ]]
 	wants: (who: any?) -> boolean,
 	--[[ The peer's per-namespace digest. Rewrites a refused peer's reason to name the namespace,
-	     once, and returns the new reason so the caller can report it; nil when nothing changed. ]]
-	digest: (who: any?, theirs: { NamespaceDigest }) -> string?,
+	     once, and returns the new reason so the caller can report it; nil when nothing changed.
+	     `theirs` is nil for a digest that did not parse, which is still the one this peer gets. ]]
+	digest: (who: any?, theirs: { NamespaceDigest }?) -> string?,
+}
+
+--[[
+	What this peer made of another peer's disagreement, kept for as long as that peer is connected
+	— through an agreeing hello, which lifts the refusal and leaves this.
+
+	`reason` is the sentence the peer was last refused with: two hashes, or a namespace once its
+	digest named one. `against` is this peer's own hash when the judgment was made. `digested` is
+	whether the one digest this peer gets to have decoded has been.
+]]
+type Judgment = {
+	reason: string,
+	against: number,
+	digested: boolean,
 }
 
 --[=[
@@ -581,8 +596,30 @@ function Protocol.new(config: Config): Agreement
 	]]
 	local refusals: { [any]: string } = {}
 
-	--[[ Peers whose reason already names a namespace. A digest after that is not decoded. ]]
-	local named: { [any]: boolean } = {}
+	--[[
+		Every peer that has ever been refused, and what was said about it. **This, and not
+		`refusals`, is what bounds the work a peer's hellos can buy** (M6 audit TRACK-1, API-1,
+		TRANSPORT-2).
+
+		The bound used to be the refusal itself: a peer already refused is not judged again. An
+		agreeing hello cleared the refusal — and with it the record that the peer had been answered,
+		reasoned about and had its digest decoded, so the next wrong hello was a first offence. One
+		2,101-byte batch of 150 right-then-wrong pairs bought 150 answers, each this peer's hello
+		and its whole digest: 39,301 bytes back for twenty namespaces, 150 reasons, 150 reports, and
+		a digest decoded for each one sent between — none of it charged to any budget, because
+		control packets are read before `admit`.
+
+		So the refusal and the judgment are two things now. The refusal comes and goes with the
+		hash, because it is what keeps a wrong build's bytes away from a decoder, and a peer that
+		was wrong and is right is accepted. The judgment — one reason built, one answer written, one
+		report made, one digest decoded — is made once for a peer and kept until the peer leaves:
+		wrong again after agreeing, it is refused again under the sentence it was given, and that
+		costs a table write.
+
+		One entry per peer that has been wrong, which in a healthy server is nobody, removed by
+		`forget`.
+	]]
+	local judged: { [any]: Judgment } = {}
 
 	local function keyOf(who: any?): any
 		return if who == nil then SERVER else who
@@ -592,11 +629,14 @@ function Protocol.new(config: Config): Agreement
 		--[[
 			Does: judges a peer's hello. `hash` is the protocol hash the peer sent and `who` the peer
 			      (nil for the server, on a client). A hash equal to this peer's lifts any refusal.
-			      A different one refuses the peer and returns the reason, once: a peer already
-			      refused gets nil, and so does one that agrees.
-			Effects: writes or clears the peer's entry in `refusals` and `named`. On the first
-			         mismatch from a peer, on a server, calls `config.announce(who)`, which puts this
-			         peer's own hello in the outgoing batch. Calls `config.hash()` every time; the
+			      A different one refuses the peer, and returns the reason the first time that peer
+			      is wrong: a peer refused before — still refused, or accepted since and wrong
+			      again — gets nil, and so does one that agrees.
+			Effects: writes or clears the peer's entry in `refusals`. On the first mismatch from a
+			         peer: builds the reason, writes the peer's entry in `judged`, and on a server
+			         calls `config.announce(who)`, which puts this peer's own hello and digest in the
+			         outgoing batch. Every later mismatch from that peer copies the kept reason back
+			         into `refusals` and does nothing else. Calls `config.hash()` every time; the
 			         driver's reads `Namespace.protocol()`, which seals the protocol if nothing has.
 			On error: never raises on wire data. `hash` is wire data and is only compared and
 			          formatted; the refusal is the string returned, for the caller to report.
@@ -607,8 +647,9 @@ function Protocol.new(config: Config): Agreement
 			local key = keyOf(who)
 
 			if hash == mine then
+				--[[ The refusal goes and the judgment stays. Clearing both is what let a hello that
+				     agrees buy the next one that does not a fresh answer (`judged`, above). ]]
 				refusals[key] = nil
-				named[key] = nil
 				return nil
 			end
 
@@ -627,8 +668,24 @@ function Protocol.new(config: Config): Agreement
 				hash that **agrees**, and that is the branch above. So a peer that rotates its hash
 				keeps the reason naming the first one it claimed — which is the one a real stale
 				client would have sent every time.
+
+				~~`if refusals[key] ~= nil then return nil end`~~ That asked whether the peer *is*
+				refused, and the branch above makes that false on demand. What is asked now is
+				whether it has *been* judged, which nothing a peer sends can undo — so the same
+				sentence covers the peer that agreed in between: refused again, under the reason it
+				already has, with no string built, nothing written back and nothing reported. The
+				refusal is not silent where it matters: every packet it turns away is still
+				reported at `protocol`, with that reason.
+
+				A judgment is about this peer's own protocol, so one made against another hash does
+				not count. Only `Namespace.reset()` moves that hash — a test's doing, never a
+				peer's — and a peer that disagrees with the declarations made after it is owed an
+				answer about those (`PLAN-M6` D-7).
 			]]
-			if refusals[key] ~= nil then
+			local known = judged[key]
+
+			if known ~= nil and known.against == mine then
+				refusals[key] = known.reason
 				return nil
 			end
 
@@ -638,12 +695,13 @@ function Protocol.new(config: Config): Agreement
 				.. `sides from the same declarations; nw.protocol() prints what this one computed.`
 
 			refusals[key] = reason
+			judged[key] = { reason = reason, against = mine, digested = false }
 
 			--[[ Answered rather than only recorded, and only on a mismatch.
 
 			     The failure is symmetric and the person who can act on it is usually sitting at the
 			     client, watching a console that would otherwise say nothing at all. One packet per
-			     mismatched peer, never on the happy path. ]]
+			     mismatched peer — per peer, and not per mismatch — never on the happy path. ]]
 			if config.isServer then
 				announce(who)
 			end
@@ -664,45 +722,64 @@ function Protocol.new(config: Config): Agreement
 
 		--[[
 			Does: drops everything recorded about one peer, for when a player leaves.
-			Effects: clears that peer's entry in `refusals` and `named`.
+			Effects: clears that peer's entry in `refusals` and `judged`, so a later peer under the
+			         same key is judged, answered and reported afresh.
 			On error: none for a player. `who` nil raises the VM's "table index is nil": unlike the
 			          other methods this one does not map nil to the server.
 			Requires: `who` is not nil. The one caller is the server's `PlayerRemoving`.
 		]]
 		forget = function(who: any)
 			refusals[who] = nil
-			named[who] = nil
+			judged[who] = nil
 		end,
 
+		--[[
+			Does: answers whether a digest from this peer would be decoded: the peer is refused now,
+			      and its one digest has not been looked at.
+			Effects: none
+			On error: none
+			Requires: none. Asked once per digest packet a peer sends, before any of it is read.
+		]]
 		wants = function(who: any?): boolean
 			local key = keyOf(who)
-			return refusals[key] ~= nil and not named[key]
+			local known = judged[key]
+
+			return refusals[key] ~= nil and known ~= nil and not known.digested
 		end,
 
 		--[[
 			Does: takes a refused peer's per-namespace digest and, if it shows where the two differ,
 			      rewrites that peer's refusal to name the namespace and returns the new reason.
-			      Returns nil when the peer is not refused, was already named, this side has no
-			      `config.namespaces`, or no difference is found.
-			Effects: marks the peer in `named` before comparing, so only the first digest from a
-			         refused peer is ever looked at; may replace the peer's entry in `refusals`.
-			         Calls `config.namespaces()`.
+			      Returns nil when the peer is not refused, has had a digest looked at before,
+			      `theirs` is nil, this side has no `config.namespaces`, or no difference is found.
+			Effects: marks the peer's judgment as digested before comparing, so only the first
+			         digest from a peer is ever looked at, for as long as it is connected; may
+			         replace the reason in `refusals` and in the judgment. Calls
+			         `config.namespaces()`.
 			On error: never raises on wire data. `theirs` is wire data, read through
 			          `Protocol.difference`.
-			Requires: `theirs` as `Batch.readDigest` decodes it. The caller asks `wants` first so
-			          that a digest nobody needs is not decoded at all.
+			Requires: `theirs` as `Batch.readDigest` decodes it, or nil when it did not decode. The
+			          caller asks `wants` first so that a digest nobody needs is not decoded at all.
 		]]
-		digest = function(who: any?, theirs: { NamespaceDigest }): string?
+		digest = function(who: any?, theirs: { NamespaceDigest }?): string?
 			local key = keyOf(who)
+			local known = judged[key]
 
-			if refusals[key] == nil or named[key] then
+			if refusals[key] == nil or known == nil or known.digested then
 				return nil
 			end
 
 			--[[ Marked before the comparison, so a digest that names nothing — two hashes that differ
 			     with every namespace agreeing cannot happen, but a malformed one can — is still the
-			     last one this peer gets to send us. ]]
-			named[key] = true
+			     last one this peer gets to send us. ~~That was the intent and not the effect: a body
+			     that did not parse never reached here, so a refused peer could send any number of
+			     them and have each decoded as far as it went.~~ The transport hands that one over
+			     too now, as nil. ]]
+			known.digested = true
+
+			if theirs == nil then
+				return nil
+			end
 
 			local digestOf = config.namespaces
 
@@ -721,6 +798,7 @@ function Protocol.new(config: Config): Agreement
 				.. `nw.signature() prints what this one computed.`
 
 			refusals[key] = reason
+			known.reason = reason
 			return reason
 		end,
 	}

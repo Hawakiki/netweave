@@ -189,7 +189,8 @@ combat.client.equip:send({ slot = 7 })
 
 아무것도 던져지지 않습니다. 모든 거부는 채널, 플레이어, 단계, 이유를 가진 값입니다. 기본으로는
 콘솔에 쓰이는데, 채널과 단계마다 세 번 쓴 뒤 억제되어 폭주가 장애가 되지 않습니다. 게임이
-`nw.observe`로 붙인 것은 전부 받습니다. 단계는 `parse`, `budget`, `direction`, `protocol`,
+`nw.observe`로 붙인 것은 전부 받습니다. 다만 그 콜백은 yield하면 안 됩니다. yield한 관찰자는
+떼어지고, 그 사실이 따로 보고됩니다. 단계는 `parse`, `budget`, `direction`, `protocol`,
 `authorize`, `handler`, `queue`, `send`, `query`, `replicate`이고 각 보고는 어느 단계가 왜
 거부했는지 말합니다. `nw.diagnostics()`는 카운터가 리셋된 이후 모든 거부의 수를 채널과 단계별로
 돌려주며, 이것이 "이 채널이 한 시간 전보다 더 많이 거부하고 있는가"에 답합니다. 버그와 공격을 가르는

@@ -123,7 +123,7 @@ Everything else on the surface:
 | `nw.policy(factory)` | two stages: the factory runs once, the check runs per request | a verdict is `nw.allow(value)` or `nw.deny(reason)`, and `ok == true` or it is a refusal |
 | `nw.all(...)` | composes policies, threading the allowed value onward | it stops at the first denial; the result is an `nw.Configured<T>`, which attaches and cannot be called with a configuration |
 | `nw.audience` | `everyone`, `owner`, `nearby(studs)`, `select(fn)` | only `everyone` gives a channel `broadcast` |
-| `nw.observe(fn)` | every rejection, with its stage | ~~attaching one replaces the default console output~~ attaching one adds to the console output and does not replace it (§9.1); it does not make refusals stop |
+| `nw.observe(fn)` | every rejection, with its stage | ~~attaching one replaces the default console output~~ attaching one adds to the console output and does not replace it (§9.1); it does not make refusals stop. The callback must not yield: one that does is detached and reported (§9.2) |
 | `nw.configure(settings)` | severities per rule, and numeric limits | a severity governs output and never enforcement |
 | `nw.protocol()` / `nw.signature()` | what both peers must agree on, and the text it is hashed from | a mismatched peer is refused at stage `protocol` |
 | `nw.validate(schema, value)` | check a value you already hold | the escape hatch that produces `Trusted<T>` without a wire; it decides by running the encoder, so it is exactly as strict as the encoder is — which since the M6 audit includes what the decoder refuses of a bare vector, a direction and a `CFrame` (a NaN, an infinity, a length off 1), and a NaN `Color3` channel; a finite channel outside 0..1 is clamped, not refused |
@@ -379,6 +379,20 @@ never dropped and never reported; `nw.diagnostics().paced` counts what was held.
 is the number: sixty sends a second for three seconds, before and after. `signal` and `command` are
 not paced, because there every packet is a packet, and the server's budget stays the enforcement
 either way — the pacer is the courtesy that makes it quiet on honest traffic (D-6 of that plan).
+
+**A nil is a value here, and until `PLAN-M6` it was not.** `nw.intent({ data = t.optional(...) })`
+is a legal declaration, and a released input or a dropped aim target is a natural nil. Both ends
+kept "a value is waiting" as *the value being there*: the server's latest-value table erased the
+entry when a nil was stored, and the client's pacer read a held nil as nothing held. So the two
+sentences above were false for exactly that payload. On the server a nil was never delivered, and
+one arriving behind another value in the same tick took that value with it — `7`, then `nil`, then
+`9` and `nil` together reached the handler as `7` and nothing else, unreported, since nothing had
+been refused. On the client each over-rate nil was queued again, and the ticks that followed sent
+the newest value first and a stale nil behind it for every duplicate, so the server's last word was
+not the game's (M6 audit TRANSPORT-6). Both now keep the mark apart from the value — the server by
+the packet's size, which is never nil, and the pacer by the channel's place in its waiting list —
+and that sequence delivers `7`, `nil`, `nil`. Optional intents were not forbidden instead: the
+declaration is honest, and the defect was in the bookkeeping.
 
 ### Internally there are three primitives, not six
 
@@ -1075,6 +1089,67 @@ carried. It is frozen at every level and built on read rather than kept assemble
 refusal stays two increments and a diagnostic screen cannot become a way to reset them. A rule set
 to `"off"` still counts — severity is about output, and a setting that could make refusals vanish
 from a diagnostic screen would be the one thing §10 says a severity must never do.
+
+### 9.2 An observer must not yield
+
+A refusal is reported from where it is found, and most are found while a batch is still being read.
+The decoder's cursor is one per VM, so whatever waits there holds the read open while the next
+player's batch arrives. Until `PLAN-M6` an observer could: it was called on the thread that
+reported, and one that yielded — a datastore write, an HTTP post, a `task.wait` — parked the remote
+callback half-way through its batch. The next batch took the cursor, and the first, resumed, went on
+reading at its own offsets in the other batch's bytes and dispatched what it found under its own
+sender. One player's packets ran as another's, through the other's policy, and the first player's own
+were lost without a report (M6 audit TRANSPORT-1 and CODEC-1, the most severe finding of that audit).
+`tests/transport_runtime.luau` has the two-player form: only alice may `grant`, and before the fix
+bob's two grants were refused as his and then ran as hers.
+
+So an observer is never called on the thread that reports (D-16 of that plan). It runs on a thread
+netweave keeps for the purpose, and the report returns the moment the observer yields. Three things
+then happen, and all three are the contract:
+
+- **The observer is detached. It is not called again.** The alternative is one parked thread per
+  refusal, at a rate a peer chooses.
+- **The yield is reported, once per observer, as a rejection of its own**: channel `"?"`, no player,
+  stage `handler`, zero bytes, and a reason that is one constant string and names the fix. It
+  reaches the observers that are left and the console like any other. At `handler`'s default
+  severity the console line carries the stack of the *parked* observer, which is the one place the
+  callback and the line it waited on are named.
+- **What it was waiting for is not interrupted.** Its thread finishes when whatever it yielded on
+  resumes it, and then ends. By then the record it was handed describes a later rejection (the
+  caution on `Rejection`), which is the other reason to copy first.
+
+The fix is in the reason, and it is the shape an observer that saves should have had anyway:
+
+```lua
+nw.observe(function(rejection)
+	-- Copy what the work needs, then let it wait on a thread of its own.
+	task.spawn(save, rejection.channel, rejection.stage, rejection.reason)
+end)
+```
+
+**What it costs is nothing until something yields.** The thread is made once and reused — a resume
+and a yield pass their values on the stack — so the rejection path still allocates nothing under a
+flood, which is when it matters; `tests/observer_runtime.luau` counts the threads ten thousand
+reports ran on, and it is one. A yield costs one more thread, once, since that observer is never
+called again. Two alternatives were weighed and lost: holding reports until the read ends, which is a
+record per refusal at a rate a peer chooses, and a `task.spawn` per report, which is the same cost
+and hands the order of reports to the scheduler.
+
+Two smaller things follow from the thread:
+
+- `debug.traceback()` called inside an observer shows the observer and not the code that was
+  refused. The rejection's own fields are what say where it came from.
+- An observer that itself does something netweave refuses — a send over a limit, from inside the
+  callback — reports from inside a report. That inner report reaches every observer, and then the
+  outer one carries on with its own record. It did not until the same fix: there is one record, the
+  inner report refilled it, and every observer behind the first was handed the inner rejection twice
+  and the outer one never (M4 report finding 13; M6 audit TRANSPORT-9, API-11).
+
+Nothing else between a batch's first byte and its last is the game's code. Policies, handlers and a
+query's resumed caller run in the dispatch phase, after the read is over; a policy's server stage
+runs before the first batch is read; the codecs, the budget, the protocol agreement and the baseline
+store call nothing a game supplied. That was established from the source for this fix, and the
+comment above `Pending` in `src/transport/Inbound.luau` is where it is kept.
 
 ## 10. Settings
 

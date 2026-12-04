@@ -321,6 +321,482 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- An observer that yields does not take the caller with it (PLAN-M6 D-16)
+-- ---------------------------------------------------------------------------------------------
+
+--[[ How many yields have been reported, and how many bytes they were counted as. Read through a
+     function because before a first one there is no "?" channel to index. ]]
+local function yieldsReported(): (number, number)
+	local unattributed = Observer.diagnostics().channels["?"]
+	local tallied = if unattributed then unattributed.handler else nil
+
+	if tallied then
+		return tallied.count, tallied.bytes
+	end
+
+	return 0, 0
+end
+
+--[[
+	Every report below that could reach an observer that yields is made on a coroutine of its own,
+	the way Roblox runs a remote callback, and never on this file's main thread. Under lune a main
+	thread that parks ends the run there, with exit code 0 and no summary — so the defect these
+	sections are about would pass by silencing the file that tests it. Measured, against the
+	pre-fix code and before this helper existed: twelve FAIL lines, then nothing, `exit=0`.
+
+	Answers whether the report came back: the thread ran, did not raise, and is not left parked.
+]]
+local function reportOn(channel: string, stage: Observer.Stage, reason: string, bytes: number): boolean
+	local caller = coroutine.create(function()
+		Observer.emit(channel, nil, stage, reason, bytes)
+	end)
+
+	local ran = coroutine.resume(caller)
+
+	return ran and coroutine.status(caller) == "dead"
+end
+
+do
+	Observer.reset()
+	Config.reset()
+
+	--[[
+		`emit` is called from the middle of reading a batch, and the decoder's cursor is module
+		state. An observer that yielded there — a datastore write, an HTTP post, `task.wait` — parked
+		the caller with it, the next batch took the cursor, and the first resumed into the second's
+		bytes under its own sender (M6 audit TRANSPORT-1, CODEC-1; `tests/transport_runtime.luau` has
+		the two-player form). So an observer is never called on the thread that reports: `emit`
+		comes back when one yields, detaches it, and says so once.
+
+		Under lune there is no scheduler, so the parked thread is resumed by hand, the way Roblox
+		would when whatever it waited on finished.
+
+		Confirmed to fail on the pre-fix code, where `emit` was `xpcall(observer, report, record)` on
+		the caller's thread: 36 assertions across this file, of which this section's first were
+
+			FAIL  the report came back to its caller, which was not left parked: expected dead, got suspended
+			FAIL  the observer behind the one that yielded was still called: expected 2, got 0
+			FAIL  the yield was reported: expected 1, got 0
+			FAIL  a second refusal does not call it: expected 1, got 2
+	]]
+	local lines: { string } = {}
+
+	Observer.setSink(function(line: string)
+		table.insert(lines, line)
+	end)
+
+	local seen: { string } = {}
+	local reasons: { [string]: boolean } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(seen, `{rejection.channel}@{rejection.stage}:{rejection.bytes}`)
+
+		if rejection.stage == "handler" then
+			reasons[rejection.reason] = true
+		end
+	end)
+
+	local waited = 0
+	local parked: thread? = nil
+	local after: string? = nil
+
+	--[[ A yield that is on the line below this comment, which the console line has to name. ]]
+	local function waits(rejection: Observer.Rejection)
+		waited += 1
+		parked = coroutine.running()
+		coroutine.yield()
+		after = rejection.channel
+	end
+
+	Observer.observe(waits)
+
+	local behind: { string } = {}
+
+	Observer.observe(function(rejection)
+		table.insert(behind, `{rejection.channel}@{rejection.stage}`)
+	end)
+
+	local caller = coroutine.create(function()
+		Observer.emit("game.move", nil, "budget", "over rate", 12)
+	end)
+
+	local ran = coroutine.resume(caller)
+
+	check("the report did not raise", ran)
+	equals("the report came back to its caller, which was not left parked", coroutine.status(caller), "dead")
+	equals("the observer that yields was called", waited, 1)
+	check("on a thread that is not the caller's", parked ~= nil and parked ~= caller)
+	equals("the observer behind the one that yielded was still called", #behind, 2)
+	equals("with the refusal that was being reported", behind[1], "game.move@budget")
+	equals("the yield was reported", (yieldsReported()), 1)
+	equals("as nobody's bytes", select(2, yieldsReported()), 0)
+	equals("to the observers that are left, after the refusal itself", seen[2], "?@handler:0")
+	equals("and to the one behind", behind[2], "?@handler")
+	equals("and the refusal is counted once, not twice", Observer.diagnostics().total, 2)
+
+	--[[ The console line for it carries the parked thread's stack, which is the only place the game
+	     can read which of its observers this was and where it waited. Two lines here: `budget` warns
+	     and `handler` is an error by default. ]]
+	equals("both were printed", #lines, 2)
+
+	local printed = lines[2] or ""
+
+	check("the yield's line says what happened", string.find(printed, "yielded", 1, true) ~= nil)
+	check("names the fix", string.find(printed, "task.spawn", 1, true) ~= nil)
+	check(
+		"and carries the stack parked on the yield, not the reporter's",
+		string.find(printed, "function waits", 1, true) ~= nil
+	)
+
+	--[[ Not called again: a second refusal reaches the other two and not the one that yielded. ]]
+	check("a second refusal comes back too", reportOn("game.move", "budget", "over rate", 12))
+	equals("a second refusal does not call it", waited, 1)
+	equals("and still reaches the first observer", seen[3], "game.move@budget:12")
+	equals("and the one behind", behind[3], "game.move@budget")
+	equals("with no second report of the yield", (yieldsReported()), 1)
+
+	--[[ What the observer was waiting on finishes. It reads the record it was handed, which is by
+	     now a later rejection's — the caution on `Rejection` — and then its thread ends rather than
+	     parking for a report that will never be given to it. ]]
+	check("a third comes back", reportOn("game.chat", "parse", "truncated", 3))
+
+	--[[ `waiting` and not `parked`: before the fix the thread it parked was the caller's, and that
+	     one is resumed here all the same so the assertions below say what happened to it. ]]
+	local waiting = parked or caller
+	local resumed = coroutine.resume(waiting)
+
+	check("the parked observer resumes without raising", resumed)
+	equals("and reads the record as it is by then", after, "game.chat")
+	equals("and its thread ends", coroutine.status(waiting), "dead")
+	equals("without being called for anything in between", waited, 1)
+
+	--[[ One reason for every report of its kind: two more observers that yield, two more reports,
+	     and still one string (`CLAUDE.md` §9, "count it"). ]]
+	for _ = 1, 2 do
+		Observer.observe(function()
+			coroutine.yield()
+		end)
+	end
+
+	check("a report that two observers yield on comes back", reportOn("game.move", "budget", "over rate", 12))
+
+	local distinct = 0
+
+	for _ in reasons do
+		distinct += 1
+	end
+
+	equals("three yields were reported in all", (yieldsReported()), 3)
+	equals("with one reason between them", distinct, 1)
+
+	Observer.reset()
+	Config.reset()
+end
+
+do
+	Observer.reset()
+	quiet()
+
+	--[[ The removal is a tombstone made while the walk is running, like the remover's own. An
+	     observer that detaches itself and then yields is the two together, and the one behind it
+	     must still be called exactly once for each report. ]]
+	local stopFirst: () -> ()
+	local first = 0
+
+	stopFirst = Observer.observe(function()
+		first += 1
+		stopFirst()
+		coroutine.yield()
+	end)
+
+	local second = 0
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "budget" then
+			second += 1
+		end
+	end)
+
+	check("the report it yields on comes back", reportOn("game.move", "budget", "over rate", 10))
+	check("and so does the next", reportOn("game.move", "budget", "over rate", 10))
+
+	equals("an observer that detached itself and then yielded was called once", first, 1)
+	equals("and the one behind it once per refusal", second, 2)
+	equals("and the yield was still reported", (yieldsReported()), 1)
+
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- An observer that does not yield costs nothing new
+-- ---------------------------------------------------------------------------------------------
+
+do
+	Observer.reset()
+	Config.reset()
+	quiet()
+
+	--[[
+		The fix above is a thread, and the rejection path is the hot path: under a flood `emit` runs
+		once per refused packet, at a rate the peer chooses. A thread made per report would be a
+		thread that **differs** per report, so this counts the threads the observers ran on rather
+		than weighing the heap (`CLAUDE.md` §9, "count it instead of weighing it").
+
+		Not a regression test against the pre-fix code, which had no thread to count: it is checked
+		against the fix done badly. With the runner made afresh for every call it printed
+
+			FAIL  ten thousand reports to three observers ran on one thread: expected 1, got 30000
+			FAIL  ten thousand more left the heap the size it was: expected 0, got 35242
+			FAIL  an observer that raises does not cost the runner: expected 1, got 63000
+			FAIL  an observer that yields costs one more thread, once: expected 2, got 66003
+	]]
+	local threads: { [thread]: boolean } = {}
+	local distinct = 0
+	local calls = 0
+
+	local function note()
+		calls += 1
+
+		local running = coroutine.running()
+
+		if not threads[running] then
+			threads[running] = true
+			distinct += 1
+		end
+	end
+
+	Observer.observe(note)
+	Observer.observe(note)
+	Observer.observe(note)
+
+	for _ = 1, 10000 do
+		Observer.emit("game.move", nil, "budget", "over rate", 10)
+	end
+
+	equals("every observer was called for every report", calls, 30000)
+	equals("ten thousand reports to three observers ran on one thread", distinct, 1)
+	check("which is not the reporter's", not threads[coroutine.running()])
+
+	--[[ And weighed, because here the weight is exact. A path that allocates nothing leaves the
+	     heap the size it was to the byte, and there is no collector to wait on, since nothing gave
+	     it work — so this is one run and no spread, unlike the measurements §9 warns about. Ten
+	     thousand more, after the ones above made everything that is made once. The pre-fix code
+	     measures the same zero, which is the claim: nothing new. With the runner made afresh per
+	     call this line read thirty-five megabytes; the figure is in the comment above. `gcinfo` is
+	     whole kilobytes, as in `bench/residue.luau`: one small table per report would be 160 of
+	     them here. ]]
+	local before = gcinfo()
+
+	for _ = 1, 10000 do
+		Observer.emit("game.move", nil, "budget", "over rate", 10)
+	end
+
+	equals("ten thousand more left the heap the size it was", gcinfo() - before, 0)
+
+	--[[ An observer that raises costs no thread either: the raise is caught on the runner, which
+	     parks as it would have. ]]
+	Observer.observe(function()
+		error("the observer blew up")
+	end)
+
+	for _ = 1, 1000 do
+		Observer.emit("game.move", nil, "budget", "over rate", 10)
+	end
+
+	equals("an observer that raises does not cost the runner", distinct, 1)
+
+	--[[ One that yields costs exactly one: the runner it parked is given up and replaced once, and
+	     the replacement is reused from then on. ]]
+	Observer.observe(function()
+		coroutine.yield()
+	end)
+
+	local flood = coroutine.create(function()
+		for _ = 1, 1000 do
+			Observer.emit("game.move", nil, "budget", "over rate", 10)
+		end
+	end)
+
+	check("a thousand reports behind an observer that yields do not raise", (coroutine.resume(flood)))
+	equals("and all come back", coroutine.status(flood), "dead")
+	equals("an observer that yields costs one more thread, once", distinct, 2)
+
+	Observer.reset()
+	Config.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- A report made from inside an observer does not take the record from the ones behind it
+-- ---------------------------------------------------------------------------------------------
+
+do
+	Observer.reset()
+	quiet()
+
+	--[[
+		An observer that does something netweave refuses — a send over a limit, a publish to somebody
+		who is not a player — reports from inside its own call, and there is one record. The inner
+		report refilled it and nothing put the outer one back, so every observer behind the first
+		was handed the inner rejection twice and the outer one never (M4 report finding 13, open
+		since; M6 audit TRANSPORT-9, API-11). Fixed with D-16 because the two meet: a report from
+		inside an observer cannot run on the thread that observer is on, so nesting is on the fix's
+		own path.
+
+		Confirmed to fail on the pre-fix code:
+
+			FAIL  and the outer one again once that returned: expected bank.withdraw@authorize:40, got chat.say@send:3
+			FAIL  the second observer saw the outer rejection after the inner one: expected bank.withdraw@authorize:40, got chat.say@send:3
+	]]
+	local provoked = false
+	local first: { string } = {}
+	local second: { string } = {}
+	local threads: { [thread]: boolean } = {}
+	local distinct = 0
+
+	local function note()
+		local running = coroutine.running()
+
+		if not threads[running] then
+			threads[running] = true
+			distinct += 1
+		end
+	end
+
+	Observer.observe(function(rejection)
+		note()
+		table.insert(first, `{rejection.channel}@{rejection.stage}:{rejection.bytes}`)
+
+		if rejection.stage == "authorize" and not provoked then
+			provoked = true
+			Observer.emit("chat.say", nil, "send", "over the unreliable limit", 3)
+
+			--[[ And this observer's own record is the outer one again when the inner report
+			     returns, which a copy taken before the call would have hidden. ]]
+			table.insert(first, `{rejection.channel}@{rejection.stage}:{rejection.bytes}`)
+		end
+	end)
+
+	Observer.observe(function(rejection)
+		note()
+		table.insert(second, `{rejection.channel}@{rejection.stage}:{rejection.bytes}`)
+	end)
+
+	Observer.emit("bank.withdraw", nil, "authorize", "holds 0", 40)
+
+	equals("the first observer saw the outer rejection", first[1], "bank.withdraw@authorize:40")
+	equals("then the one it provoked", first[2], "chat.say@send:3")
+	equals("and the outer one again once that returned", first[3], "bank.withdraw@authorize:40")
+	equals("the second observer saw the inner rejection", second[1], "chat.say@send:3")
+	equals(
+		"the second observer saw the outer rejection after the inner one",
+		second[2],
+		"bank.withdraw@authorize:40"
+	)
+	equals("each exactly once", #second, 2)
+	equals("and both were counted", Observer.diagnostics().total, 2)
+
+	--[[ A second thread, for the depth the inner report ran at — and no third, however often it
+	     happens again. ]]
+	equals("the inner report ran on a thread of its own", distinct, 2)
+
+	for _ = 1, 1000 do
+		provoked = false
+		Observer.emit("bank.withdraw", nil, "authorize", "holds 0", 40)
+	end
+
+	equals("which is reused like the first", distinct, 2)
+
+	Observer.reset()
+end
+
+do
+	Observer.reset()
+	quiet()
+
+	--[[ The two together: an observer that yields on the report another observer provoked. The
+	     inner report comes back to the observer that made it, that observer carries on, and the
+	     outer report comes back to its caller — nobody is left parked but the one that asked to be. ]]
+	local provoked = false
+	local resumed = false
+	local outer = 0
+	local waited = 0
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "authorize" then
+			outer += 1
+
+			if not provoked then
+				provoked = true
+				Observer.emit("chat.say", nil, "send", "over the unreliable limit", 3)
+				resumed = true
+			end
+		end
+	end)
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "send" then
+			waited += 1
+			coroutine.yield()
+		end
+	end)
+
+	local caller = coroutine.create(function()
+		Observer.emit("bank.withdraw", nil, "authorize", "holds 0", 40)
+	end)
+
+	check("a yield inside a provoked report does not raise", (coroutine.resume(caller)))
+	equals("and does not park the caller", coroutine.status(caller), "dead")
+	check("nor the observer that provoked it", resumed)
+	equals("which was called once for the outer refusal", outer, 1)
+	equals("the one that yielded was called once", waited, 1)
+	equals("and reported", (yieldsReported()), 1)
+
+	provoked = false
+
+	check("the next refusal comes back", reportOn("bank.withdraw", "authorize", "holds 0", 40))
+	equals("and does not call the one that yielded for what it would have waited on", waited, 1)
+
+	Observer.reset()
+end
+
+do
+	Observer.reset()
+	quiet()
+
+	--[[ An observer that reports every time it is called is a game bug with no bottom. Nothing here
+	     can make it right, and nothing here may raise or hang over it either: the VM refuses to
+	     nest past its own limit, that comes back as a value, and the walk carries on. The same
+	     bound the pre-fix code met through `xpcall`, by another route — a probe that found nothing. ]]
+	local depth = 0
+	local deepest = 0
+
+	Observer.observe(function()
+		depth += 1
+		deepest = math.max(deepest, depth)
+		Observer.emit("game.loop", nil, "send", "provoked from an observer", 1)
+		depth -= 1
+	end)
+
+	local survived = attempt(function()
+		Observer.emit("game.loop", nil, "send", "provoked from an observer", 1)
+	end)
+
+	check("an observer that always reports does not reach the caller as a raise", survived == true)
+	check(`and stops at the VM's own limit, having nested {deepest} deep`, deepest > 1 and depth == 0)
+
+	--[[ And the next report is an ordinary one. ]]
+	local before = Observer.diagnostics().total
+	local stood = attempt(function()
+		Observer.emit("game.move", nil, "budget", "over rate", 10)
+	end)
+
+	check("the report after it does not raise", stood == true)
+	check("and is counted", Observer.diagnostics().total > before)
+
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
 -- The snapshot is not a way back in
 -- ---------------------------------------------------------------------------------------------
 

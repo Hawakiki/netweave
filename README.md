@@ -197,7 +197,8 @@ any second" and not in the seconds netweave happened to draw.
 
 Nothing is thrown. Every refusal is a value with a channel, a player, a stage and a reason. By default
 it is written to the console, three times per channel and stage and then suppressed, so that a flood
-cannot become the outage; whatever the game attaches with `nw.observe` receives all of them. The
+cannot become the outage; whatever the game attaches with `nw.observe` receives all of them, and
+must not yield — an observer that does is detached and the yield is reported. The
 stages are `parse`, `budget`, `direction`, `protocol`, `authorize`, `handler`, `queue`, `send`,
 `query` and `replicate`, and each report says which one refused and why. `nw.diagnostics()` returns
 the count of every refusal since the counters were reset, by channel and stage, which is what answers

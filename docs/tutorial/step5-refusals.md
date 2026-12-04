@@ -47,7 +47,8 @@ stopped, and most of them can only be reached by a peer that is broken or hostil
 - `protocol` — the peer is on a different set of declarations; every packet between them would
   decode as the wrong channel, so the whole peer is refused.
 - `authorize` — a policy said `nw.deny`.
-- `handler` — the game's own handler raised. The packet cost nothing else.
+- `handler` — the game's own handler raised. The packet cost nothing else. Also, with channel `?`
+  and no player: an observer of yours yielded (below).
 - `queue` — nothing is listening on that channel yet and the backlog is full. A query keeps no
   backlog, so a request that arrives with no `:handle` attached is reported here at once, on the
   server, and declined.
@@ -75,6 +76,23 @@ console output**: the observer is called and then the console line is written as
 the console is the rule's severity, in the last section of this page. An observer does not make the
 refusals stop, and nothing is suppressed for it — it receives every report, including the ones the
 console has gone quiet on and the ones at a stage set to `"off"`. `nw.observe` returns a function that detaches it.
+
+**An observer must not yield.** No `task.wait`, no datastore call, no HTTP request inside the
+callback. A refusal is reported while a batch is still being read, and a callback that waited there
+used to hold the read open while the next player's batch arrived — which let one player's packets be
+read as another's. So the callback runs on a thread of netweave's own, and one that yields is
+**detached and not called again**; the yield is reported once, at stage `handler` on channel `?`,
+with a console line carrying the stack of the callback that waited. Copy what you need and let the
+slow work wait somewhere else:
+
+```lua
+nw.observe(function(rejection)
+	task.spawn(saveRefusal, rejection.channel, rejection.stage, rejection.reason)
+end)
+```
+
+Copy, because `rejection` is one record refilled for every report: a field read after a wait belongs
+to whichever refusal came last.
 
 `rejection.bytes` is the size of the refused packet as it crossed the wire, which is its payload plus
 the channel id and frame in front of it: a refused one-byte payload reports 2. The same goes for the

@@ -36,12 +36,14 @@ local Pacer = {}
 	@within Pacer
 	.send (channel: any, value: any) -> boolean -- pushed now (true), or held for the next tick that has a token (false)
 	.tick () -> () -- push every held value whose channel has a token again
-	.held (channel: any) -> any? -- what is waiting on a channel, for tests
+	.held (channel: any) -> (any?, boolean) -- what is waiting on a channel and whether anything is, for tests
 ]=]
 export type Pacer = {
 	send: (channel: any, value: any) -> boolean,
 	tick: () -> (),
-	held: (channel: any) -> any?,
+	--[[ Two results because the first cannot answer alone: an intent's payload may be optional, and
+	     then nil is a value that can be held like any other. ]]
+	held: (channel: any) -> (any?, boolean),
 }
 
 --[[ `Budget` is keyed by sender, and the client has one peer, so one sentinel is every channel's
@@ -71,24 +73,48 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 	local waiting: { any } = {}
 
 	--[[
-		Does: stops holding a value for `channel`.
-		Effects: clears `held[channel]` and removes the channel from the `waiting` array by moving
-		         the last entry into its place, so the order of `waiting` changes.
+		Where each waiting channel sits in `waiting` — and **being in this table is what "a value is
+		held" means**, not `held[channel]` being something.
+
+		It was the value. `nw.intent({ data = t.optional(...) })` is a legal declaration and a
+		released input is a natural nil, so a held nil read as "nothing held": every such send put
+		the channel on `waiting` again, and the ticks that followed pushed the newest value first
+		and a stale nil for each duplicate behind it. Measured: five held sends of nil and then one
+		of 8 went out as `8, nil, nil, nil, nil, nil`, so the last thing the server was told was
+		not the last thing the game sent (M6 audit TRANSPORT-6).
+
+		The index rather than `true`, because it is there to be used: `release` no longer searches
+		the array. Three tables refilled in place, so holding still allocates nothing once a
+		channel has waited once.
+	]]
+	local slots: { [any]: number } = {}
+
+	--[[
+		Does: stops holding a value for `channel`. A channel that is not waiting is left alone.
+		Effects: clears `held[channel]` and `slots[channel]`, and removes the channel from the
+		         `waiting` array by moving the last entry into its place and giving that entry its
+		         new index in `slots`, so the order of `waiting` changes.
 		On error: none
-		Requires: none; a channel that is not waiting only has its `held` entry cleared. A caller
-		          walking `waiting` has to walk it backwards, as `tick` does.
+		Requires: none. A caller walking `waiting` has to walk it backwards, as `tick` does.
 	]]
 	local function release(channel: any)
+		local slot = slots[channel]
+
+		if slot == nil then
+			return
+		end
+
 		held[channel] = nil
+		slots[channel] = nil
 
 		local count = #waiting
+		local last = waiting[count]
 
-		for index = 1, count do
-			if waiting[index] == channel then
-				waiting[index] = waiting[count]
-				waiting[count] = nil
-				return
-			end
+		waiting[count] = nil
+
+		if slot ~= count then
+			waiting[slot] = last
+			slots[last] = slot
 		end
 	end
 
@@ -100,27 +126,26 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 			      returned.
 			Effects: takes a token from this pacer's own `Budget`, keyed by channel. Pushing drops
 			         whatever was held for the channel, as older. Holding writes `held[channel]`,
-			         adds the channel to `waiting` if it was not there, and counts one in
-			         `Observer.pace` under the channel's name. A replaced value is not reported.
+			         adds the channel to `waiting` and `slots` if it was not there, and counts one
+			         in `Observer.pace` under the channel's name. A replaced value is not reported.
 			On error: raises whatever `push` raises when the value is pushed now — the encoder's
 			          error, for a value the schema forbids. Holding never raises, valid value or
 			          not.
 			Requires: `channel` declares a `rate`; without one every send is pushed at once. `value`
-			          is not nil: a held nil is not seen as held.
+			          may be nil, where the channel's payload is optional: it is held like any other.
 		]]
 		send = function(channel: any, value: any): boolean
 			if budget.admit(channel, SELF, 0) == nil then
 				--[[ Admitted, so this is the newest and anything held is older than it. ]]
-				if held[channel] ~= nil then
-					release(channel)
-				end
+				release(channel)
 
 				push(channel, value)
 				return true
 			end
 
-			if held[channel] == nil then
+			if slots[channel] == nil then
 				table.insert(waiting, channel)
+				slots[channel] = #waiting
 			end
 
 			held[channel] = value
@@ -131,9 +156,9 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 		--[[
 			Does: pushes the held value of every waiting channel whose bucket has a token again, and
 			      stops holding it. Channels still without a token keep waiting.
-			Effects: for each channel that goes out: a token is taken, `held` and `waiting` lose the
-			         channel, and `push` is called with the held value — under `Driver`, a packet
-			         appended to the batch for the server.
+			Effects: for each channel that goes out: a token is taken, `held`, `waiting` and `slots`
+			         lose the channel, and `push` is called with the held value, nil included —
+			         under `Driver`, a packet appended to the batch for the server.
 			On error: raises whatever `push` raises, for a held value the schema forbids. The value
 			          has been released by then and is not retried, and the channels not yet walked
 			          wait for the next tick.
@@ -152,8 +177,8 @@ function Pacer.new(push: (channel: any, value: any) -> (), clock: (() -> number)
 			end
 		end,
 
-		held = function(channel: any): any?
-			return held[channel]
+		held = function(channel: any): (any?, boolean)
+			return held[channel], slots[channel] ~= nil
 		end,
 	}
 end

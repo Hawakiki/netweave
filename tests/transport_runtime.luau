@@ -2100,6 +2100,198 @@ do
 end
 
 -- ---------------------------------------------------------------------------------------------
+-- An observer that yields does not hand one player's batch to another (PLAN-M6 D-16)
+-- ---------------------------------------------------------------------------------------------
+
+suite.failing()
+
+do
+	reset()
+
+	--[[
+		A refusal is reported from inside the read phase, and the decoder's cursor is module state.
+		An `nw.observe` callback is game code, and one that yielded there — the natural thing for a
+		callback that writes a refusal to a datastore — parked the remote callback half-way through
+		its batch. The next player's batch took the cursor; the first, resumed, went on reading at
+		its own offsets in the *other* batch's bytes and dispatched what it found under its own
+		sender (M6 audit TRANSPORT-1, CODEC-1).
+
+		The form below is the hostile one. Only alice may `grant`. Her batch has a packet over
+		budget in front of two grants of her own; bob's batch, arriving while the observer waits,
+		is laid out the same and carries two grants he is not allowed to make. Measured before the
+		fix: bob's two were refused as bob, and then decoded a second time as alice's, passed her
+		policy and ran — while her own two were never delivered and never reported.
+
+		Confirmed to fail on the pre-fix `Observer`, where eleven assertions did, the first five:
+
+			FAIL  alice's batch was read to its end on arrival, not left parked in an observer: expected dead, got suspended
+			FAIL  nothing bob sent ran under alice's name: expected 0, got 2
+			FAIL  alice:1100 was delivered once: expected 1, got 0
+			FAIL  alice:1200 was delivered once: expected 1, got 0
+			FAIL  and the policy was never asked about bob's packets as alice: expected 0, got 2
+	]]
+	local chatter = outboundChannel(93, t.struct({ n = t.u16 }), { class = "signal" })
+	local calm = outboundChannel(94, t.struct({ n = t.u16 }), { class = "signal" })
+	local asked: { string } = {}
+
+	local grant = outboundChannel(95, t.struct({ amount = t.u16 }), {
+		class = "command",
+		authorize = function(ctx: any, value: any): any
+			table.insert(asked, `{tostring(ctx.player.name)}:{value.amount}`)
+
+			return { ok = ctx.player == alice, value = nil, reason = "only alice may grant" }
+		end,
+	})
+
+	byId[93] = chatter
+	byId[94] = calm
+	byId[95] = grant
+
+	local delivered: { string } = {}
+
+	grant.handler = function(ctx: any, value: any)
+		table.insert(delivered, `{tostring(ctx.player.name)}:{value.amount}`)
+	end
+
+	calm.handler = function(ctx: any, value: any)
+		table.insert(delivered, `{tostring(ctx.player.name)}:calm{value.n}`)
+	end
+
+	local inbound = inboundOf(true, { ["test.c93"] = "over budget" })
+
+	--[[ `inboundOf` registered an observer of its own; these two replace it, and the console is
+	     told to keep quiet about refusals that are the point. ]]
+	Observer.reset()
+	Observer.setSink(function() end)
+
+	local reported: { string } = {}
+
+	Observer.observe(function(rejection)
+		local who: any = rejection.player
+
+		table.insert(reported, `{rejection.stage}:{rejection.channel}:{if who then who.name else "nobody"}`)
+	end)
+
+	--[[ The observer from the docstring, doing the one thing a save does. ]]
+	local saves = 0
+	local parked: { thread } = {}
+
+	Observer.observe(function(rejection)
+		if rejection.stage == "budget" then
+			saves += 1
+			table.insert(parked, coroutine.running())
+			coroutine.yield()
+		end
+	end)
+
+	--[[ Roblox runs each remote callback on its own coroutine; this is what that looks like. ]]
+	local function arrive(from: any, first: any, firstValue: number, amounts: { number }): thread
+		reset()
+
+		Batch.writePacket(first, { n = firstValue })
+
+		for _, amount in amounts do
+			Batch.writePacket(grant, { amount = amount })
+		end
+
+		local packed = Buffer.take()
+		local thread = coroutine.create(function()
+			inbound.receive(packed, nil, from)
+		end)
+
+		local ok, err = coroutine.resume(thread)
+		check(`the batch from {tostring(from.name)} did not raise on arrival`, ok)
+
+		if not ok then
+			fail(`  {tostring(err)}`)
+		end
+
+		return thread
+	end
+
+	local function count(list: { string }, entry: string): number
+		local found = 0
+
+		for _, value in list do
+			if value == entry then
+				found += 1
+			end
+		end
+
+		return found
+	end
+
+	local fromAlice = arrive(alice, chatter, 1, { 1100, 1200 })
+
+	equals(
+		"alice's batch was read to its end on arrival, not left parked in an observer",
+		coroutine.status(fromAlice),
+		"dead"
+	)
+	equals("the observer that saves was called", saves, 1)
+
+	local fromBob = arrive(bob, calm, 5, { 7800, 7900 })
+
+	equals("bob's batch was read to its end too", coroutine.status(fromBob), "dead")
+
+	--[[ Whatever the observer waited on finishes. Before the fix this is where alice's read picked
+	     up again, inside bob's bytes. ]]
+	for _, thread in parked do
+		local ok, err = coroutine.resume(thread)
+		check("the parked observer resumes without raising", ok)
+
+		if not ok then
+			fail(`  {tostring(err)}`)
+		end
+	end
+
+	check("and the reader it used to park is not waiting on it", coroutine.status(fromAlice) == "dead")
+
+	equals(
+		"nothing bob sent ran under alice's name",
+		count(delivered, "alice:7800") + count(delivered, "alice:7900"),
+		0
+	)
+
+	for _, expected in { "alice:1100", "alice:1200", "bob:calm5" } do
+		equals(`{expected} was delivered once`, count(delivered, expected), 1)
+	end
+
+	equals("and nothing else was", #delivered, 3)
+
+	equals(
+		"and the policy was never asked about bob's packets as alice",
+		count(asked, "alice:7800") + count(asked, "alice:7900"),
+		0
+	)
+	equals("it was asked once per grant, about the player who sent it", #asked, 4)
+
+	--[[ Six packets went in. Three were delivered; the other three are each a report naming the
+	     player who sent them — and then the yield itself, which is nobody's packet. ]]
+	equals("alice's packet over budget was reported as alice's", count(reported, "budget:test.c93:alice"), 1)
+	equals("bob's two grants were refused as bob's", count(reported, "authorize:test.c95:bob"), 2)
+	equals("the yield was reported, once, as nobody's", count(reported, "handler:?:nobody"), 1)
+	equals("and that is every report there was", #reported, 4)
+
+	--[[ Detached: a second refusal of the kind it waited on does not call it, and so parks
+	     nothing. ]]
+	local fromCarol = arrive(carol, chatter, 2, { 3300 })
+
+	equals("carol's batch was read to its end", coroutine.status(fromCarol), "dead")
+	equals("the observer that yielded is not called again", saves, 1)
+	equals("her packet over budget is still reported", count(reported, "budget:test.c93:carol"), 1)
+	equals("her grant is refused as hers", count(reported, "authorize:test.c95:carol"), 1)
+	equals("with no second report of a yield", count(reported, "handler:?:nobody"), 1)
+
+	grant.handler = nil
+	calm.handler = nil
+	byId[93] = nil
+	byId[94] = nil
+	byId[95] = nil
+	Observer.reset()
+end
+
+-- ---------------------------------------------------------------------------------------------
 -- Intent coalescing
 -- ---------------------------------------------------------------------------------------------
 
@@ -2156,6 +2348,212 @@ do
 
 	channel.handler = nil
 	byId[44] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[
+		An intent's payload may be optional, and then nil is a value like any other: an aim target
+		that was let go, an input that was released. `nw.intent({ data = t.optional(...) })` is a
+		legal declaration.
+
+		The latest value was kept in a table keyed by player, and "this player has one waiting" was
+		that value being there. Storing nil erased the entry — so a nil was never delivered, and
+		when it came behind another value in the same frame it took that one with it. Nothing was
+		reported, because nothing was refused (M6 audit TRANSPORT-6).
+
+		The auditor's sequence, one `receive` and one `tick` per frame as the driver runs them: `7`,
+		then `nil`, then `9` and `nil` together. The last of each tick is what an intent delivers.
+
+		Confirmed to fail on the pre-fix `Inbound`, where six assertions did, the first four:
+
+			FAIL  every frame reached the handler: expected 3, got 1
+			FAIL  the nil that was sent alone arrived as a nil: expected alice:nil, got nil
+			FAIL  and the frame that ended on nil delivered the nil, not nothing: expected alice:nil, got nil
+			FAIL  a nil and a value in one tick are one delivery each: expected 2, got 1
+	]]
+	local aim = outboundChannel(45, t.optional(t.u8), { class = "intent" })
+	byId[45] = aim
+
+	local got: { string } = {}
+
+	aim.handler = function(ctx: any, value: any)
+		table.insert(got, `{tostring(ctx.player.name)}:{tostring(value)}`)
+	end
+
+	local inbound, reported = inboundOf(true, {})
+
+	local function frame(from: any, values: { any }, count: number)
+		for index = 1, count do
+			Batch.writePacket(aim, values[index])
+		end
+
+		inbound.receive(Buffer.take(), nil, from)
+		inbound.tick()
+	end
+
+	frame(alice, { 7 }, 1)
+	frame(alice, {}, 1)
+	frame(alice, { 9 }, 2)
+
+	equals("every frame reached the handler", #got, 3)
+	equals("the value arrived", got[1], "alice:7")
+	equals("the nil that was sent alone arrived as a nil", got[2], "alice:nil")
+	equals("and the frame that ended on nil delivered the nil, not nothing", got[3], "alice:nil")
+	equals("with nothing reported, because nothing was refused", #reported, 0)
+
+	--[[ The other order in one frame — nil, then a value — delivers the value: the newest wins
+	     whichever of the two it is. ]]
+	table.clear(got)
+
+	Batch.writePacket(aim, nil)
+	Batch.writePacket(aim, 4)
+	inbound.receive(Buffer.take(), nil, alice)
+	inbound.tick()
+
+	equals("a value behind a nil is the one delivered", got[1], "alice:4")
+	equals("once", #got, 1)
+
+	--[[ Per player still: one player's nil neither hides nor is hidden by another's value. ]]
+	table.clear(got)
+
+	Batch.writePacket(aim, nil)
+	inbound.receive(Buffer.take(), nil, alice)
+	Batch.writePacket(aim, 6)
+	inbound.receive(Buffer.take(), nil, bob)
+	inbound.tick()
+
+	table.sort(got)
+
+	equals("a nil and a value in one tick are one delivery each", #got, 2)
+	equals("alice's nil", got[1], "alice:nil")
+	equals("and bob's value", got[2], "bob:6")
+
+	--[[ A waiting nil is consumed by its tick, like any value: the next tick has nothing. ]]
+	table.clear(got)
+	inbound.tick()
+	equals("a delivered nil is not delivered again", #got, 0)
+
+	--[[ And a player who leaves with a nil waiting takes it along. ]]
+	Batch.writePacket(aim, nil)
+	inbound.receive(Buffer.take(), nil, carol)
+	inbound.forget(carol)
+	inbound.tick()
+
+	equals("a waiting nil is forgotten with its player", #got, 0)
+
+	aim.handler = nil
+	byId[45] = nil
+	Observer.reset()
+end
+
+do
+	reset()
+
+	--[[
+		The client's half of the same defect. The pacer holds the newest over-rate value per
+		channel, and "this channel is waiting" was `held[channel] ~= nil`. A held nil read as
+		nothing held, so each over-rate send of nil put the channel on the waiting list again — and
+		the ticks that followed pushed the newest value first and a stale nil for every duplicate
+		behind it. The server's last word was then not the game's (M6 audit TRANSPORT-6).
+
+		Confirmed to fail on the pre-fix `Pacer`, where seven assertions did, the first three:
+
+			FAIL  a held nil is seen as held
+			FAIL  one value went out for the channel, however many were held: expected 1, got 6
+			FAIL  and the last thing the server is told is the last thing the game sent: expected 8, got nil
+	]]
+	local at = 0
+	local pushed: { any } = {}
+	local pushes = 0
+
+	local pacer = Pacer.new(function(_channel: any, value: any)
+		pushes += 1
+		pushed[pushes] = value
+	end, function()
+		return at
+	end)
+
+	local aim = outboundChannel(46, t.optional(t.u8), { class = "intent", rate = 30 })
+	byId[46] = aim
+
+	--[[ Drain the burst, so every send after it is over the rate. ]]
+	for _ = 1, 30 do
+		pacer.send(aim, 1)
+	end
+
+	equals("the burst went out", pushes, 30)
+
+	for _ = 1, 5 do
+		check("an over-rate nil is held, not pushed", not pacer.send(aim, nil))
+	end
+
+	local value, waiting = pacer.held(aim)
+
+	check("a held nil is seen as held", waiting)
+	equals("and is the nil it is", value, nil)
+
+	check("a value sent behind it is held in its place", not pacer.send(aim, 8))
+	equals("the newest is the one waiting", (pacer.held(aim)), 8)
+
+	--[[ The game sends nothing more. A second of frames follows, which is thirty tokens — far
+	     more than the one value that is waiting. ]]
+	for tick = 1, 60 do
+		at = tick / 60
+		pacer.tick()
+	end
+
+	equals("one value went out for the channel, however many were held", pushes - 30, 1)
+	equals("and the last thing the server is told is the last thing the game sent", pushed[pushes], 8)
+	check("nothing is held any more", not select(2, pacer.held(aim)))
+
+	--[[ The other way round: values held, and the newest of them a nil. The nil is what goes. ]]
+	at = 10
+
+	for _ = 1, 30 do
+		pacer.send(aim, 2)
+	end
+
+	local before = pushes
+
+	pacer.send(aim, 3)
+	pacer.send(aim, nil)
+
+	check("a nil replaces a held value", select(2, pacer.held(aim)))
+	equals("as the newest", (pacer.held(aim)), nil)
+
+	at = 11
+	pacer.tick()
+	pacer.tick()
+
+	equals("one packet goes out for it", pushes - before, 1)
+	equals("and it is the nil", pushed[pushes], nil)
+
+	--[[ A send inside the rate while a nil is held supersedes it: the held nil does not go out
+	     behind the newer value. ]]
+	at = 20
+
+	for _ = 1, 30 do
+		pacer.send(aim, 2)
+	end
+
+	pacer.send(aim, nil)
+	check("a nil is held again", select(2, pacer.held(aim)))
+
+	at = 21
+	before = pushes
+
+	check("a send with a token goes out at once", pacer.send(aim, 5))
+	check("and drops the nil that was waiting", not select(2, pacer.held(aim)))
+
+	pacer.tick()
+
+	equals("so nothing stale follows it", pushes - before, 1)
+	equals("and the newest is the last word", pushed[pushes], 5)
+
+	byId[46] = nil
 	Observer.reset()
 end
 

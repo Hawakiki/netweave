@@ -39,7 +39,7 @@ local Observer = {}
 	| `parse` | the bytes did not decode against the channel's schema |
 	| `budget` | the sender is over the channel's declared `rate` |
 	| `authorize` | the payload decoded and was in budget, and a policy said no |
-	| `handler` | the packet was delivered and the game's own handler threw |
+	| `handler` | the packet was delivered and the game's own handler threw — or an observer yielded, which has no packet |
 	| `queue` | nothing is listening on that channel yet, and the backlog is full — or it is a query, which keeps none |
 	| `send` | netweave refused to put a packet on the wire |
 	| `protocol` | the peer is on a different set of channel definitions |
@@ -112,6 +112,9 @@ export type Stage = Config.Stage
 	The record is **reused**. Read what you need inside the observer; do not retain it. Under a
 	flood the rejection path is the hot path, and allocating one table per refused packet would
 	hand an attacker a way to make refusing cost more than accepting.
+
+	That is also why an observer has to copy before it waits on anything: once it has yielded, the
+	record is the next rejection's, and then the one after that.
 	:::
 ]=]
 export type Rejection = {
@@ -191,6 +194,72 @@ local record: Rejection = {
 ]]
 local function report(message: string): string
 	return message
+end
+
+--[[
+	An observer is game code and can therefore **yield**, and that was the worse half (`PLAN-M6`
+	D-16; M6 audit TRANSPORT-1, CODEC-1).
+
+	A refusal is reported from inside the read phase, and the decoder's cursor is module state. An
+	observer called on the reader's own thread, and yielding there — a datastore write, an HTTP post,
+	`task.wait` — parked the remote callback half-way through a batch. The next batch took the
+	cursor, and the first resumed into the second's bytes under its own sender: one player's packet
+	dispatched as another player's command, through the wrong player's policy.
+
+	So no observer runs on the thread that reports. Each is called on a runner, a coroutine that
+	takes one observer per resume and parks again when it returns. An observer that yields parks the
+	runner instead of the caller: `emit` gets control back at once, gives that runner up, detaches the
+	observer and reports it. The runner finishes whenever whatever it waited for resumes it, and then
+	ends rather than parking.
+
+	**One runner per depth of `emit`, each made once and reused.** Depth is 1 unless an observer
+	itself provokes a report, and a report made from inside an observer cannot use the runner that
+	observer is running on. Nothing is allocated while nothing yields: a resume and a yield pass
+	their values on the stack. A new thread is made only for a depth reached for the first time, or
+	to replace a runner lost to a yield — once per observer that yields, since it is not called again.
+
+	Weighed and lost (`PLAN-M6` D-16): holding the reports until the read phase ends, which is a
+	record per refusal at a rate a peer chooses; and a `task.spawn` per report, which is the same
+	cost and hands the order of reports to the scheduler.
+]]
+local runners: { thread } = {}
+
+--[[ What a runner hands back when it parks. A frozen table of this module's own, so nothing an
+     observer yields — a value, or nothing at all — can be taken for it. ]]
+local PARKED = table.freeze({})
+
+--[[ One string for every report of its kind (`CLAUDE.md` §9, "count it"), and it names the fix. ]]
+local OBSERVER_YIELDED = "an nw.observe callback yielded, so it was detached and will not be called "
+	.. "again. A refusal is reported while a batch is still being read, and a callback that waits "
+	.. "there would hold the read open while the next player's batch arrives. Do not yield in the "
+	.. "callback: copy the fields you need out of the rejection and start the waiting work on a "
+	.. "thread of its own — task.spawn(save, rejection.channel, rejection.reason)"
+
+--[[
+	Does: the body of a runner thread. Calls `observer` with the shared record, under `xpcall`,
+	      then parks until it is resumed with the next observer, for as long as it is still the
+	      runner of its depth.
+	Effects: game code runs (the observer). Parking is `coroutine.yield(PARKED)`, which is how
+	         `deliver` tells an observer that returned from one that yielded. When the observer
+	         did yield, `deliver` has taken this thread out of `runners` by the time it is resumed,
+	         and the function then returns instead of parking: a thread nothing will resume again
+	         ends, rather than waiting for ever.
+	On error: none. An observer that raises is caught and its error discarded.
+	Requires: started by `deliver` with `coroutine.resume(thread, observer, depth)`, and stored at
+	          `runners[depth]` before that first resume.
+]]
+local function run(observer: Observer, depth: number)
+	local me = coroutine.running()
+
+	while true do
+		xpcall(observer, report, record)
+
+		if runners[depth] ~= me then
+			return
+		end
+
+		observer = coroutine.yield(PARKED)
+	end
 end
 
 --[[
@@ -290,8 +359,10 @@ end
 	On error: never raises on its own, at any severity: "error" changes the output and nothing else.
 	          A replaced `sink` that raises is not caught.
 	Requires: `stage` is a rule name in `Config`; an unknown one reads as "off" and prints nothing.
+	          `parked`, when given, is a suspended thread: at "error" the traceback is that
+	          thread's, not the caller's.
 ]]
-local function announce(channel: string, stage: Stage, reason: string, player: Player?)
+local function announce(channel: string, stage: Stage, reason: string, player: Player?, parked: thread?)
 	local level = Config.severityOf(stage)
 
 	if level == "off" then
@@ -332,11 +403,142 @@ local function announce(channel: string, stage: Stage, reason: string, player: P
 		else ""
 
 	if level == "error" then
-		sink(`[netweave] {channel} refused at {stage}{who}: {reason}{suffix}\n{debug.traceback("", 2)}`)
+		--[[ For an observer that yielded, the stack worth printing is the one parked on the yield:
+		     it names the callback and the line it waited on, where the caller's is netweave's own
+		     receive path and names neither. Otherwise from `emit` up, as it always was: level 3
+		     now that `deliver` sits between `emit` and here. ]]
+		local trace = if parked then debug.traceback(parked, "", 0) else debug.traceback("", 3)
+
+		sink(`[netweave] {channel} refused at {stage}{who}: {reason}{suffix}\n{trace}`)
 		return
 	end
 
 	sink(`[netweave] {channel} refused at {stage}{who}: {reason}{suffix}`)
+end
+
+--[[
+	Does: one report, start to finish. Counts it, hands the shared record to every observer in
+	      registration order — each on the runner of this depth, never on the calling thread —
+	      then writes the console line. An observer that yields is detached, and once every other
+	      observer has been called, reported in turn: channel "?", stage `handler`, zero bytes,
+	      the one constant reason.
+	Effects: `tally` and `announce`, as they say. Fills the record, and when the report was made
+	         from inside an observer puts back what the record held, so that observer and the ones
+	         behind it go on reading their own rejection. Raises `emitting` for the walk, so a
+	         removal made meanwhile is a tombstone. Game code runs (the observers). On a yield: the
+	         runner is taken out of `runners`, the observer's slot becomes a tombstone, and one
+	         table is allocated to remember the parked thread until it is reported.
+	On error: none, and it does not yield. An observer that raises is caught on the runner; a runner
+	          that could not be resumed, or ended, is dropped and replaced on the next call.
+	Requires: none. Reached for every packet a hostile peer has refused, from inside the read phase,
+	          which is why it may not yield and why it allocates nothing unless an observer yields.
+	          `parked` is nil except for the report of a yield, where it is the thread that yielded.
+]]
+local function deliver(
+	channel: string,
+	player: Player?,
+	stage: Stage,
+	reason: string,
+	bytes: number,
+	parked: thread?
+)
+	--[[
+		What the record holds now, for putting back.
+
+		An observer that does something netweave refuses — a send over a limit, a publish to
+		somebody who is not a player — reports from inside its own call, and there is one record.
+		The inner report refilled it and nothing put the outer one back, so the observers behind
+		were handed the inner rejection twice and the outer one never (M4 report finding 13; M6
+		audit TRANSPORT-9, API-11). Five locals rather than a second record: a report nested in a
+		report nested in a report is a stack, and this one is the VM's.
+	]]
+	local outerChannel, outerPlayer, outerStage, outerReason, outerBytes =
+		record.channel, record.player, record.stage, record.reason, record.bytes
+
+	tally(channel, stage, bytes)
+
+	compact()
+
+	record.channel = channel
+	record.player = player
+	record.stage = stage
+	record.reason = reason
+	record.bytes = bytes
+
+	emitting += 1
+
+	--[[ This call's depth: 1, or one more than the report whose observer provoked this one. Read
+	     once, because it is also the index of the runner this walk uses throughout. ]]
+	local depth = emitting
+	local lost: { thread }? = nil
+
+	for index = 1, count do
+		local observer = observers[index]
+
+		if observer ~= NOOP then
+			local runner = runners[depth]
+
+			if not runner then
+				runner = coroutine.create(run)
+				runners[depth] = runner
+			end
+
+			--[[ The depth rides along on every resume and is read on the first: it is the second
+			     parameter of `run`, and a parked runner takes the observer and drops the rest. ]]
+			local resumed, signal = coroutine.resume(runner, observer, depth)
+
+			if signal ~= PARKED then
+				--[[ Not parked, so not reusable — whether it yielded, ended, or could not be
+				     resumed at all, which is what a report nested past the VM's limit comes back
+				     as. Given up before anything else, so the walk's next observer gets a runner
+				     that is not somebody's suspended call. ]]
+				if runners[depth] == runner then
+					runners[depth] = nil
+				end
+
+				if resumed and coroutine.status(runner) == "suspended" then
+					--[[ It yielded. Detached here rather than left to be called again: the next
+					     refusal would park another runner on the same wait, one per report, at a
+					     rate a peer chooses. A tombstone, for the reason every removal is. ]]
+					if observers[index] == observer then
+						observers[index] = NOOP
+						tombstones = true
+					end
+
+					local threads = lost or {}
+
+					lost = threads
+					table.insert(threads, runner)
+				end
+			end
+		end
+	end
+
+	emitting -= 1
+
+	announce(channel, stage, reason, player, parked)
+
+	--[[ After the walk and not inside it. Inside, it would be a report made one level down, which
+	     wants a runner of its own, and the observers behind the one that yielded would hear of the
+	     yield before the refusal that was being reported when it happened. From here the yield is a
+	     refusal like any other — counted, shown to the observers that are left, printed — so it is
+	     not silent and takes no path of its own. An observer that yields on *this* report is
+	     detached and reported the same way, which ends because each can do it once. ]]
+	if lost then
+		for _, thread in lost do
+			deliver("?", nil, "handler", OBSERVER_YIELDED, 0, thread)
+		end
+	end
+
+	--[[ Still inside somebody's walk, so this was a report from an observer: it gets its record
+	     back. Last, after the yield reports above, which are reports made from here too. ]]
+	if emitting > 0 then
+		record.channel = outerChannel
+		record.player = outerPlayer
+		record.stage = outerStage
+		record.reason = outerReason
+		record.bytes = outerBytes
+	end
 end
 
 --[=[
@@ -355,6 +557,30 @@ end
 		end
 	end)
 	```
+
+	:::caution An observer must not yield
+	No `task.wait`, no datastore or HTTP call, no `:invoke`, nothing that waits. A refusal is
+	reported while its batch is still being read, so the observer is called on a thread of
+	netweave's own rather than on the one doing the reading, and one that yields is **detached**:
+	it is never called again. The other observers still receive that rejection, and the detachment
+	is itself reported once — channel `"?"`, stage `handler`, zero bytes — with the line it yielded
+	on in the console at severity `"error"`. The work it was waiting for still finishes; the
+	`rejection` it holds by then describes some later refusal.
+
+	To record a refusal somewhere slow, copy the fields and start the work on its own thread:
+
+	```lua
+	nw.observe(function(rejection)
+		task.spawn(save, rejection.channel, rejection.stage, rejection.reason)
+	end)
+	```
+	:::
+
+	:::note
+	Because it runs on that thread, `debug.traceback()` inside an observer shows the observer and
+	nothing above it. The console line netweave prints for the same rejection is where the caller's
+	stack is, at severity `"error"`.
+	:::
 ]=]
 function Observer.observe(observer: Observer): () -> ()
 	count += 1
@@ -394,37 +620,18 @@ end
 	Fills the shared record and hands it to every observer. Called by the transport, not by games.
 
 	:::caution
-	It never raises on wire data, and it is not free of effects: it overwrites the one shared
-	[Observer.Rejection] record, counts the refusal for [Observer.diagnostics], runs every observer —
-	game code — and then writes to the console sink, subject to the stage's severity and the
-	`repeatsPerDiagnostic` limit, both read from `Config` on each call. An observer that raises is
-	caught and its error is discarded: nothing reports it.
+	It never raises on wire data, **and it never yields**, whatever an observer does: the transport
+	calls it in the middle of reading a batch. It is not free of effects: it overwrites the one
+	shared [Observer.Rejection] record, counts the refusal for [Observer.diagnostics], runs every
+	observer — game code, each on a thread that is not the caller's — and then writes to the console
+	sink, subject to the stage's severity and the `repeatsPerDiagnostic` limit, both read from
+	`Config` on each call. An observer that raises is caught and its error is discarded: nothing
+	reports it. An observer that yields is detached, and that is reported as a rejection of its own:
+	channel `"?"`, stage `handler`, zero bytes.
 	:::
 ]=]
 function Observer.emit(channel: string, player: Player?, stage: Stage, reason: string, bytes: number)
-	record.channel = channel
-	record.player = player
-	record.stage = stage
-	record.reason = reason
-	record.bytes = bytes
-
-	tally(channel, stage, bytes)
-
-	compact()
-
-	emitting += 1
-
-	for index = 1, count do
-		local observer = observers[index]
-
-		if observer ~= NOOP then
-			xpcall(observer, report, record)
-		end
-	end
-
-	emitting -= 1
-
-	announce(channel, stage, reason, player)
+	deliver(channel, player, stage, reason, bytes, nil)
 end
 
 --[=[
@@ -540,8 +747,8 @@ end
 
 	:::caution
 	It clears more than the observers: the refusal counters and their `since`, the paced counts, the
-	repeat suppression (so every channel and stage prints again), and a sink set with
-	[Observer.setSink].
+	repeat suppression (so every channel and stage prints again), a sink set with
+	[Observer.setSink], and the threads observers are called on — the next report makes a new one.
 	:::
 ]=]
 function Observer.reset()
@@ -549,6 +756,7 @@ function Observer.reset()
 	table.clear(seen)
 	table.clear(tallies)
 	table.clear(paced)
+	table.clear(runners)
 	count = 0
 	emitting = 0
 	tombstones = false

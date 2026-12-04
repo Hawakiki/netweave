@@ -383,11 +383,27 @@ the order each namespace's first channel id falls in — and a reader must not r
 all**, each with an FNV-1a
 hash over that namespace's channel signatures in id order, so the peer that refuses this one can say
 *which* namespace the two builds disagree in — one side lacks it, or a channel in it differs —
-instead of printing two hashes. A reader decodes it only for a peer it has already refused and not
+instead of printing two hashes. ~~A reader decodes it only for a peer it has already refused and not
 yet named; every other digest is stepped over at the cost of a table read, which is what bounds a
-flood of them. A body claiming more than 1,024 namespaces or a name past 255 bytes is refused as
-malformed. Kind 3 is steppable by a v1 reader that predates it, which is what the length is for; the
-whole-program hash in the hello is still what decides agreement, and the digest only names.
+flood of them.~~ A reader decodes **one digest per peer, for as long as that peer is connected**, and
+only while the peer is refused; every other digest is stepped over at the cost of a table read, which
+is what bounds a flood of them. A body claiming more than 1,024 namespaces or a name past 255 bytes
+is refused as malformed, and is still the one that peer gets. Kind 3 is steppable by a v1 reader that
+predates it, which is what the length is for; the whole-program hash in the hello is still what
+decides agreement, and the digest only names.
+
+**What a peer's agreement traffic can cost the reader is bounded per peer, not per mismatch** (M6
+audit TRACK-1, API-1, TRANSPORT-2). Control packets are read before any budget, so the bound is the
+reader's own record: a peer is *judged* once — one reason built, one report at `protocol`, one
+answer written (the server's hello and digest), one digest decoded and one report naming the
+namespace — and that record outlives a hello that agrees. A hello that agrees lifts the refusal, so a
+client that was wrong and is now right is accepted; one that is wrong again afterwards is refused
+again, under the reason it was already given, and is not answered or reported a second time. The
+record goes when the peer disconnects. The struck sentence described the bound as it was built: it
+was kept in the refusal, an agreeing hello cleared it, and a peer alternating right and wrong hellos
+bought a full answer for every pair — 150 pairs in one 2,101-byte batch drew 39,301 bytes back
+against twenty namespaces — and a decode for every digest sent between, parsed or not. No byte of
+the format changed with the fix: the server sends fewer answers, not different ones.
 
 The struck claim described the bytes wrongly; the bytes did not change. Channel ids come from
 qualified names sorted bytewise, and `-` (0x2D) sorts before `.` (0x2E), so `a-b.x` is numbered

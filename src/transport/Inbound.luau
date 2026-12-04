@@ -306,10 +306,25 @@ end
 	That is not a crash. It is one player's packets delivered as another player's, which is the
 	worst shape a networking bug can take.
 
-	Reading first closes it structurally. The read phase calls no game code and therefore cannot
-	yield; by the time a handler runs, this batch's bytes are already values and nothing shared is
+	Reading first closes it structurally. ~~The read phase calls no game code and therefore cannot
+	yield~~; by the time a handler runs, this batch's bytes are already values and nothing shared is
 	still being consumed. Each pending entry carries its own sender, so nothing is attributed by
 	timing.
+
+	**The struck half was false for as long as `nw.observe` has existed** (`PLAN-M6` D-16; M6 audit
+	TRANSPORT-1, CODEC-1). The read phase does call game code: every refusal it makes goes to
+	`Observer.emit`, which runs the game's observers, and a refusal is the one event here whose
+	timing a peer chooses. An observer that yielded parked this thread with the cursor half-way
+	through a batch, and the outcome was the one described above, through the path this comment said
+	was closed — measured: a command dispatched a second time under another player's `ctx`, past
+	that player's policy.
+
+	What holds now is narrower and is kept by `Observer`, not here: **the read phase cannot yield**,
+	because `emit` calls each observer on a thread of its own and returns when one yields. Nothing
+	else the read phase reaches is game code — the policy, the handler and a query's resume are
+	dispatch; a policy's server stage runs in `Driver`'s opening step, before `Batch.read`; the
+	codecs, the budget, the agreement, the baseline store and the outbound writers call nothing a
+	game supplied.
 ]]
 --[[
 	`calls` and `statuses` carry the query correlation through the same wait.
@@ -367,9 +382,11 @@ function Inbound.new(config: Config): Inbound
 	--[[
 		The sender of the batch currently being **read**.
 
-		Safe as shared state precisely because of the split above: the read phase runs no game code,
-		so it cannot yield, so there is no window in which another batch can change this while it is
-		still being used. It is never read after a handler has run.
+		Safe as shared state precisely because of the split above: ~~the read phase runs no game
+		code, so~~ the read phase cannot yield — its one call into game code, a report to the
+		observers, comes back at once whatever they do (`Observer`) — so there is no window in which
+		another batch can change this while it is still being used. It is never read after a handler
+		has run.
 	]]
 	local sender: any = nil
 
@@ -413,6 +430,15 @@ function Inbound.new(config: Config): Inbound
 		This is the one place merging is semantically safe. `RESEARCH §3.7-E` argues batching
 		unreliable traffic is a semantic error in general, because losing one datagram loses N
 		events; an intent is the exception, because losing a superseded input costs nothing.
+
+		**A player has a value waiting when `coalescedBytes` has an entry for them, and for no other
+		reason.** It was the value being there, and nil is a value: `nw.intent({ data =
+		t.optional(...) })` is a legal declaration and a released input is a natural nil. Storing it
+		erased the entry instead, so a nil was never delivered and took the value before it along —
+		`7`, then `nil`, then `9` and `nil` in one frame reached the handler as `7` and nothing
+		else, with no report, where a signal delivered every one (M6 audit TRANSPORT-6). The size is
+		never nil, a packet being at least its id, so it is the mark; the value beside it is read
+		and not asked whether it exists. The same two tables as before, refilled in place.
 	]]
 	local coalescedValue: { [any]: { [any]: any } } = {}
 	local coalescedBytes: { [any]: { [any]: number } } = {}
@@ -421,10 +447,10 @@ function Inbound.new(config: Config): Inbound
 		Does: reports one refusal to `Observer.emit`, under the channel's qualified name, or "?" when
 		      `channel` is nil.
 		Effects: the observer's counters for that channel and stage go up, every `nw.observe`
-		         callback runs (game code, each under `xpcall`), and the console sink prints until
-		         its repeat limit. No state of this endpoint changes. An observer that yields
-		         suspends the caller with it — the read phase too, when the report is made there —
-		         and nothing here prevents that.
+		         callback runs (game code, each under `xpcall`, on a thread of `Observer`'s own),
+		         and the console sink prints until its repeat limit. No state of this endpoint
+		         changes. It does not yield: an observer that does is left parked on its own
+		         thread, detached and reported, and this returns as if it had not.
 		On error: none. An observer that raises is caught inside `Observer.emit`.
 		Requires: none. Reached for every packet a hostile peer has refused, so `reason` should be a
 		          constant or a string built once: one built per packet is an allocation at a rate
@@ -1328,12 +1354,15 @@ function Inbound.new(config: Config): Inbound
 			         endpoint's, and clears a refusal when it agrees; from the next packet of this
 			         same batch `sink.admit` answers by it. On a server the first mismatch of a peer
 			         is answered: this endpoint's own hello and digest are written into that peer's
-			         outgoing batch. That first mismatch is reported at `protocol`; a later hello
-			         that still disagrees, from a peer already refused, changes nothing and says
-			         nothing.
+			         outgoing batch. That first mismatch is reported at `protocol`. Every later
+			         hello that disagrees — from a peer still refused, or from one that agreed in
+			         between — refuses it under the reason it already has, and writes, builds and
+			         reports nothing.
 			On error: none
 			Requires: the read phase, with `sender` set. Reached by a hostile peer's bytes, and not
-			          charged to any budget: control packets are read before `sink.admit`.
+			          charged to any budget: control packets are read before `sink.admit`. What
+			          bounds it is the agreement: one answer and one report per peer, however its
+			          hellos alternate (`Protocol.new`).
 
 			A peer announcing its own declarations. Handled here rather than routed onward, because
 			what it decides is whether the rest of this batch is admitted at all.
@@ -1344,8 +1373,11 @@ function Inbound.new(config: Config): Inbound
 			end
 
 			--[[ `greet` answers a reason only the first time a peer is found to be wrong, so this is
-			     one report per mismatched peer rather than one per hello. Before M3 phase 9 the
-			     mismatch was recorded and nothing was said until a data packet followed it. ]]
+			     one report per mismatched peer rather than one per hello — ~~per run of wrong
+			     hellos, as it turned out: an agreeing one between two wrong ones made the second a
+			     first~~ per peer for as long as it is connected (M6 audit TRANSPORT-2). Before M3
+			     phase 9 the mismatch was recorded and nothing was said until a data packet followed
+			     it. ]]
 			local disagreement = agreement.greet(sender, hash)
 
 			if disagreement then
@@ -1356,28 +1388,34 @@ function Inbound.new(config: Config): Inbound
 		--[[
 			A peer's per-namespace digest, beside its hello.
 
-			Decoded only when it changes something: the peer is refused and its reason does not yet
-			name a namespace. Every other digest — from a peer that agrees, from one already named,
-			from a peer that never said hello — is stepped over at the cost of one table read, which
-			is what bounds a flood of them (`PLAN-M5` D-7). The one that is decoded rewrites the
-			reason and is reported once more at `protocol`, so the console that printed two hashes
-			now prints the namespace.
+			Decoded only when it changes something: the peer is refused and ~~its reason does not yet
+			name a namespace~~ no digest of its has been decoded before. Every other digest — from a
+			peer that agrees, from one already named, from a peer that never said hello — is stepped
+			over at the cost of one table read, which is what bounds a flood of them (`PLAN-M5`
+			D-7). The one that is decoded rewrites the reason and is reported once more at
+			`protocol`, so the console that printed two hashes now prints the namespace.
+
+			The struck wording was the bound as it was built, and it was two packets wide: a hello
+			that agrees cleared the name with the refusal, and a body that did not parse never set
+			it. Each bought another decode — a hundred digests decoded for a hundred pairs of hellos,
+			and one per malformed body for as long as a refused peer cared to send them. It is one
+			decode per peer now, parsed or not, until the peer leaves (M6 audit TRACK-1, API-1).
 		]]
 		--[[
-			Does: when the sender is refused at `protocol` and its reason does not yet name a
-			      namespace (`agreement.wants`), decodes the digest body with `Batch.readDigest` and
-			      has `agreement.digest` rewrite the reason to name the namespace the two builds
-			      differ in. For any other sender it returns without reading a byte. The field is
-			      nil on an endpoint built without an agreement.
+			Does: when the sender is refused at `protocol` and no digest of its has been looked at
+			      (`agreement.wants`), decodes the digest body with `Batch.readDigest` and has
+			      `agreement.digest` rewrite the reason to name the namespace the two builds differ
+			      in. For any other sender it returns without reading a byte. The field is nil on an
+			      endpoint built without an agreement.
 			Effects: in the decoded case only — the read cursor moves through the body, one table
-			         per namespace is allocated, the agreement marks the peer as named so no later
-			         digest of theirs is decoded, and the new reason is reported once at `protocol`.
-			         A body that does not parse may leave the `Buffer` reject slot set; `Batch.read`
-			         clears it and seeks past the body either way.
-			On error: none. A malformed body is a report at `parse`.
+			         per namespace is allocated, the agreement marks the peer so no later digest of
+			         theirs is decoded, whether this one parsed or not, and the new reason is
+			         reported once at `protocol`. A body that does not parse may leave the `Buffer`
+			         reject slot set; `Batch.read` clears it and seeks past the body either way.
+			On error: none. A malformed body is a report at `parse`, once per peer.
 			Requires: called by `Batch.read`, with the cursor at the digest body and the limit at
 			          its end; the read phase, with `sender` set. Reached by a hostile peer's bytes,
-			          unbudgeted, which is why all but one digest per refused peer costs one lookup.
+			          unbudgeted, which is why all but one digest per peer costs one lookup.
 
 			Absent, not silent, on an endpoint with no agreement: `Batch` then reports the kind as one
 			this build does not read, which is what it is here, rather than stepping over it without
@@ -1393,6 +1431,9 @@ function Inbound.new(config: Config): Inbound
 				local entries = Batch.readDigest()
 
 				if not entries then
+					--[[ Handed over as nil before it is reported, so it is spent: this was the one
+					     digest the peer gets, and the next is stepped over like any other. ]]
+					agreement.digest(sender, nil)
 					report(nil, sender, "parse", MALFORMED_DIGEST, bytes)
 					return
 				end
@@ -1590,7 +1631,8 @@ function Inbound.new(config: Config): Inbound
 
 				--[[ Latest wins. The superseded value is not reported: it was not refused, it was
 				     replaced, and reporting it would make an intent channel look like it is
-				     failing. ]]
+				     failing. A nil replaces like anything else — the size is what says one is
+				     waiting. ]]
 				byPlayer[sender] = value
 				coalescedBytes[channel][sender] = bytes
 				return
@@ -1886,8 +1928,8 @@ function Inbound.new(config: Config): Inbound
 			full = false
 			refreshCeiling()
 
-			--[[ The same reason as `dispatch`: the read phase calls no game code and should not be
-			     able to raise, and "should not" is what the sidecar was. Restoring the three
+			--[[ The same reason as `dispatch`: the read phase ~~calls no game code and~~ should not
+			     be able to raise, and "should not" is what the sidecar was. Restoring the three
 			     upvalues on both paths is what keeps a raise from costing every batch after it. ]]
 			local ok, failure = pcall(read, packed, instances, sink)
 
@@ -2063,23 +2105,25 @@ function Inbound.new(config: Config): Inbound
 
 			local list = claim()
 
-			for channel, byPlayer in coalescedValue do
-				local bytes = coalescedBytes[channel]
+			--[[ Walked by the sizes, which is where "a value is waiting" is kept: a waiting nil has
+			     an entry there and none among the values. ]]
+			for channel, sizes in coalescedBytes do
+				local byPlayer = coalescedValue[channel]
 
-				for who, value in byPlayer do
-					byPlayer[who] = nil
+				for who, bytes in sizes do
+					sizes[who] = nil
 
 					local count = list.count + 1
 					list.count = count
 					list.channels[count] = channel
 					list.senders[count] = who
-					list.values[count] = value
-					list.sizes[count] = bytes[who] or 0
+					list.values[count] = byPlayer[who]
+					list.sizes[count] = bytes
 					--[[ Intents only, and an intent is not a query. ]]
 					list.calls[count] = 0
 					list.statuses[count] = -1
 
-					bytes[who] = nil
+					byPlayer[who] = nil
 				end
 			end
 

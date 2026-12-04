@@ -744,6 +744,74 @@ do
 	--[[ A rejoin on a fixed build. The refusal is per peer and is cleared, not sticky. ]]
 	agreement.greet(bob, mine)
 	check("agreeing later clears the refusal", agreement.verdict(bob) == nil)
+
+	--[[
+		The refusal is cleared; that the peer was judged is not (M6 audit TRACK-1, API-1,
+		TRANSPORT-2).
+
+		The flood above is bounded by "a peer already refused is not judged again", and the line
+		above this comment is how a peer stops being refused. So right, wrong, right, wrong was a
+		first offence every time: a reason built and an answer written per pair, and the answer is
+		this peer's hello and whole digest. Wrong again after agreeing, a peer is refused again —
+		under the sentence it already has, which costs a table write and tells nobody anything new.
+
+		Confirmed to fail on the pre-fix `greet`, which cleared everything on an agreeing hash:
+
+			FAIL  wrong again after agreeing, no second reason is built
+			FAIL  the sentence is the one it was first given
+			FAIL  and it is answered no more: expected 1, got 2
+			FAIL  three hundred alternations are answered no more: expected 1, got 302
+			FAIL  and build no reason: expected 0, got 300
+	]]
+	local again = agreement.greet(bob, 0x77777777)
+
+	check("wrong again after agreeing, the peer is refused again", agreement.verdict(bob) ~= nil)
+	check("wrong again after agreeing, no second reason is built", again == nil)
+	check("the sentence is the one it was first given", agreement.verdict(bob) == verdict)
+	equals("and it is answered no more", #announced, 1)
+
+	local rebuilt = 0
+
+	for index = 1, 300 do
+		agreement.greet(bob, mine)
+		check("each agreeing hello is accepted", agreement.verdict(bob) == nil)
+
+		if agreement.greet(bob, 0x40000000 + index) ~= nil then
+			rebuilt += 1
+		end
+
+		check("and each wrong one refused", agreement.verdict(bob) == verdict)
+	end
+
+	equals("three hundred alternations are answered no more", #announced, 1)
+	equals("and build no reason", rebuilt, 0)
+
+	--[[ Per peer: one peer's history is not another's, and alice — who has only ever agreed — is
+	     answered the first time she does not. ]]
+	check("a peer wrong for the first time is given a reason", agreement.greet(alice, 0x99999999) ~= nil)
+	equals("and an answer of its own", #announced, 2)
+	equals("addressed to it", announced[2], alice)
+
+	--[[ For as long as it is connected: the judgment leaves with the peer, so whoever arrives under
+	     that key next is told what is wrong like anybody else. ]]
+	agreement.forget(bob)
+	check("a peer that left is not refused", agreement.verdict(bob) == nil)
+	check("and coming back wrong, is given a reason again", agreement.greet(bob, 0x99999999) ~= nil)
+	equals("and an answer", #announced, 3)
+
+	--[[ A judgment is about this peer's own protocol. Only `Namespace.reset()` moves that — a test,
+	     never a peer — and a peer that disagrees with what was declared after it is owed an answer
+	     about that, not the old sentence naming a hash this peer no longer has. ]]
+	mine = 0x55667788
+
+	local renewed = agreement.greet(bob, 0x99999999)
+
+	check("against another hash of this peer's own, the peer is judged afresh", renewed ~= nil)
+	check(
+		"with the reason naming the hash it has now",
+		string.find(renewed or "", "0x55667788", 1, true) ~= nil
+	)
+	equals("and answered", #announced, 4)
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -820,7 +888,9 @@ do
 	)
 
 	--[[ Through the agreement: a refused peer's reason is rewritten once, the second and the three
-	     hundredth digest are not decoded, and agreeing later clears the name with the refusal. ]]
+	     hundredth digest are not decoded, and ~~agreeing later clears the name with the refusal~~
+	     agreeing later clears the refusal and keeps the name. Clearing both is what let a hello
+	     that agrees buy the next digest a decode (M6 audit TRACK-1, API-1). ]]
 	local bob = { name = "bob" }
 	local announced = 0
 
@@ -866,9 +936,44 @@ do
 	equals("and the answer was one hello, not three hundred", announced, 1)
 
 	agreement.greet(bob, base.hash)
+	check("agreeing clears the refusal", agreement.verdict(bob) == nil)
+	check("and a peer that agrees has no digest wanted of it", not agreement.wants(bob))
+
+	--[[ Confirmed to fail on the pre-fix `greet`:
+
+			FAIL  wrong again, it is refused under the reason that named the namespace
+			FAIL  and no second digest is wanted of it
+			FAIL  nor would one change anything
+			FAIL  and all of it was answered once: expected 1, got 2
+	]]
+	agreement.greet(bob, widened.hash)
 	check(
-		"agreeing clears the name with the refusal",
-		agreement.verdict(bob) == nil and not agreement.wants(bob)
+		"wrong again, it is refused under the reason that named the namespace",
+		agreement.verdict(bob) == named
+	)
+	check("and no second digest is wanted of it", not agreement.wants(bob))
+	check("nor would one change anything", agreement.digest(bob, widened.namespaces) == nil)
+	equals("and all of it was answered once", announced, 1)
+
+	--[[ A digest that did not parse arrives as nil, and is still the one the peer gets. It used not
+	     to arrive at all, so nothing was spent and the next was decoded too — measured where that
+	     happens, in `tests/hostile_runtime.luau`: two hundred decodes for a hundred malformed
+	     bodies. Against the pre-fix `digest` this call is not a failed assertion but a raise,
+	     `attempt to iterate over a nil value`: nothing handed it a nil, and it took none. ]]
+	local carol = { name = "carol" }
+
+	agreement.greet(carol, missing.hash)
+	check("a refused peer's digest is wanted", agreement.wants(carol))
+	check("one that did not parse names nothing", agreement.digest(carol, nil) == nil)
+	check("and is the one this peer gets", not agreement.wants(carol))
+	check(
+		"so a well-formed one behind it is not looked at",
+		agreement.digest(carol, missing.namespaces) == nil
+	)
+	check(
+		"and the reason stays the two hashes",
+		string.find(agreement.verdict(carol) or "", '"vault"', 1, true) == nil
+			and string.find(agreement.verdict(carol) or "", Protocol.hex(missing.hash), 1, true) ~= nil
 	)
 
 	--[[ On the wire: a digest beside a hello round-trips, the packet behind it decodes, and a body
@@ -908,6 +1013,14 @@ do
 	agreement.greet(bob, 0x99999999)
 	agreement.forget(bob)
 	check("and leaving clears it", agreement.verdict(bob) == nil)
+
+	--[[ All of it: whoever comes back under that key has a digest of its own to be named by. ]]
+	check("a peer that came back wrong is given a reason", agreement.greet(bob, missing.hash) ~= nil)
+	check("and its digest is wanted", agreement.wants(bob))
+	check(
+		"and names the namespace",
+		string.find(agreement.digest(bob, missing.namespaces) or "", '"vault"', 1, true) ~= nil
+	)
 end
 
 do

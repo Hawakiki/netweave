@@ -2121,6 +2121,198 @@ do
 	equals("from an agreeing peer they are stepped over without a word", #reports - agreedBefore, 0)
 end
 
+do
+	--[[
+		Hellos that alternate (M6 audit TRACK-1, API-1, TRANSPORT-2).
+
+		The two floods above are bounded by the verdict: a peer already refused is not judged again,
+		and a refused peer gets one digest decoded. Both bounds were the refusal itself, and a hello
+		that **agrees** lifts the refusal. So a peer that sent right, wrong, right, wrong bought a
+		first offence every time — an answer carrying this server's hello and whole digest, a reason
+		built, a report made, and a digest decoded for each one it sent between. The auditors
+		measured one 2,101-byte batch of 150 pairs returning 39,301 bytes against twenty namespaces,
+		and none of it is charged to a budget: control packets are read before `admit`.
+
+		What bounds it now is that the peer *has been* judged, which nothing it sends undoes. The
+		numbers below are per peer, for as long as it is connected, however many times it alternates
+		and however the hellos are spread over batches: **1** answer, **2** reports at `protocol`
+		(the hello, and the digest that names the namespace), **1** digest decoded.
+
+		Decodes are counted at `Batch.readDigest`, which `Inbound` reaches through the module table.
+		If that ever becomes a cached local the count reads zero and the assertion fails, which is
+		the loud direction.
+
+		Confirmed to fail on the pre-fix `Protocol` and `Inbound`, where thirteen assertions did,
+		among them:
+
+			FAIL  a hundred alternations in one batch are answered once: expected 1, got 100
+			FAIL  reported twice, the hello and the name: expected 2, got 200
+			FAIL  with two reasons between them: expected 2, got 101
+			FAIL  and one digest decoded: expected 1, got 100
+			FAIL  one malformed digest is read, not a hundred: expected 1, got 200
+			FAIL  and reported at parse once: expected 1, got 100
+	]]
+	reset()
+
+	local answered = 0
+
+	local alternating = Protocol.new({
+		hash = function(): number
+			return protocol.hash
+		end,
+
+		announce = function()
+			answered += 1
+		end,
+
+		namespaces = function()
+			return protocol.namespaces
+		end,
+
+		isServer = true,
+	})
+
+	local open = Inbound.new({
+		resolve = Namespace.channelById,
+		admit = function(): string?
+			return nil
+		end,
+		isServer = true,
+		agreement = alternating,
+	})
+
+	local readDigest = Batch.readDigest
+	local decodes = 0
+
+	(Batch :: any).readDigest = function(): { Protocol.NamespaceDigest }?
+		decodes += 1
+		return readDigest()
+	end
+
+	--[[ What a build one namespace apart would send beside its hello. ]]
+	local theirs: { Protocol.NamespaceDigest } = {}
+
+	for index, entry in protocol.namespaces do
+		theirs[index] = { name = entry.name, hash = if index == 1 then entry.hash + 1 else entry.hash }
+	end
+
+	local function distinctReasons(): number
+		local set: { [string]: boolean } = {}
+		local found = 0
+
+		for _, entry in reports do
+			if not set[entry.reason] then
+				set[entry.reason] = true
+				found += 1
+			end
+		end
+
+		return found
+	end
+
+	--[[ One batch: agree, disagree with a hash not used before, send the digest — a hundred times. ]]
+	for index = 1, 100 do
+		Batch.writeHello(protocol.hash)
+		Batch.writeHello(protocol.hash + index)
+		Batch.writeDigest(theirs)
+	end
+
+	local stood = pcall(open.receive, (Buffer.take()), nil, mallory)
+
+	check("a hundred alternations in one batch do not raise", stood)
+	equals("a hundred alternations in one batch are answered once", answered, 1)
+	equals("reported twice, the hello and the name", reportedAt("protocol"), 2)
+	equals("and nothing else", #reports, 2)
+	equals("with two reasons between them", distinctReasons(), 2)
+	equals("and one digest decoded", decodes, 1)
+	check("the peer is refused, as the last hello left it", alternating.verdict(mallory) ~= nil)
+	check(
+		"under the reason that names the namespace",
+		string.find(alternating.verdict(mallory) or "", `"{protocol.namespaces[1].name}"`, 1, true) ~= nil
+	)
+
+	--[[ The same again, a batch at a time: fifty more alternations over a hundred batches. The peer
+	     is the same peer, so the totals do not move. ]]
+	for index = 1, 50 do
+		Batch.writeHello(protocol.hash)
+		pcall(open.receive, (Buffer.take()), nil, mallory)
+
+		Batch.writeHello(protocol.hash + 1000 + index)
+		Batch.writeDigest(theirs)
+		pcall(open.receive, (Buffer.take()), nil, mallory)
+	end
+
+	equals("fifty more, a batch each, are answered no more", answered, 1)
+	equals("reported no more", #reports, 2)
+	equals("and decoded no more", decodes, 1)
+
+	--[[ What the refusal is for still holds after all of it: refused, its packets are turned away
+	     and each of those is reported. ]]
+	reset()
+	Batch.writePacket(Fixed, { a = 1, b = 2 })
+	pcall(open.receive, (Buffer.take()), nil, mallory)
+
+	equals("a payload from the peer while it is refused does not land", delivered, 0)
+	equals("and is reported at protocol", reportedAt("protocol"), 1)
+
+	--[[ And a client that was wrong and is now right is accepted — the half D-7 of PLAN-M6 owes it. ]]
+	reset()
+	Batch.writeHello(protocol.hash)
+	Batch.writePacket(Fixed, { a = 1, b = 2 })
+	pcall(open.receive, (Buffer.take()), nil, mallory)
+
+	check("a peer that agrees after all that is accepted", alternating.verdict(mallory) == nil)
+	equals("and its payload arrives", delivered, 1)
+	equals("with nothing reported", #reports, 0)
+
+	--[[ A digest that does not parse is still the one a peer gets. Before the fix a body that failed
+	     never spent anything, so a refused peer could have any number of them read as far as they
+	     went, each reported at `parse`. A name one byte past the bound, written by the real
+	     writer. ]]
+	local victor = { Name = "victor" }
+	local malformed: { Protocol.NamespaceDigest } = { { name = string.rep("n", 256), hash = 1 } }
+
+	reset()
+	decodes = 0
+	answered = 0
+
+	for index = 1, 100 do
+		Batch.writeHello(protocol.hash)
+		Batch.writeHello(protocol.hash + index)
+		Batch.writeDigest(malformed)
+		Batch.writeDigest(theirs)
+	end
+
+	local held = pcall(open.receive, (Buffer.take()), nil, victor)
+
+	check("alternating around malformed digests does not raise", held)
+	equals("another peer is answered once of its own", answered, 1)
+	equals("one malformed digest is read, not a hundred", decodes, 1)
+	equals("and reported at parse once", reportedAt("parse"), 1)
+	equals("beside the one report of the hello", reportedAt("protocol"), 1)
+	equals("and nothing else", #reports, 2)
+
+	--[[ Per peer, and for as long as it is connected: the one who leaves and comes back is a new
+	     peer, and is answered. Without this the bound would be a refusal to tell a real stale
+	     client what is wrong with it. ]]
+	alternating.forget(mallory)
+	reset()
+	answered = 0
+	decodes = 0
+
+	Batch.writeHello(protocol.hash + 7)
+	Batch.writeDigest(theirs)
+	pcall(open.receive, (Buffer.take()), nil, mallory)
+
+	equals("a peer that left and came back wrong is answered", answered, 1)
+	equals("reported, by hello and by name", reportedAt("protocol"), 2)
+	equals("and has its digest decoded", decodes, 1);
+
+	(Batch :: any).readDigest = readDigest
+	alternating.forget(mallory)
+	alternating.forget(victor)
+end
+
 -- ---------------------------------------------------------------------------------------------
 -- One valid packet, so the rig is proved to be capable of delivering anything at all
 -- ---------------------------------------------------------------------------------------------
