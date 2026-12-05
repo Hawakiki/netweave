@@ -61,6 +61,33 @@ harm.
 **The fix, before that.** Send at the rate you declared — a `Heartbeat` accumulator — or declare
 the rate you send at.
 
+**The same mistake the other way round: a value sent as a `command`.** From a game: keys 1 and 2
+equipped the primary and the secondary weapon through a `command`, with no delay on the client.
+
+```lua
+UserInputService.InputBegan:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.One then
+		combat.client.equip:send({ slot = 1 })   -- equip = nw.command({ ..., rate = 5 })
+	elseif input.KeyCode == Enum.KeyCode.Two then
+		combat.client.equip:send({ slot = 2 })
+	end
+end)
+```
+
+**What happens.** The pacer above is for intents only: a `command` is not paced, because there
+every packet is a packet. A player who mashes the two keys fills the bucket, and each press over it
+is refused at `budget` — an honest player, reported like an attacker. And the press refused can be
+the last one. `bench/mash.luau` presses 1 and 2 in turn, twelve times a second for two seconds,
+against `rate = 5`: 10 of the 24 are refused, the last among them, so the server is left holding
+slot 1 while the player looks at slot 2.
+
+**The fix.** Ask whether every press is an action or only the newest one matters. An equipped slot
+is the second kind, and that is an `intent`. The same presses put 15 packets on the wire, the server
+refuses none, and it ends on the slot the player chose. An intent takes no `authorize`, so check that
+the player owns the weapon in the handler. When every press *is* an action — a shot, a purchase —
+keep the `command`, declare a `rate` and `burst` that human hands can reach, and debounce on the
+client.
+
 ## 3. Requiring a server module inside a policy factory — ~~by hand~~ the stage, since M5
 
 ```lua
